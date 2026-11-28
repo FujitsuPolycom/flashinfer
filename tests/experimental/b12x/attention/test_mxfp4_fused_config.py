@@ -1,12 +1,47 @@
 """Typed constructor choices and their explicit compilation facts."""
 
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import torch
 
 from b12x.attention.dsa_indexer._mxfp4_tuning import FusedMXFP4Config, default_ctas
 from b12x.attention.dsa_indexer.fused_indexer import DSAFusedIndexerKernel
 from b12x.preparation import FrozenMapping
+
+
+@pytest.mark.parametrize("keyword", ["request_ids", "query_start_loc"])
+@pytest.mark.parametrize("cache_format", ["fp8", "mxfp4"])
+def test_public_bind_request_metadata(keyword, cache_format, monkeypatch):
+    from b12x.attention.dsa_indexer import api
+
+    tensor = torch.zeros(1, dtype=torch.int32)
+    metadata = torch.tensor([0, 1], dtype=torch.int32)
+    plan = Mock(spec=api.Plan)
+    state = Mock(spec=api.MXFP4PreparedState) if cache_format == "mxfp4" else Mock()
+    monkeypatch.setattr(api, "require_prepared", Mock(return_value=state))
+
+    args = dict(
+        scratch=tensor,
+        query_weights=tensor,
+        index_k_cache=tensor,
+        page_table=tensor,
+        cache_lengths=tensor,
+        active_width=tensor,
+        output_indices=tensor,
+    )
+    if cache_format == "fp8":
+        with pytest.raises(ValueError, match="request grouping metadata requires"):
+            api.bind(plan, q_fp8=tensor, **args, **{keyword: metadata})
+        state.bind.assert_not_called()
+    else:
+        binding = api.bind(
+            plan, q_mxfp4=tensor, q_scales=tensor, **args, **{keyword: metadata}
+        )
+        assert state.bind.call_args.kwargs[keyword] is metadata
+        assert binding.runtime is state.bind.return_value
 
 
 def test_config_codec_preserves_each_concrete_choice():
@@ -85,6 +120,154 @@ def test_wave_backup_preserves_four_and_eight_tile_partitions():
     assert default_ctas(64, 32768, 188) == 8
     assert default_ctas(128, 32768, 188) == 16
     assert default_ctas(128, 16384, 188) == 4
+
+
+@pytest.mark.parametrize("pt_rows,uses_multiquery", [(1, False), (2, True), (8, False)])
+def test_speculative_decode_multiquery_requires_compact_request_rows(
+    pt_rows, uses_multiquery
+):
+    from b12x.attention.dsa_indexer._mxfp4_preparation import _multiquery_dense_spec
+    from b12x.attention.dsa_indexer._tuning import TUNING
+
+    device = SimpleNamespace(sm_count=188)
+    query = SimpleNamespace(
+        max_q_rows=8,
+        max_page_table_width=512,
+        page_size=128,
+        num_q_heads=64,
+        cache_format="mxfp4",
+        candidate_topk_blocks=0,
+        max_candidates=0,
+        operands=FrozenMapping({"page_table": {"shape": (pt_rows, 512)}}),
+    )
+    config = TUNING.default_config(query, device)
+    spec = _multiquery_dense_spec(query, config, SimpleNamespace(identity=device))
+    assert (spec is not None) is uses_multiquery
+
+
+def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_spec,
+        _multiquery_hierarchical_spec,
+    )
+    from b12x.attention.dsa_indexer._tuning import TUNING
+
+    dev170 = SimpleNamespace(sm_count=170)
+    dev48 = SimpleNamespace(sm_count=48)
+
+    def make_query(rows, heads, pt_rows, width=57344, hier=False):
+        return SimpleNamespace(
+            max_q_rows=rows,
+            max_page_table_width=width // 64,
+            page_size=64,
+            num_q_heads=heads,
+            cache_format="mxfp4",
+            candidate_topk_blocks=2048 if hier else 0,
+            max_candidates=0,
+            operands=FrozenMapping({"page_table": {"shape": (pt_rows, width // 64)}}),
+        )
+
+    # H=32 with shared pages uses q_tile=8, ctas=1 only when wave-neutral (1024, 2048).
+    for rows, expected in [(1024, (8, 1)), (1536, (4, 3)), (2048, (8, 1)), (4096, (4, 1))]:
+        q = make_query(rows, heads=32, pt_rows=2)
+        cfg = TUNING.default_config(q, dev170)
+        assert _multiquery_dense_spec(q, cfg, SimpleNamespace(identity=dev170)) == expected
+        qh = make_query(rows, heads=32, pt_rows=2, hier=True)
+        cfgh = TUNING.default_config(qh, dev170)
+        assert (
+            _multiquery_hierarchical_spec(qh, cfgh, SimpleNamespace(identity=dev170))[:2]
+            == expected
+        )
+
+    # Broadcast page_table (pt_rows=1) also shares pages at H=32, M=2048.
+    q_bcast = make_query(2048, heads=32, pt_rows=1)
+    assert _multiquery_dense_spec(
+        q_bcast, TUNING.default_config(q_bcast, dev170), SimpleNamespace(identity=dev170)
+    ) == (8, 1)
+
+    # H=64, per-row page tables, thinly shared tables (pt_rows*8 > rows), and <64-SM devices
+    # stay on q_tile=4.
+    q_h64 = make_query(2048, heads=64, pt_rows=2)
+    assert _multiquery_dense_spec(
+        q_h64, TUNING.default_config(q_h64, dev170), SimpleNamespace(identity=dev170)
+    ) == (4, 2)
+    q_per_row = make_query(2048, heads=32, pt_rows=2048)
+    assert _multiquery_dense_spec(
+        q_per_row,
+        TUNING.default_config(q_per_row, dev170),
+        SimpleNamespace(identity=dev170),
+    ) == (4, 2)
+    q_thin = make_query(1024, heads=32, pt_rows=512)
+    assert _multiquery_dense_spec(
+        q_thin, TUNING.default_config(q_thin, dev170), SimpleNamespace(identity=dev170)
+    ) == (4, 3)
+    q_sm121 = make_query(1024, heads=32, pt_rows=2)
+    assert _multiquery_dense_spec(
+        q_sm121, TUNING.default_config(q_sm121, dev48), SimpleNamespace(identity=dev48)
+    ) == (4, 1)
+
+
+def test_multiquery_ctas_depth_rounding_and_wave_splitting():
+    from b12x.attention.dsa_indexer._mxfp4_tuning import multiquery_ctas
+
+    # Small-batch depth rounding avoids merge regressions when depth stays flat (32K/48K)
+    # and uses minimal CTAs for reduced depth (56K/96K/128K).
+    assert multiquery_ctas(16, 32768, 170, 4) == 32
+    assert multiquery_ctas(16, 49152, 170, 4) == 32
+    assert multiquery_ctas(16, 57344, 170, 4) == 38
+    assert multiquery_ctas(16, 98304, 170, 4) == 39
+    assert multiquery_ctas(16, 131072, 170, 4) == 37
+    assert multiquery_ctas(8, 32768, 170, 4) == 32
+    assert multiquery_ctas(8, 57344, 170, 4) == 56
+    assert multiquery_ctas(8, 131072, 170, 4) == 64
+
+    # Wave-quantization splitting only triggers when wave work drops enough to beat merge cost.
+    assert multiquery_ctas(384, 57344, 170, 4) == 3
+    assert multiquery_ctas(512, 57344, 170, 4) == 1
+    assert multiquery_ctas(768, 57344, 170, 4) == 3
+    assert multiquery_ctas(1024, 32768, 170, 4) == 1
+    assert multiquery_ctas(1024, 57344, 170, 4) == 3
+    assert multiquery_ctas(2048, 8192, 170, 4) == 1
+    assert multiquery_ctas(2048, 32768, 170, 4) == 2
+    assert multiquery_ctas(2048, 57344, 170, 4) == 2
+    assert multiquery_ctas(2048, 131072, 170, 4) == 3
+    assert multiquery_ctas(4096, 57344, 170, 4) == 1
+    # q_tile=8 never splits when wave == 1.
+    assert multiquery_ctas(2048, 57344, 170, 8) == 1
+
+
+def test_dense_multiquery_search_retains_four_ctas_at_512_rows():
+    from b12x.attention.dsa_indexer._tuning import TUNING
+
+    device = SimpleNamespace(sm_count=188)
+    query = SimpleNamespace(
+        max_q_rows=512,
+        max_page_table_width=128,
+        page_size=128,
+        num_q_heads=32,
+        cache_format="mxfp4",
+        candidate_topk_blocks=0,
+        max_candidates=0,
+        operands=FrozenMapping({"page_table": {"shape": (4, 128)}}),
+        autotune_effort="default",
+    )
+    space = TUNING.parameters(query, device)
+    fused = next(knob for knob in space.knobs if knob.name == "mxfp4")
+    assert {choice["ctas_per_row"] for choice in fused.values} == {1, 4}
+
+
+def test_hierarchical_multiquery_ctas_respects_wave_cap_on_small_sm_devices():
+    from b12x.attention.dsa_indexer._mxfp4_tuning import multiquery_ctas
+
+    # On a 48-SM device (e.g. GB10/SM121), 4 query groups have wave=12;
+    # hierarchical CTA splitting must stay bounded by wave rather than 32/48.
+    assert multiquery_ctas(8, 131072, 48, 2, hierarchical=True) == 12
+    assert multiquery_ctas(8, 65536, 48, 2, hierarchical=True) == 12
+    assert multiquery_ctas(2, 131072, 48, 2, hierarchical=True) == 48
+    assert multiquery_ctas(2, 65536, 48, 2, hierarchical=True) == 32
+    # On 188-SM devices, depth rounding minimizes CTA partitions for the same depth.
+    assert multiquery_ctas(8, 131072, 188, 2, hierarchical=True) == 43
+    assert multiquery_ctas(2, 131072, 188, 2, hierarchical=True) == 86
 
 
 def test_pinned_cta_backup_resolves_state_for_the_same_geometry():

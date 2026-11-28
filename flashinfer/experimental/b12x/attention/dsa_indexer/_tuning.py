@@ -303,10 +303,37 @@ def _equivalence(query, device, config):
 def _parameters(query, device):
     choices = (None,)
     if query.cache_format == "mxfp4":
+        from ._mxfp4_preparation import (
+            _explicit_request_page_table,
+            _shared_request_page_table,
+        )
+        from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
+
+        width = query.max_page_table_width * query.page_size
+        multiquery_only = (
+            not query.candidate_topk_blocks
+            and not query.max_candidates
+            and query.max_q_rows >= 2
+            and width > 512
+            and _explicit_request_page_table(query)
+        )
+        cta_values = configuration_values(query, device)
+        if multiquery_only:
+            mq_qt = multiquery_q_tile(
+                query.max_q_rows,
+                query.num_q_heads,
+                width=width,
+                sms=device.sm_count,
+                shared_pages=_shared_request_page_table(query),
+            )
+            mq_cap = multiquery_ctas(query.max_q_rows, width, device.sm_count, mq_qt)
+            def_c = default_ctas(query.max_q_rows, width, device.sm_count)
+            max_c = max(mq_cap, 4) if query.max_q_rows >= 512 else mq_cap
+            cta_values = tuple(c for c in cta_values if c == def_c or c <= max_c)
         configs = []
-        for ctas in configuration_values(query, device):
+        for ctas in cta_values:
             base = default_fused_config(query, device, ctas_per_row=ctas)
-            if query.candidate_topk_blocks:
+            if query.candidate_topk_blocks or multiquery_only:
                 configs.append(FrozenMapping(base.to_dict()))
                 continue
             for schedule in ("contiguous", "cyclic") if ctas > 1 else ("contiguous",):
@@ -325,7 +352,7 @@ def _parameters(query, device):
                             ).to_dict()
                         )
                     )
-        if not query.candidate_topk_blocks:
+        if not query.candidate_topk_blocks and not multiquery_only:
             base = default_fused_config(query, device)
             variants = [
                 replace(base, mxfp4_warp_weights=not base.mxfp4_warp_weights),
@@ -461,7 +488,7 @@ TUNING = TuningContract(
         Knob(name="fused_merge", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="mxfp4", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=8,
+    candidate_contract_version=9,
     equivalence_key=_equivalence,
     parameters=_parameters,
     materialize=lambda query, device, choice: DsaIndexerConfig.from_config(choice),

@@ -139,12 +139,18 @@ def bind(
     candidate_output: torch.Tensor | None = None,
     candidate_output_lengths: torch.Tensor | None = None,
     score_width: int | None = None,
+    request_ids: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
 ) -> Binding:
     """Bind real tensors to a prepared FP8 or MXFP4 plan.
 
     FP8 selection uses the page-table extent when ``active_width`` is omitted.
     A supplied device scalar bounds scoring and must cover every row's visible
     cache length. MXFP4 selection requires the device scalar.
+
+    Only MXFP4 accepts request grouping metadata. Supply at most one of
+    ``request_ids`` (a request row per query) and ``query_start_loc`` (query
+    offsets delimiting each request).
     """
     if not isinstance(plan, Plan):
         raise TypeError("bind requires a session-prepared Plan")
@@ -173,6 +179,8 @@ def bind(
             candidate_output=candidate_output,
             candidate_output_lengths=candidate_output_lengths,
             score_width=score_width,
+            request_ids=request_ids,
+            query_start_loc=query_start_loc,
         )
         return Binding(
             plan=plan,
@@ -187,6 +195,8 @@ def bind(
         )
     if q_mxfp4 is not None or q_scales is not None:
         raise ValueError("FP8 prepared plan requires q_fp8 only")
+    if request_ids is not None or query_start_loc is not None:
+        raise ValueError("request grouping metadata requires an MXFP4 prepared plan")
     if (active_width is None) != (plan.query.operands["active_width"] is None):
         raise ValueError("active_width presence must match the prepared declaration")
     caps = state.layout.caps
