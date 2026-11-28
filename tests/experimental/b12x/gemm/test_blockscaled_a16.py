@@ -1273,3 +1273,86 @@ def test_rounded_swiglu_rejects_incompatible_sources():
     )
     with pytest.raises(ValueError, match="NVFP4"):
         _preparation.TUNING.validate_query(query, detect_device(source.device).identity)
+
+
+@pytest.mark.parametrize("m", [33, 48, 64])
+def test_mxfp8_tc_gemv_extended_rows_and_tile_n32_accuracy(m):
+    require_b12x()
+    torch.manual_seed(2026 + m)
+    n, k = 1536, 2048
+    source = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 0.125
+    weight, decoded, _ = make_weight("mxfp8", n, k)
+    out = torch.full((m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+    config = BlockscaledConfig(
+        mode="a16",
+        tile_m=16,
+        tile_n=32,
+        tile_k=64,
+        split_k=4,
+        mma_warps=4,
+        a16_backend="tc_gemv",
+    )
+    workspace = make_workspace(
+        source, weight, activation_mode="a16", out=out, config=config
+    ).fill_(255)
+    with prepared_execution(
+        source,
+        weight,
+        activation_mode="a16",
+        out=out,
+        workspace=workspace,
+        config=config,
+    ) as (_, plan):
+        actual = blockscaled.mm(source, weight, out=out, workspace=workspace, plan=plan)
+        assert actual.data_ptr() == out.data_ptr()
+        assert torch.isfinite(actual).all() and torch.count_nonzero(actual)
+        assert_close(actual, source.float() @ decoded.T)
+
+
+def test_mxfp8_tc_gemv_sm120_default_and_strided_tile_n32_accuracy():
+    require_b12x()
+    torch.manual_seed(4096)
+    # Contiguous M=32, N=2112, K=5120 uses default SM120 tile_n=32 TC-GEMV.
+    source = torch.randn(32, 5120, device="cuda", dtype=torch.bfloat16) * 0.125
+    weight, decoded, _ = make_weight("mxfp8", 2112, 5120)
+    out = torch.full((32, 2112), float("nan"), device="cuda", dtype=torch.bfloat16)
+    workspace = make_workspace(source, weight, activation_mode="auto", out=out).fill_(
+        255
+    )
+    with prepared_execution(
+        source, weight, activation_mode="auto", out=out, workspace=workspace
+    ) as (query, plan):
+        dev = detect_device(source.device).identity
+        cfg = _preparation.TUNING.default_config(query, dev)
+        if dev.compute_capability == (12, 0):
+            assert cfg.a16_backend == "tc_gemv" and cfg.tile_n == 32
+        actual = blockscaled.mm(source, weight, out=out, workspace=workspace, plan=plan)
+        assert actual.data_ptr() == out.data_ptr()
+        assert torch.isfinite(actual).all() and torch.count_nonzero(actual)
+        assert_close(actual, source.float() @ decoded.T)
+
+    # Strided M=32, N=512, K=2048 with explicit tile_n=32 TC-GEMV.
+    backing = torch.randn(32, 2560, device="cuda", dtype=torch.bfloat16) * 0.125
+    strided = backing[:, :2048]
+    assert not strided.is_contiguous()
+    w_s, dec_s, _ = make_weight("mxfp8", 512, 2048)
+    out_s = torch.full((32, 512), float("nan"), device="cuda", dtype=torch.bfloat16)
+    cfg_s = BlockscaledConfig(
+        mode="a16",
+        tile_m=16,
+        tile_n=32,
+        tile_k=64,
+        split_k=4,
+        mma_warps=4,
+        a16_backend="tc_gemv",
+    )
+    ws_s = make_workspace(
+        strided, w_s, activation_mode="a16", out=out_s, config=cfg_s
+    ).fill_(255)
+    with prepared_execution(
+        strided, w_s, activation_mode="a16", out=out_s, workspace=ws_s, config=cfg_s
+    ) as (_, plan_s):
+        actual_s = blockscaled.mm(strided, w_s, out=out_s, workspace=ws_s, plan=plan_s)
+        assert actual_s.data_ptr() == out_s.data_ptr()
+        assert torch.isfinite(actual_s).all() and torch.count_nonzero(actual_s)
+        assert_close(actual_s, strided.float() @ dec_s.T)
