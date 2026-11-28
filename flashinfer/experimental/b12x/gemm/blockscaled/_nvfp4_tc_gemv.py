@@ -39,9 +39,12 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
+    ld_global_v2_u32,
+    ld_global_v4_u32,
     shared_ptr_to_u32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
@@ -380,6 +383,92 @@ def _ld_global_nc_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def _ld_global_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u8 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_u16(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u16 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.u32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_evict_v8_u32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::evict_first.v8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _ld_global_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.f32 $0, [$1];",
+            "=f,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _st_shared_v4_u32(
     addr: Uint32, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32, *, loc=None, ip=None
 ) -> None:
@@ -527,8 +616,34 @@ def _load_weight_chunk(
     w_off: Int64,
     chunk_k: cutlass.Constexpr[int],
     evict_first: cutlass.Constexpr[bool],
+    coherent: cutlass.Constexpr[bool] = False,
 ):
     addr = w_base + row_off + w_off
+    if cutlass.const_expr(coherent):
+        if cutlass.const_expr(chunk_k == 256):
+            if cutlass.const_expr(evict_first):
+                p0 = Uint32(0)
+                p1 = Uint32(0)
+                p2 = Uint32(0)
+                p3 = Uint32(0)
+                p4 = Uint32(0)
+                p5 = Uint32(0)
+                p6 = Uint32(0)
+                p7 = Uint32(0)
+                if (w_base & Int64(31)) == Int64(0):
+                    p0, p1, p2, p3, p4, p5, p6, p7 = _ld_global_evict_v8_u32(addr)
+                else:
+                    p0, p1, p2, p3 = ld_global_v4_u32(addr)
+                    p4, p5, p6, p7 = ld_global_v4_u32(addr + Int64(16))
+                return (p0, p1, p2, p3, p4, p5, p6, p7)
+            p0, p1, p2, p3 = ld_global_v4_u32(addr)
+            p4, p5, p6, p7 = ld_global_v4_u32(addr + Int64(16))
+            return (p0, p1, p2, p3, p4, p5, p6, p7)
+        if cutlass.const_expr(chunk_k == 128):
+            p0, p1, p2, p3 = ld_global_v4_u32(addr)
+            return (p0, p1, p2, p3)
+        p0, p1 = ld_global_v2_u32(addr)
+        return (p0, p1)
     if cutlass.const_expr(chunk_k == 256):
         if cutlass.const_expr(evict_first):
             p0 = Uint32(0)
@@ -562,8 +677,15 @@ def _load_scale_chunk(
     g0: Int32,
     k_blocks4: cutlass.Constexpr[int],
     chunk_k: cutlass.Constexpr[int],
+    coherent: cutlass.Constexpr[bool] = False,
 ):
     s_addr = s_base + _f8_128x4_offset(row, g0, k_blocks4)
+    if cutlass.const_expr(coherent):
+        if cutlass.const_expr(chunk_k == 256):
+            return _e4m3x4_to_bf16x2_quad_sm120(_ld_global_u32(s_addr))
+        if cutlass.const_expr(chunk_k == 128):
+            return _e4m3x2_to_bf16x2_pair_sm120(_ld_global_u16(s_addr))
+        return (_e4m3_to_bf16x2_sm120(_ld_global_u8(s_addr)),)
     if cutlass.const_expr(chunk_k == 256):
         return _e4m3x4_to_bf16x2_quad_sm120(_ld_global_nc_u32(s_addr))
     if cutlass.const_expr(chunk_k == 128):
@@ -584,6 +706,7 @@ class NVFP4MultiRowTCGemvKernel:
         warps: int = 4,
         n_per_cta: int = 16,
         alpha_reciprocal: bool = False,
+        use_pdl: bool = False,
     ):
         self.n = int(n)
         self.in_features = int(in_features)
@@ -594,6 +717,7 @@ class NVFP4MultiRowTCGemvKernel:
         self.split_k = int(split_k)
         self.n_per_cta = int(n_per_cta)
         self.alpha_reciprocal = bool(alpha_reciprocal)
+        self.use_pdl = bool(use_pdl)
         if self.n_per_cta not in (16, 32, 64):
             raise ValueError(
                 f"NVFP4 TC-GEMV requires n_per_cta in (16, 32, 64), got {self.n_per_cta}"
@@ -674,6 +798,7 @@ class NVFP4MultiRowTCGemvKernel:
             grid=((self.n + self.n_per_cta - 1) // self.n_per_cta, self.split_k, 1),
             block=(self.warps * _LANES, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
         if cutlass.const_expr(self.n_warp_mode):
             self.kernel_nwarp(
@@ -727,9 +852,6 @@ class NVFP4MultiRowTCGemvKernel:
         split_chunk_base = Int32(k_split) * self.chunks_per_split
 
         storage = _smem_allocator().allocate(self._shared_storage_cls())
-        alpha_val = _ld_global_nc_f32(Int64(global_scale.toint()))
-        if cutlass.const_expr(self.alpha_reciprocal):
-            alpha_val = Float32(1.0) / alpha_val
 
         x_smem_ptr = shared_ptr_to_u32(storage.x_smem.data_ptr())
         stage_bytes = Uint32(self.stage_u32s * 4)
@@ -750,6 +872,19 @@ class NVFP4MultiRowTCGemvKernel:
         iters_x = (total_vecs + n_threads - 1) // n_threads
         q_mask = self.quarters - 1
         q_shift = 3 if self.quarters == 8 else 2 if self.quarters == 4 else 1
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        # Coherent loads under consumer PDL prevent ptxas from emitting
+        # LDG.E.CONSTANT (ld.global.nc) and hoisting reads above ACQBULK.
+        alpha_val = (
+            _ld_global_f32(Int64(global_scale.toint()))
+            if cutlass.const_expr(self.use_pdl)
+            else _ld_global_nc_f32(Int64(global_scale.toint()))
+        )
+        if cutlass.const_expr(self.alpha_reciprocal):
+            alpha_val = Float32(1.0) / alpha_val
 
         for step in cutlass.range(self.chunks_per_warp, unroll=1):
             stage = Uint32(step & Int32(1))
@@ -775,7 +910,10 @@ class NVFP4MultiRowTCGemvKernel:
                             + Int64(tok) * x_row_stride_bytes
                             + Int64(k_q) * Int64(2)
                         )
-                        vx0, vx1, vx2, vx3 = ld_global_nc_v4_u32(px)
+                        if cutlass.const_expr(self.use_pdl):
+                            vx0, vx1, vx2, vx3 = ld_global_v4_u32(px)
+                        else:
+                            vx0, vx1, vx2, vx3 = ld_global_nc_v4_u32(px)
                     xqd = xkv >> Int32(q_shift)
                     xq = xkv & Int32(q_mask)
                     sm_off = Uint32(
@@ -787,13 +925,17 @@ class NVFP4MultiRowTCGemvKernel:
             g0 = chunk * Int32(self.chunk_k // 16) + quad * Int32(self.chunk_k // 64)
             w_off = Int64(k_col >> Int32(1))
             pa = _load_weight_chunk(
-                w_base, row_a_off, w_off, self.chunk_k, self.evict_first
+                w_base, row_a_off, w_off, self.chunk_k, self.evict_first, self.use_pdl
             )
             pb = _load_weight_chunk(
-                w_base, row_b_off, w_off, self.chunk_k, self.evict_first
+                w_base, row_b_off, w_off, self.chunk_k, self.evict_first, self.use_pdl
             )
-            sa = _load_scale_chunk(s_base, row_a, g0, self.k_blocks4, self.chunk_k)
-            sb = _load_scale_chunk(s_base, row_b, g0, self.k_blocks4, self.chunk_k)
+            sa = _load_scale_chunk(
+                s_base, row_a, g0, self.k_blocks4, self.chunk_k, self.use_pdl
+            )
+            sb = _load_scale_chunk(
+                s_base, row_b, g0, self.k_blocks4, self.chunk_k, self.use_pdl
+            )
 
             cute.arch.sync_threads()
 
@@ -949,9 +1091,6 @@ class NVFP4MultiRowTCGemvKernel:
         split_chunk_base = Int32(k_split) * self.chunks_per_split
 
         storage = _smem_allocator().allocate(self._shared_storage_cls())
-        alpha_val = _ld_global_nc_f32(Int64(global_scale.toint()))
-        if cutlass.const_expr(self.alpha_reciprocal):
-            alpha_val = Float32(1.0) / alpha_val
 
         # K-warp mode (n_per_cta in (16, 32)): zero barriers in the K-loop.
         acc = cute.make_rmem_tensor((self.n_tiles, self.max_m_tiles, 4), Float32)
@@ -959,6 +1098,17 @@ class NVFP4MultiRowTCGemvKernel:
             for mt in cutlass.range_constexpr(self.max_m_tiles):
                 for e in cutlass.range_constexpr(4):
                     acc[nt, mt, e] = Float32(0.0)
+
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        alpha_val = (
+            _ld_global_f32(Int64(global_scale.toint()))
+            if cutlass.const_expr(self.use_pdl)
+            else _ld_global_nc_f32(Int64(global_scale.toint()))
+        )
+        if cutlass.const_expr(self.alpha_reciprocal):
+            alpha_val = Float32(1.0) / alpha_val
 
         if cutlass.const_expr(self.n_tiles == 1):
             row_a = cutlass.min(first_n + group, Int32(self.n - 1))
@@ -973,13 +1123,27 @@ class NVFP4MultiRowTCGemvKernel:
                 )
                 w_off = Int64(k_col >> Int32(1))
                 pa = _load_weight_chunk(
-                    w_base, row_a_off, w_off, self.chunk_k, self.evict_first
+                    w_base,
+                    row_a_off,
+                    w_off,
+                    self.chunk_k,
+                    self.evict_first,
+                    self.use_pdl,
                 )
                 pb = _load_weight_chunk(
-                    w_base, row_b_off, w_off, self.chunk_k, self.evict_first
+                    w_base,
+                    row_b_off,
+                    w_off,
+                    self.chunk_k,
+                    self.evict_first,
+                    self.use_pdl,
                 )
-                sa = _load_scale_chunk(s_base, row_a, g0, self.k_blocks4, self.chunk_k)
-                sb = _load_scale_chunk(s_base, row_b, g0, self.k_blocks4, self.chunk_k)
+                sa = _load_scale_chunk(
+                    s_base, row_a, g0, self.k_blocks4, self.chunk_k, self.use_pdl
+                )
+                sb = _load_scale_chunk(
+                    s_base, row_b, g0, self.k_blocks4, self.chunk_k, self.use_pdl
+                )
                 x_off = Int64(k_col) * Int64(2)
                 for q in cutlass.range_constexpr(self.quarters):
                     wa0, wa1, wa2, wa3 = _e2m1x8_scaled_to_bf16x2x4_sm120(
@@ -1014,7 +1178,10 @@ class NVFP4MultiRowTCGemvKernel:
                         if cutlass.const_expr(
                             self.in_features == self.k
                         ) or k_q < Int32(self.in_features):
-                            x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                            if cutlass.const_expr(self.use_pdl):
+                                x0, x1, x2, x3 = ld_global_v4_u32(px)
+                            else:
+                                x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
                         a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
                             acc[0, mt, 0],
                             acc[0, mt, 1],
@@ -1063,28 +1230,48 @@ class NVFP4MultiRowTCGemvKernel:
                 )
                 w_off = Int64(k_col >> Int32(1))
                 pa = _load_weight_chunk(
-                    w_base, row_a0_off, w_off, self.chunk_k, self.evict_first
+                    w_base,
+                    row_a0_off,
+                    w_off,
+                    self.chunk_k,
+                    self.evict_first,
+                    self.use_pdl,
                 )
                 pb = _load_weight_chunk(
-                    w_base, row_b0_off, w_off, self.chunk_k, self.evict_first
+                    w_base,
+                    row_b0_off,
+                    w_off,
+                    self.chunk_k,
+                    self.evict_first,
+                    self.use_pdl,
                 )
                 pc = _load_weight_chunk(
-                    w_base, row_a1_off, w_off, self.chunk_k, self.evict_first
+                    w_base,
+                    row_a1_off,
+                    w_off,
+                    self.chunk_k,
+                    self.evict_first,
+                    self.use_pdl,
                 )
                 pd = _load_weight_chunk(
-                    w_base, row_b1_off, w_off, self.chunk_k, self.evict_first
+                    w_base,
+                    row_b1_off,
+                    w_off,
+                    self.chunk_k,
+                    self.evict_first,
+                    self.use_pdl,
                 )
                 sa0 = _load_scale_chunk(
-                    s_base, row_a0, g0, self.k_blocks4, self.chunk_k
+                    s_base, row_a0, g0, self.k_blocks4, self.chunk_k, self.use_pdl
                 )
                 sb0 = _load_scale_chunk(
-                    s_base, row_b0, g0, self.k_blocks4, self.chunk_k
+                    s_base, row_b0, g0, self.k_blocks4, self.chunk_k, self.use_pdl
                 )
                 sa1 = _load_scale_chunk(
-                    s_base, row_a1, g0, self.k_blocks4, self.chunk_k
+                    s_base, row_a1, g0, self.k_blocks4, self.chunk_k, self.use_pdl
                 )
                 sb1 = _load_scale_chunk(
-                    s_base, row_b1, g0, self.k_blocks4, self.chunk_k
+                    s_base, row_b1, g0, self.k_blocks4, self.chunk_k, self.use_pdl
                 )
                 x_off = Int64(k_col) * Int64(2)
                 for q in cutlass.range_constexpr(self.quarters):
@@ -1100,7 +1287,10 @@ class NVFP4MultiRowTCGemvKernel:
                         if cutlass.const_expr(
                             self.in_features == self.k
                         ) or k_q < Int32(self.in_features):
-                            x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                            if cutlass.const_expr(self.use_pdl):
+                                x0, x1, x2, x3 = ld_global_v4_u32(px)
+                            else:
+                                x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
                         x_buf[mt, 0], x_buf[mt, 1], x_buf[mt, 2], x_buf[mt, 3] = (
                             x0,
                             x1,
@@ -1354,7 +1544,7 @@ class NVFP4MultiRowTCGemvKernel:
 
 
 @program_cache
-def compile_nvfp4_tc_gemv(
+def _compile_nvfp4_tc_gemv_cached(
     ordinal: int,
     n: int,
     in_features: int,
@@ -1362,15 +1552,16 @@ def compile_nvfp4_tc_gemv(
     max_rows: int,
     split_k: int,
     warps: int,
-    n_per_cta: int = 16,
-    *,
-    alpha_reciprocal: bool = False,
+    n_per_cta: int,
+    alpha_reciprocal: bool,
+    use_pdl: bool,
 ):
     max_m_tiles = (int(max_rows) + 7) // 8
     n_per_cta = int(n_per_cta)
     chunk_k = effective_nvfp4_tc_gemv_chunk_k(padded_k, split_k, warps, n_per_cta)
     eff_warps = effective_nvfp4_tc_gemv_warps(padded_k, split_k, warps, n_per_cta)
     alpha_reciprocal = bool(alpha_reciprocal)
+    use_pdl = bool(use_pdl)
     kernel = NVFP4MultiRowTCGemvKernel(
         n,
         in_features,
@@ -1380,6 +1571,7 @@ def compile_nvfp4_tc_gemv(
         warps=eff_warps,
         n_per_cta=n_per_cta,
         alpha_reciprocal=alpha_reciprocal,
+        use_pdl=use_pdl,
     )
     key = (
         int(n),
@@ -1391,6 +1583,7 @@ def compile_nvfp4_tc_gemv(
         eff_warps,
         n_per_cta,
         alpha_reciprocal,
+        use_pdl,
     )
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -1409,7 +1602,7 @@ def compile_nvfp4_tc_gemv(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.nvfp4_tc_gemv", 3, key
+                "gemm.blockscaled.nvfp4_tc_gemv", 5, key
             ),
         )
 
@@ -1471,3 +1664,39 @@ def compile_nvfp4_tc_gemv(
         )
 
     return attach_programs(run, raw)
+
+
+def compile_nvfp4_tc_gemv(
+    ordinal: int,
+    n: int,
+    in_features: int,
+    padded_k: int,
+    max_rows: int,
+    split_k: int,
+    warps: int,
+    n_per_cta: int = 16,
+    *,
+    alpha_reciprocal: bool = False,
+    use_pdl: bool | None = None,
+):
+    resolved_pdl = (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL")
+        if use_pdl is None
+        else bool(use_pdl)
+    )
+    return _compile_nvfp4_tc_gemv_cached(
+        ordinal,
+        n,
+        in_features,
+        padded_k,
+        max_rows,
+        split_k,
+        warps,
+        n_per_cta,
+        alpha_reciprocal,
+        resolved_pdl,
+    )
+
+
+compile_nvfp4_tc_gemv.cache_clear = _compile_nvfp4_tc_gemv_cached.cache_clear
+compile_nvfp4_tc_gemv.cache_info = _compile_nvfp4_tc_gemv_cached.cache_info
