@@ -2,11 +2,26 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
+from cutlass import Float32, Int32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cute.runtime import from_dlpack
 import pytest
 import torch
 import torch.nn.functional as F
 
+import b12x
+from b12x._lib.utils.device import current_cuda_stream
 from b12x.norm import mhc
+from b12x.preparation import PreparationSession
 from b12x.testing.mhc import (
     make_inputs as _make_inputs,
     pre_reference as _mhc_pre_reference,
@@ -613,3 +628,419 @@ def test_lagged_post_pre_tf32_small_projection_tile(
             )
     finally:
         graph.reset()
+
+
+@pytest.mark.parametrize("operation", ["pre", "post_pre"])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32, None])
+def test_lagged_tf32_tma_prepared_storage_offsets(operation, weight_dtype, mhc_session):
+    device = require_sm120()
+    capacity, live, hidden = 1024, 9, 5120
+    residual, x, fn, scale, bias = _make_inputs(
+        tokens=capacity, hidden_size=hidden, seed=9153, device=device
+    )
+    prev_post = torch.rand((capacity, 4), device=device)
+    prev_comb = torch.rand((capacity, 4, 4), device=device)
+    incoming = torch.rand((capacity, 4), device=device)
+    weight = (
+        None
+        if weight_dtype is None
+        else torch.linspace(0.5, 1.5, hidden, device=device, dtype=weight_dtype)
+    )
+    options = dict(
+        pre_mix=incoming,
+        norm_weight=weight,
+        norm_eps=0.0 if weight is None else 1e-20,
+        rms_eps=1e-20,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+    )
+    args = (
+        (residual, fn, scale, bias)
+        if operation == "pre"
+        else (x, residual, prev_post, prev_comb, fn, scale, bias)
+    )
+    # Unweighted lagged calls use the native prepared route by contract.
+    backend = "native" if weight is None else "tf32_tma"
+    plan = prepare(
+        mhc_session,
+        operation,
+        args,
+        options,
+        backend=backend,
+        lagged_prepare=weight is None,
+    )
+    assert plan.prepared.selection.config.backend == backend
+
+    def clone_offset(tensor, offset_bytes: int):
+        assert offset_bytes % tensor.element_size() == 0
+        offset = offset_bytes // tensor.element_size()
+        storage = tensor.new_empty(tensor.numel() + offset)
+        view = storage[offset:].view_as(tensor)
+        view.copy_(tensor)
+        assert view.is_contiguous() and view.data_ptr() % 16 == offset_bytes
+        return view
+
+    def make_binding(y_offset_bytes: int = 0, out_offset_bytes: int = 0, y_alias=None):
+        out = torch.empty_like(residual)
+        y = torch.empty_like(x)
+        (spec,) = plan.scratch_specs()
+        return mhc.bind(
+            plan,
+            tokens=capacity,
+            scratch=torch.empty(spec.shape, dtype=spec.dtype, device=device),
+            out=clone_offset(out, out_offset_bytes) if out_offset_bytes else out,
+            y=(
+                y_alias
+                if y_alias is not None
+                else clone_offset(y, y_offset_bytes)
+                if y_offset_bytes
+                else y
+            ),
+            post=torch.empty_like(prev_post),
+            comb=torch.empty_like(prev_comb),
+            pre_out=torch.empty_like(incoming),
+        )
+
+    def run(rows, binding, res, x_in, norm, fn_in=fn):
+        kwargs = {
+            **options,
+            "binding": binding,
+            "norm_weight": norm,
+            "pre_mix": incoming[:rows],
+        }
+        if operation == "pre":
+            return mhc.run_pre(res[:rows], fn_in, scale, bias, **kwargs)
+        return mhc.run_post_pre(
+            x_in[:rows],
+            res[:rows],
+            prev_post[:rows],
+            prev_comb[:rows],
+            fn_in,
+            scale,
+            bias,
+            **kwargs,
+        )
+
+    def outputs(binding):
+        return (
+            binding.out,
+            binding.post_buffer,
+            binding.comb_buffer,
+            binding.y,
+            binding.pre_out,
+        )
+
+    aligned = make_binding()
+    run(live, aligned, residual, x, weight)
+    torch.cuda.synchronize(device)
+
+    # Exercise both 4-byte (word) and 2-byte (halfword) offsets for BF16 non-TMA
+    # operands while keeping TMA operands (out, fn) 16-byte aligned.
+    offset_cases = (4, 2) if weight is not None else (0,)
+    for offset_bytes in offset_cases:
+        narrow = make_binding(y_offset_bytes=offset_bytes)
+        offset_residual = (
+            clone_offset(residual, offset_bytes) if offset_bytes else residual
+        )
+        offset_x = clone_offset(x, offset_bytes) if offset_bytes else x
+        if weight is None or not offset_bytes:
+            offset_weight = weight
+        else:
+            w_off = max(offset_bytes, weight.element_size())
+            offset_weight = clone_offset(weight, w_off)
+
+        # Zero rows return without touching backing buffers. Nine live rows
+        # exercise a partially filled eight-row finalizer group.
+        for tensor in outputs(narrow):
+            tensor.fill_(float("nan"))
+        empty = run(0, narrow, offset_residual, offset_x, offset_weight)
+        assert all(tensor.shape[0] == 0 for tensor in empty)
+        assert all(torch.isnan(tensor).all() for tensor in outputs(narrow))
+
+        allocated = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        run(live, narrow, offset_residual, offset_x, offset_weight)
+        torch.cuda.synchronize(device)
+        assert (
+            torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
+        )
+        for got, expected in zip(outputs(narrow), outputs(aligned), strict=True):
+            torch.testing.assert_close(got[:live], expected[:live], rtol=0, atol=0)
+            assert torch.isnan(got[live:]).all()
+
+    if backend == "tf32_tma":
+        # TMA operands (out and fn) must fail closed on non-16-byte alignment
+        # without silently cloning or mutating outputs.
+        bad_out_binding = make_binding(out_offset_bytes=4)
+        for tensor in outputs(bad_out_binding):
+            tensor.fill_(float("nan"))
+        allocated = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            run(live, bad_out_binding, residual, x, weight)
+        assert (
+            torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
+        )
+        assert all(torch.isnan(tensor).all() for tensor in outputs(bad_out_binding))
+
+        bad_fn = clone_offset(fn, 4)
+        clean_binding = make_binding()
+        for tensor in outputs(clean_binding):
+            tensor.fill_(float("nan"))
+        allocated = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            run(live, clean_binding, residual, x, weight, fn_in=bad_fn)
+        assert (
+            torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
+        )
+        assert all(torch.isnan(tensor).all() for tensor in outputs(clean_binding))
+
+    # Supply the alias through the same prepared API as the valid offset case.
+    offset_residual = clone_offset(residual, 4) if weight is not None else residual
+    offset_x = clone_offset(x, 4) if weight is not None else x
+    offset_weight = clone_offset(weight, 4) if weight is not None else None
+    y_alias = offset_residual.view(-1)[: capacity * hidden].view_as(x)
+    with pytest.raises(ValueError, match="y output must not alias"):
+        run(
+            live,
+            make_binding(y_alias=y_alias),
+            offset_residual,
+            offset_x,
+            offset_weight,
+        )
+
+
+@dsl_user_op
+def _nanosleep_u32(ns: Int32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int32(ns).ir_value(loc=loc, ip=ip)],
+        "nanosleep.u32 $0;",
+        "r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+class _SlowPdlProducer:
+    @cute.jit
+    def __call__(
+        self,
+        res_flat: cute.Tensor,
+        x_flat: cute.Tensor,
+        mix_flat: cute.Tensor,
+        n_res: Int32,
+        n_x: Int32,
+        n_mix: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(res_flat, x_flat, mix_flat, n_res, n_x, n_mix).launch(
+            grid=((n_res + Int32(255)) // Int32(256), 1, 1),
+            block=(256, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        res_flat: cute.Tensor,
+        x_flat: cute.Tensor,
+        mix_flat: cute.Tensor,
+        n_res: Int32,
+        n_x: Int32,
+        n_mix: Int32,
+    ):
+        cute.arch.griddepcontrol_launch_dependents()
+        for _ in cutlass.range_constexpr(8):
+            _nanosleep_u32(Int32(1_000_000))
+        idx = Int32(cute.arch.block_idx()[0]) * Int32(256) + Int32(
+            cute.arch.thread_idx()[0]
+        )
+        if idx < n_res:
+            res_flat[idx] = Float32(2.0).to(cutlass.BFloat16)
+        if idx < n_x:
+            x_flat[idx] = Float32(1.5).to(cutlass.BFloat16)
+        if idx < n_mix:
+            mix_flat[idx] = Float32(0.25)
+
+
+def _run_lagged_tf32_tma_pdl_cuda_graph_raw_case(operation: str) -> None:
+    from b12x.norm.mhc import _kernels
+
+    assert _kernels._MHC_PDL is True
+    device = torch.device("cuda")
+    capacity, live, hidden = 1024, 16, 5120
+    residual, x, fn, scale, bias = _make_inputs(
+        tokens=capacity, hidden_size=hidden, seed=92164, device=device
+    )
+    prev_post = torch.full((capacity, 4), 0.5, dtype=torch.float32, device=device)
+    prev_comb = (
+        torch.eye(4, dtype=torch.float32, device=device)
+        .unsqueeze(0)
+        .expand(capacity, 4, 4)
+        .contiguous()
+    )
+    incoming = torch.full((capacity, 4), 0.25, dtype=torch.float32, device=device)
+    weight = torch.linspace(0.5, 1.5, hidden, dtype=torch.bfloat16, device=device)
+    options = dict(
+        pre_mix=incoming,
+        norm_weight=weight,
+        norm_eps=1e-20,
+        rms_eps=1e-20,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+    )
+    args = (
+        (residual, fn, scale, bias)
+        if operation == "pre"
+        else (x, residual, prev_post, prev_comb, fn, scale, bias)
+    )
+
+    session = PreparationSession()
+    plan = prepare(session, operation, args, options, backend="tf32_tma")
+    assert plan.prepared.selection.config.backend == "tf32_tma"
+    (spec,) = plan.scratch_specs()
+    binding = mhc.bind(
+        plan,
+        tokens=capacity,
+        scratch=torch.empty(spec.shape, dtype=spec.dtype, device=device),
+        out=torch.empty_like(residual),
+        y=torch.empty_like(x),
+        post=torch.empty_like(prev_post),
+        comb=torch.empty_like(prev_comb),
+        pre_out=torch.empty_like(incoming),
+    )
+    session.freeze()
+
+    res_live = residual[:live]
+    x_live = x[:live]
+    mix_live = incoming[:live]
+    live_options = {**options, "pre_mix": mix_live, "binding": binding}
+    live_args = (
+        (res_live, fn, scale, bias)
+        if operation == "pre"
+        else (x_live, res_live, prev_post[:live], prev_comb[:live], fn, scale, bias)
+    )
+
+    producer = _SlowPdlProducer()
+    res_ct = from_dlpack(res_live.view(-1), assumed_align=16)
+    x_ct = from_dlpack(x_live.view(-1), assumed_align=16)
+    mix_ct = from_dlpack(mix_live.view(-1), assumed_align=16)
+    compiled_prod = cute.compile(
+        producer,
+        res_ct,
+        x_ct,
+        mix_ct,
+        Int32(res_live.numel()),
+        Int32(x_live.numel()),
+        Int32(mix_live.numel()),
+        current_cuda_stream(),
+    )
+
+    # Warm up outside graph capture.
+    compiled_prod(
+        res_ct,
+        x_ct,
+        mix_ct,
+        Int32(res_live.numel()),
+        Int32(x_live.numel()),
+        Int32(mix_live.numel()),
+        current_cuda_stream(),
+    )
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with session.capture(), torch.cuda.graph(graph):
+            compiled_prod(
+                res_ct,
+                x_ct,
+                mix_ct,
+                Int32(res_live.numel()),
+                Int32(x_live.numel()),
+                Int32(mix_live.numel()),
+                current_cuda_stream(),
+            )
+            if operation == "pre":
+                actual = mhc.run_pre(*live_args, **live_options)
+            else:
+                actual = mhc.run_post_pre(*live_args, **live_options)
+
+        for _ in range(3):
+            res_live.zero_()
+            x_live.zero_()
+            mix_live.zero_()
+            for out_t in (*actual, binding.pre_out[:live]):
+                out_t.fill_(float("nan"))
+            torch.cuda.synchronize(device)
+            graph.replay()
+            torch.cuda.synchronize(device)
+
+            zeros = int((actual[0] == 0).sum().item())
+            assert zeros == 0, (
+                f"{operation} observed {zeros}/{actual[0].numel()} stale zeros"
+            )
+            expected_res = (
+                torch.full_like(res_live, 2.0)
+                if operation == "pre"
+                else _mhc_post_reference(
+                    torch.full_like(x_live, 1.5),
+                    torch.full_like(res_live, 2.0),
+                    prev_post[:live],
+                    prev_comb[:live],
+                )
+            )
+            torch.testing.assert_close(actual[0], expected_res, rtol=0, atol=0.008)
+            expected = _lagged_reference(
+                actual[0],
+                fn,
+                scale,
+                bias,
+                torch.full_like(mix_live, 0.25),
+                weight,
+            )
+            for got, want in zip(
+                (*actual[1:], binding.pre_out[:live]), expected, strict=True
+            ):
+                assert bool(torch.isfinite(got).all())
+                torch.testing.assert_close(
+                    got,
+                    want,
+                    rtol=2e-5,
+                    atol=0.008 if got.dtype == torch.bfloat16 else 4e-5,
+                )
+    finally:
+        graph.reset()
+
+
+@pytest.mark.parametrize("operation", ["pre", "post_pre"])
+def test_lagged_tf32_tma_pdl_cuda_graph_raw_safety(operation):
+    """Consumer PDL must wait for an early-releasing producer before reading inputs."""
+    require_sm120()
+    b12x_parent = str(Path(b12x.__file__).resolve().parents[1])
+    repo_root = str(Path(__file__).resolve().parents[4])
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    py_path = os.pathsep.join(
+        p for p in (b12x_parent, repo_root, existing_pp) if p
+    )
+    env = {**os.environ, "B12X_MHC_PDL": "1", "PYTHONPATH": py_path}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from tests.experimental.b12x.norm.test_mhc_lagged import "
+                "_run_lagged_tf32_tma_pdl_cuda_graph_raw_case; "
+                f"_run_lagged_tf32_tma_pdl_cuda_graph_raw_case({operation!r})"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"B12X_MHC_PDL=1 CUDA Graph RAW check failed for {operation}:\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
