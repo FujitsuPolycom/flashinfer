@@ -2173,6 +2173,8 @@ def _dynamic_route_plan_kernel(
     expert_tile_base,
     barrier_count,
     barrier_epoch,
+    task_head,
+    p2_task_head,
     live_routes,
     NUM_EXPERTS: tl.constexpr,
     TILE_M: tl.constexpr,
@@ -2182,6 +2184,8 @@ def _dynamic_route_plan_kernel(
     """Initialize grouped routing and its resident-grid barrier in one CTA."""
     tl.store(barrier_count, 0)
     tl.store(barrier_epoch, 0)
+    tl.store(task_head, 0)
+    tl.store(p2_task_head, 0)
     experts = tl.arange(0, BLOCK_E)
     expert_mask = experts < NUM_EXPERTS
     tl.store(row_counts + experts, 0, mask=expert_mask)
@@ -2212,6 +2216,8 @@ def _prequant_route_init_zero_kernel(
     expert_write_rows,
     barrier_count,
     barrier_epoch,
+    task_head,
+    p2_task_head,
     NUM_EXPERTS: tl.constexpr,
     BLOCK_E: tl.constexpr,
     RESET_BARRIER: tl.constexpr,
@@ -2221,6 +2227,8 @@ def _prequant_route_init_zero_kernel(
     mask = experts < NUM_EXPERTS
     tl.store(row_counts + experts, 0, mask=mask)
     tl.store(expert_write_rows + experts, 0, mask=mask)
+    tl.store(task_head, 0)
+    tl.store(p2_task_head, 0)
     if RESET_BARRIER:
         tl.store(barrier_count, 0)
         tl.store(barrier_epoch, 0)
@@ -12486,7 +12494,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            23,
+            24,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -12813,6 +12821,8 @@ def _launch_dynamic_flat(
     if volatile_launch_state and not external_route_plan:
         barrier_count.zero_()
         barrier_epoch.zero_()
+        task_head.zero_()
+        producers_done_count.zero_()
 
     if external_route_plan:
         block_e = 1 << (int(E) - 1).bit_length()
@@ -12835,6 +12845,8 @@ def _launch_dynamic_flat(
                 expert_write_rows,
                 barrier_count,
                 barrier_epoch,
+                task_head,
+                producers_done_count,
                 NUM_EXPERTS=E,
                 BLOCK_E=block_e,
                 RESET_BARRIER=not full_route_plan,
@@ -12905,6 +12917,8 @@ def _launch_dynamic_flat(
                 expert_tile_base,
                 barrier_count,
                 barrier_epoch,
+                task_head,
+                producers_done_count,
                 routed_rows,
                 NUM_EXPERTS=E,
                 TILE_M=selected_tile_m,

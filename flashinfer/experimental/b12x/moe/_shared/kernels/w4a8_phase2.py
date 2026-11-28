@@ -33,6 +33,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import e2m1x8_to_qmma_e2m1x8, mxfp8_mma_m16n8k32_f32_e2m1
 from b12x._lib.intrinsics.atomics import (
+    atomic_add_global_i32,
     ld_shared_u32,
     red_add_global_bf16x2,
     red_add_global_v4_bf16x2,
@@ -120,6 +121,9 @@ class W4A8MaterializedPhase2Kernel:
             self.num_warps = 4
             self.stages = 3
             self.launch_cta_budget = 2
+            assert self.fused_groups == 1, (
+                "M128 phase 2 work stealing requires single-group CTAs"
+            )
         else:
             self.tile_m = type(self).tile_m
             self.tile_k = type(self).tile_k
@@ -195,6 +199,8 @@ class W4A8MaterializedPhase2Kernel:
         max_active_clusters: cutlass.Int32,
         num_pairs: cutlass.Int32,
         stream: cuda.CUstream,
+        task_head: cute.Tensor | None = None,
+        p1_task_head: cute.Tensor | None = None,
     ):
         # Fused route groups own disjoint CSF slots and decoded-row scratch.
         assert (
@@ -202,6 +208,7 @@ class W4A8MaterializedPhase2Kernel:
             or self.fused_topk == 0
             or (self.direct_routes and self.fused_groups == 2 and self.num_warps == 4)
         )
+        assert not (self.tile_m == 128 and self.fused_groups > 1)
         grid_z = max_active_clusters * Int32(self.launch_cta_budget)
         if cutlass.const_expr(self.direct_routes):
             grid_z = num_pairs * packed_output_tiles * Int32(256 // self.tile_n)
@@ -224,6 +231,8 @@ class W4A8MaterializedPhase2Kernel:
             intermediate_tiles,
             packed_output_tiles,
             num_pairs,
+            task_head,
+            p1_task_head,
         ).launch(
             grid=(1, 1, grid_z),
             block=[self.threads_per_cta * self.fused_groups, 1, 1],
@@ -1626,12 +1635,17 @@ class W4A8MaterializedPhase2Kernel:
         intermediate_tiles: cutlass.Int32,
         packed_output_tiles: cutlass.Int32,
         num_pairs: cutlass.Int32,
+        task_head: cute.Tensor | None = None,
+        p1_task_head: cute.Tensor | None = None,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         _, _, bidz = cute.arch.block_idx()
         _, _, gdimz = cute.arch.grid_dim()
         tid = Int32(tidx)
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        if cutlass.const_expr(p1_task_head is not None):
+            if Int32(bidz) == Int32(0) and tid == Int32(0):
+                p1_task_head[Int32(0)] = Int32(0)
 
         smem = cutlass.utils.SmemAllocator()
 
@@ -1816,7 +1830,27 @@ class W4A8MaterializedPhase2Kernel:
         source_m_tiles = expert_tile_base[num_experts].to(Int32)
         total_source_halves = source_m_tiles * Int32(self.source_halves)
         task_tail = total_source_halves * output_tiles
+        use_dyn = (
+            self.tile_m == 128 and self.fused_groups == 1 and task_head is not None
+        )
+        slot_shared = None
+        if cutlass.const_expr(use_dyn):
+            slot_shared = smem.allocate_tensor(
+                cutlass.Int32,
+                cute.make_layout((1,)),
+                byte_alignment=16,
+            )
         task_slot = Int32(bidz)
+        if cutlass.const_expr(use_dyn):
+            if task_tail > Int32(0):
+                if tid == Int32(0):
+                    slot_shared[Int32(0)] = atomic_add_global_i32(
+                        get_ptr_as_int64(task_head, Int32(0)), Int32(1)
+                    )
+                cute.arch.sync_threads()
+                task_slot = slot_shared[Int32(0)]
+            else:
+                task_slot = task_tail
         while task_slot < task_tail:
             output_tile = Int32(0)
             source_half = Int32(0)
@@ -1884,8 +1918,12 @@ class W4A8MaterializedPhase2Kernel:
                     else:
                         self._run_task(*task_args)
                 elif cutlass.const_expr(self.tile_m == 128):
-                    if valid_rows <= Int32(32):
+                    if valid_rows <= Int32(16):
+                        self._run_task_m128(*task_args, 16)
+                    elif valid_rows <= Int32(32):
                         self._run_task_m128(*task_args, 32)
+                    elif valid_rows <= Int32(48):
+                        self._run_task_m128(*task_args, 48)
                     elif valid_rows <= Int32(64):
                         self._run_task_m128(*task_args, 64)
                     elif valid_rows <= Int32(96):
@@ -1894,7 +1932,16 @@ class W4A8MaterializedPhase2Kernel:
                         self._run_task_m128(*task_args, 128)
                 else:
                     self._run_task(*task_args)
-            task_slot += Int32(gdimz)
+            if cutlass.const_expr(use_dyn):
+                cute.arch.sync_threads()
+                if tid == Int32(0):
+                    slot_shared[Int32(0)] = atomic_add_global_i32(
+                        get_ptr_as_int64(task_head, Int32(0)), Int32(1)
+                    )
+                cute.arch.sync_threads()
+                task_slot = slot_shared[Int32(0)]
+            else:
+                task_slot += Int32(gdimz)
 
 
 __all__ = ["W4A8MaterializedPhase2Kernel"]

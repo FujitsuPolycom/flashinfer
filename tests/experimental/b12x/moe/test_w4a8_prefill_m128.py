@@ -1426,3 +1426,870 @@ def test_w4a8_m128_output_alignment_fallback_and_rejection(deterministic: bool):
             deterministic=deterministic,
             output=out2,
         )
+
+
+@pytest.mark.parametrize("max_active_clusters", [2, 64])
+def test_w4a8_m128_internal_replay_covers_short_strip_and_empty_routes(
+    max_active_clusters,
+):
+    device = require_b12x()
+    m, k, n, expert_count = 160, 512, 704, 4
+    experts, *_ = _build_experts(expert_count, k, n, device, seed=700)
+    gen = torch.Generator(device=device).manual_seed(701)
+    # Four expert tiles yield 44 up-projection tasks across N64 strips of
+    # three, with a two-tile final strip. The grid limits straddle 44.
+    counts = (16, 17, 48, 49)
+    nonempty = torch.repeat_interleave(
+        torch.arange(expert_count, device=device),
+        torch.tensor(counts, device=device),
+    )
+    assert (max_active_clusters > expert_count * (n // 64)) == (
+        max_active_clusters == 64
+    )
+    ids = torch.full((m, 1), -1, dtype=torch.int64, device=device)
+    ids[: nonempty.numel(), 0] = nonempty
+    weights = ids.ge(0).to(torch.float32)
+    a, scales = _quantize_mxfp8(
+        torch.randn((m, k), generator=gen, dtype=torch.bfloat16, device=device) * 0.25
+    )
+    out = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+
+    plan = fused_moe.plan_execution(
+        experts=experts,
+        capacity=fused_moe.ExecutionCapacity(
+            max_tokens=m, top_k=1, input_format="mxfp8"
+        ),
+        routing=fused_moe.RoutingSpec(deterministic_output=True),
+        override=MoeDecodeConfig(
+            backend="dynamic",
+            route_planner="internal",
+            max_active_clusters=max_active_clusters,
+            dynamic_tile_m=128,
+            dynamic_route_mode="grouped",
+        ),
+    )
+    session = PreparationSession(compile_workers=0, autotune=False)
+    prepared = {}
+
+    def prepare(state):
+        scratch = [
+            torch.zeros(spec.nbytes, dtype=spec.dtype, device=device)
+            for spec in state.scratch.scratch_specs()
+        ]
+        binding = state.bind(
+            a=a,
+            a_scales=scales,
+            topk_ids=ids,
+            topk_weights=weights,
+            output=out,
+            scratch=scratch,
+            input_scales_static=True,
+        )
+        call = PreparedCall(run=lambda: state.run(binding))
+        prepared["run"] = call.run
+        return call
+
+    session.prepare((plan.request(name="internal_m128", prepare_call=prepare),))
+    run = prepared["run"]
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with session.capture(), torch.cuda.graph(graph):
+        run()
+    try:
+        for step in range(5):
+            x = torch.randn((m, k), generator=gen, dtype=torch.bfloat16, device=device)
+            next_a, next_scales = _quantize_mxfp8(x * 0.25)
+            a.copy_(next_a)
+            scales.copy_(next_scales)
+            ids.fill_(-1)
+            if step % 2 == 0:
+                ids[: nonempty.numel(), 0] = (nonempty + step) % expert_count
+            weights.copy_(ids.ge(0))
+            out.fill_(float("nan"))
+            ref = _run_moe(
+                experts,
+                a_vals=a,
+                a_scales=scales,
+                topk_ids=ids,
+                topk_weights=weights,
+                tile_m=64,
+                route_planner="internal",
+                deterministic=True,
+            )
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            if step % 2:
+                assert torch.count_nonzero(ref).item() == 0
+            else:
+                last_rows = slice(nonempty.numel() - counts[-1], nonempty.numel())
+                assert ref[last_rows, -128:].ne(0).any()
+                dropped = out.clone()
+                dropped[last_rows, -128:] = 0
+                with pytest.raises(AssertionError):
+                    torch.testing.assert_close(dropped, ref, rtol=0, atol=0)
+    finally:
+        graph.reset()
+        session.close()
+
+
+def test_w4a8_m128_worksteal_swizzle_buckets_and_reset_contracts():
+    """CPU-only verification of N3/N8 strip swizzles, compute_m buckets, and reset contracts."""
+    import inspect
+
+    from b12x.moe._shared.kernels.w4a8_phase1 import W4A8MaterializedPhase1Kernel
+    from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
+    from b12x.moe.fused_moe import _impl
+
+    def _strip_swizzle(
+        task_slot: int, total_source_halves: int, output_tiles: int, group_n: int
+    ):
+        full_strips = output_tiles // group_n
+        strip_tasks = total_source_halves * group_n
+        full_strip_tasks = full_strips * strip_tasks
+        if task_slot < full_strip_tasks:
+            strip_idx = task_slot // strip_tasks
+            rem = task_slot % strip_tasks
+            return strip_idx * group_n + (rem % group_n), rem // group_n
+        rem_n = max(output_tiles - full_strips * group_n, 1)
+        rem = task_slot - full_strip_tasks
+        return full_strips * group_n + (rem % rem_n), rem // rem_n
+
+    # Verify N3 (Phase 1, including output_tiles < 3) and N8 (Phase 2) are exact bijections.
+    for group_n, tile_counts in (
+        (3, (1, 2, 3, 4, 5, 9, 11, 12)),
+        (8, (1, 2, 7, 8, 9, 16, 17)),
+    ):
+        for output_tiles in tile_counts:
+            for total_source_halves in (1, 2, 5):
+                expected = {
+                    (ot, sh)
+                    for ot in range(output_tiles)
+                    for sh in range(total_source_halves)
+                }
+                got = [
+                    _strip_swizzle(slot, total_source_halves, output_tiles, group_n)
+                    for slot in range(total_source_halves * output_tiles)
+                ]
+                assert len(got) == len(expected)
+                assert set(got) == expected
+
+    # Verify all six M128 compute_m buckets in Phase 1 and Phase 2 plus SMEM/fused_groups invariants.
+    for n64_repacked in (False, True):
+        p1 = W4A8MaterializedPhase1Kernel(
+            source_tile_m=128, n64_repacked=n64_repacked, num_topk=1
+        )
+        p2 = W4A8MaterializedPhase2Kernel(source_tile_m=128, n64_repacked=n64_repacked)
+        assert p1.fast_m128_src and p1.tile_m == 128 and p1.tile_n == 64
+        assert p1.slot_smem_offset >= p1.csf_warp_scratch_offset + p1.num_warps * 128
+        assert p1.shared_words * 4 >= p1.slot_smem_offset + 16
+        assert p2.tile_m == 128 and p2.tile_n == 128 and p2.fused_groups == 1
+
+        rows_per_iter = p1.threads_per_cta // 4
+        for compute_m in (16, 32, 48, 64, 96, 128):
+            assert compute_m % 16 == 0 and compute_m % 8 == 0
+            row_iters = (compute_m + rows_per_iter - 1) // rows_per_iter
+            covered_p1 = {
+                (tid >> 2) + r * rows_per_iter
+                for r in range(row_iters)
+                for tid in range(p1.threads_per_cta)
+                if (tid >> 2) + r * rows_per_iter < compute_m
+            }
+            assert covered_p1 == set(range(compute_m))
+            rows_per_warp = compute_m // 4
+            assert rows_per_warp % 2 == 0
+            covered_p2 = {
+                w * rows_per_warp + rp * 2 + (lane >> 4)
+                for w in range(p2.num_warps)
+                for rp in range(rows_per_warp // 2)
+                for lane in range(32)
+            }
+            assert covered_p2 == set(range(compute_m))
+            assert compute_m * (272 + 4 + 4) <= p2.shared_bytes
+
+    # Verify counter-reset parameter contracts across route planners and phase kernels.
+    assert "task_head" in _impl._dynamic_route_plan_kernel.arg_names
+    assert "p2_task_head" in _impl._dynamic_route_plan_kernel.arg_names
+    assert "task_head" in _impl._prequant_route_init_zero_kernel.arg_names
+    assert "p2_task_head" in _impl._prequant_route_init_zero_kernel.arg_names
+    p1_params = inspect.signature(W4A8MaterializedPhase1Kernel.__call__).parameters
+    p2_params = inspect.signature(W4A8MaterializedPhase2Kernel.__call__).parameters
+    assert "task_head" in p1_params and "p2_task_head" in p1_params
+    assert "task_head" in p2_params and "p1_task_head" in p2_params
+
+
+def test_w4a8_m128_triton_route_plan_kernels_zero_worksteal_counters():
+    """Verify both external Triton route-plan kernels zero poisoned task_head and p2_task_head."""
+    from b12x.moe.fused_moe import _impl, _preparation
+
+    device = require_b12x()
+    num_experts = 8
+    block_e = 8
+    tile_m = 128
+
+    # Warmup paths in _preparation.py must match both Triton kernel signatures.
+    _preparation.compile_dynamic_route_plan(
+        {
+            "num_experts": num_experts,
+            "tile_m": tile_m,
+            "ids_dtype": "int32",
+            "prequantized_input": False,
+        },
+        device.index or 0,
+    )
+    _preparation.compile_dynamic_route_plan(
+        {
+            "num_experts": num_experts,
+            "tile_m": tile_m,
+            "ids_dtype": "int32",
+            "prequantized_input": True,
+            "num_topk": 2,
+            "full_route_plan": True,
+            "store_pair_idx": True,
+        },
+        device.index or 0,
+    )
+
+    topk_ids = torch.tensor([0, 0, 3, -1, 7, 3], dtype=torch.int32, device=device)
+    row_counts = torch.full((num_experts,), 99, dtype=torch.int32, device=device)
+    expert_write_rows = torch.full((num_experts,), 88, dtype=torch.int32, device=device)
+    expert_tile_base = torch.full(
+        (num_experts + 1,), -1, dtype=torch.int32, device=device
+    )
+    barrier_count = torch.tensor([55], dtype=torch.int32, device=device)
+    barrier_epoch = torch.tensor([44], dtype=torch.int32, device=device)
+    task_head = torch.tensor([999], dtype=torch.int32, device=device)
+    p2_task_head = torch.tensor([777], dtype=torch.int32, device=device)
+
+    _impl._dynamic_route_plan_kernel[(1,)](
+        topk_ids,
+        row_counts,
+        expert_tile_base,
+        barrier_count,
+        barrier_epoch,
+        task_head,
+        p2_task_head,
+        topk_ids.numel(),
+        NUM_EXPERTS=num_experts,
+        TILE_M=tile_m,
+        BLOCK_E=block_e,
+        BLOCK_ROUTES=_impl._DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS,
+        num_warps=8,
+    )
+    torch.cuda.synchronize()
+    assert barrier_count.item() == 0
+    assert barrier_epoch.item() == 0
+    assert task_head.item() == 0
+    assert p2_task_head.item() == 0
+    assert expert_tile_base[-1].item() == 3  # experts 0, 3, 7 each get 1 tile
+
+    for reset_barrier in (False, True):
+        barrier_count.fill_(55)
+        barrier_epoch.fill_(44)
+        task_head.fill_(999)
+        p2_task_head.fill_(777)
+        _impl._prequant_route_init_zero_kernel[(1,)](
+            row_counts,
+            expert_write_rows,
+            barrier_count,
+            barrier_epoch,
+            task_head,
+            p2_task_head,
+            NUM_EXPERTS=num_experts,
+            BLOCK_E=block_e,
+            RESET_BARRIER=reset_barrier,
+            num_warps=4,
+        )
+        torch.cuda.synchronize()
+        assert task_head.item() == 0
+        assert p2_task_head.item() == 0
+        if reset_barrier:
+            assert barrier_count.item() == 0
+            assert barrier_epoch.item() == 0
+
+
+@pytest.mark.parametrize(("inter_tiles", "n64_tail"), [(1, False), (6, True)])
+def test_w4a8_m128_phase1_worksteal_n3_swizzle_and_empty_direct(
+    inter_tiles: int, n64_tail: bool
+):
+    """Direct SM120 Phase-1 work-stealing across output_tiles < 3 and = 11, all 6 buckets, and empty."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_ptr
+
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x.moe._shared.kernels.w4a8_phase1 import W4A8MaterializedPhase1Kernel
+
+    device = require_b12x()
+    E = 6
+    counts = (16, 17, 48, 64, 96, 128)
+    input_k128_tiles = 2
+    packed_w13_tiles = inter_tiles
+    rows_capacity = E * 128
+    words_per_row = inter_tiles * 32
+    inter_total_words = rows_capacity * words_per_row + inter_tiles * rows_capacity
+
+    gen = torch.Generator(device="cpu").manual_seed(710 + inter_tiles)
+    packed_a = (
+        torch.randint(
+            0x30,
+            0x48,
+            (rows_capacity * input_k128_tiles * 32 * 4,),
+            generator=gen,
+            dtype=torch.uint8,
+        )
+        .view(torch.uint32)
+        .to(device)
+    )
+    scale_storage = torch.full(
+        (rows_capacity * input_k128_tiles * 4,),
+        0x7F,
+        dtype=torch.uint8,
+        device=device,
+    )
+    w13_rp = torch.randint(
+        0,
+        1 << 30,
+        (E * packed_w13_tiles * input_k128_tiles * 4096,),
+        generator=gen,
+        dtype=torch.int32,
+    ).to(device=device, dtype=torch.uint32)
+    w13_sfb_rp = torch.full(
+        (E * packed_w13_tiles * input_k128_tiles * 256,),
+        0x7F7F7F7F,
+        dtype=torch.int32,
+        device=device,
+    ).to(torch.uint32)
+    token_map = torch.arange(rows_capacity, dtype=torch.int32, device=device)
+    token_weights = torch.ones((rows_capacity,), dtype=torch.float32, device=device)
+    task_expert = torch.repeat_interleave(
+        torch.arange(E, dtype=torch.int32, device=device), inter_tiles
+    )
+    task_valid = torch.repeat_interleave(
+        torch.tensor(counts, dtype=torch.int32, device=device), inter_tiles
+    )
+    expert_base = torch.arange(E + 1, dtype=torch.int32, device=device)
+    alpha = torch.ones((E,), dtype=torch.float32, device=device)
+    input_gs = torch.ones((E,), dtype=torch.float32, device=device)
+    lut = torch.zeros((1,), dtype=torch.uint8, device=device)
+    rot = torch.zeros((1,), dtype=torch.float16, device=device)
+    task_head = torch.zeros((1,), dtype=torch.int32, device=device)
+    p2_task_head = torch.zeros((1,), dtype=torch.int32, device=device)
+
+    p1 = W4A8MaterializedPhase1Kernel(
+        source_tile_m=128,
+        n64_repacked=False,
+        n64_tail=n64_tail,
+        num_topk=1,
+    )
+
+    def _p(dtype, t, align=16):
+        return make_ptr(
+            dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
+        )
+
+    def _compile(use_dyn: bool):
+        @cute.jit
+        def _wrap(
+            pa_p,
+            sc_p,
+            w13_p,
+            sfb_p,
+            inter_p,
+            tm_p,
+            tw_p,
+            te_p,
+            tv_p,
+            eb_p,
+            al_p,
+            gs_p,
+            lut_p,
+            rot_p,
+            th_p,
+            p2h_p,
+            stream,
+        ):
+            pa_t = cute.make_tensor(
+                pa_p, cute.make_layout((packed_a.numel(),), stride=(1,))
+            )
+            sc_t = cute.make_tensor(
+                sc_p, cute.make_layout((scale_storage.numel(),), stride=(1,))
+            )
+            w13_t = cute.make_tensor(
+                w13_p, cute.make_layout((w13_rp.numel(),), stride=(1,))
+            )
+            sfb_t = cute.make_tensor(
+                sfb_p, cute.make_layout((w13_sfb_rp.numel(),), stride=(1,))
+            )
+            inter_t = cute.make_tensor(
+                inter_p, cute.make_layout((inter_total_words,), stride=(1,))
+            )
+            tm_t = cute.make_tensor(
+                tm_p, cute.make_layout((rows_capacity,), stride=(1,))
+            )
+            tw_t = cute.make_tensor(
+                tw_p, cute.make_layout((rows_capacity,), stride=(1,))
+            )
+            te_t = cute.make_tensor(
+                te_p, cute.make_layout((task_expert.numel(),), stride=(1,))
+            )
+            tv_t = cute.make_tensor(
+                tv_p, cute.make_layout((task_valid.numel(),), stride=(1,))
+            )
+            eb_t = cute.make_tensor(eb_p, cute.make_layout((E + 1,), stride=(1,)))
+            al_t = cute.make_tensor(al_p, cute.make_layout((E,), stride=(1,)))
+            gs_t = cute.make_tensor(gs_p, cute.make_layout((E,), stride=(1,)))
+            lut_t = cute.make_tensor(lut_p, cute.make_layout((1,), stride=(1,)))
+            rot_t = cute.make_tensor(rot_p, cute.make_layout((1,), stride=(1,)))
+            th_t = cute.make_tensor(th_p, cute.make_layout((1,), stride=(1,)))
+            p2h_t = cute.make_tensor(p2h_p, cute.make_layout((1,), stride=(1,)))
+            p1(
+                pa_t,
+                sc_t,
+                w13_t,
+                sfb_t,
+                inter_t,
+                tm_t,
+                tw_t,
+                te_t,
+                tv_t,
+                eb_t,
+                al_t,
+                gs_t,
+                lut_t,
+                rot_t,
+                cutlass.Int32(input_k128_tiles),
+                cutlass.Int32(inter_tiles),
+                cutlass.Int32(packed_w13_tiles),
+                cutlass.Int32(4),
+                stream,
+                task_head=th_t if use_dyn else None,
+                p2_task_head=p2h_t if use_dyn else None,
+            )
+
+        out_tmp = torch.zeros((inter_total_words,), dtype=torch.uint32, device=device)
+        return cute.compile(
+            _wrap,
+            _p(cutlass.Uint32, packed_a),
+            _p(cutlass.Uint8, scale_storage),
+            _p(cutlass.Uint32, w13_rp),
+            _p(cutlass.Uint32, w13_sfb_rp),
+            _p(cutlass.Uint32, out_tmp),
+            _p(cutlass.Int32, token_map, 4),
+            _p(cutlass.Float32, token_weights, 4),
+            _p(cutlass.Int32, task_expert, 4),
+            _p(cutlass.Int32, task_valid, 4),
+            _p(cutlass.Int32, expert_base, 4),
+            _p(cutlass.Float32, alpha, 4),
+            _p(cutlass.Float32, input_gs, 4),
+            _p(cutlass.Uint8, lut, 4),
+            _p(cutlass.Float16, rot, 4),
+            _p(cutlass.Int32, task_head, 4),
+            _p(cutlass.Int32, p2_task_head, 4),
+            current_cuda_stream(),
+        )
+
+    fn_static = _compile(False)
+    fn_dyn = _compile(True)
+    out_static = torch.zeros((inter_total_words,), dtype=torch.uint32, device=device)
+    out_dyn = torch.zeros((inter_total_words,), dtype=torch.uint32, device=device)
+
+    def _run(fn, out_buf, eb_buf):
+        fn(
+            _p(cutlass.Uint32, packed_a),
+            _p(cutlass.Uint8, scale_storage),
+            _p(cutlass.Uint32, w13_rp),
+            _p(cutlass.Uint32, w13_sfb_rp),
+            _p(cutlass.Uint32, out_buf),
+            _p(cutlass.Int32, token_map, 4),
+            _p(cutlass.Float32, token_weights, 4),
+            _p(cutlass.Int32, task_expert, 4),
+            _p(cutlass.Int32, task_valid, 4),
+            _p(cutlass.Int32, eb_buf, 4),
+            _p(cutlass.Float32, alpha, 4),
+            _p(cutlass.Float32, input_gs, 4),
+            _p(cutlass.Uint8, lut, 4),
+            _p(cutlass.Float16, rot, 4),
+            _p(cutlass.Int32, task_head, 4),
+            _p(cutlass.Int32, p2_task_head, 4),
+            current_cuda_stream(),
+        )
+        torch.cuda.synchronize()
+
+    _run(fn_static, out_static, expert_base)
+    task_head.zero_()
+    p2_task_head.fill_(12345)
+    _run(fn_dyn, out_dyn, expert_base)
+    assert p2_task_head.item() == 0
+    assert out_static.ne(0).any()
+    assert torch.equal(out_static, out_dyn)
+
+    # Empty launch (task_tail == 0): p2_task_head must still reset and task_head stays 0.
+    empty_base = torch.zeros((E + 1,), dtype=torch.int32, device=device)
+    out_empty = torch.zeros((inter_total_words,), dtype=torch.uint32, device=device)
+    task_head.zero_()
+    p2_task_head.fill_(9876)
+    _run(fn_dyn, out_empty, empty_base)
+    assert p2_task_head.item() == 0
+    assert task_head.item() == 0
+    assert out_empty.eq(0).all()
+
+
+def test_w4a8_m128_phase2_worksteal_counter_reset_and_empty_direct():
+    """Direct SM120 Phase-2 work-stealing across all 6 buckets, p1_task_head reset, and task_tail==0."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_ptr
+
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
+
+    device = require_b12x()
+    E = 6
+    counts = (16, 32, 48, 64, 96, 128)
+    M, N, K = E * 128, 512, 512
+    inter_tiles = N // 128
+    packed_out_tiles = K // 256
+    words_per_row = inter_tiles * 32
+    gen = torch.Generator(device="cpu").manual_seed(720)
+    inter_vals = torch.randint(
+        0x30, 0x48, (M * words_per_row * 4,), generator=gen, dtype=torch.uint8
+    ).view(torch.uint32)
+    inter_scales = torch.full((inter_tiles * M,), 0x7F7F7F7F, dtype=torch.int32).view(
+        torch.uint32
+    )
+    inter = torch.cat([inter_vals, inter_scales]).to(device)
+    down_rp = torch.randint(
+        0, 1 << 30, (E * K * (N // 32) * 4,), generator=gen, dtype=torch.int32
+    ).to(device=device, dtype=torch.uint32)
+    down_sfb = torch.full(
+        (E * (K // 128) * inter_tiles * 128,),
+        0x7F7F7F7F,
+        dtype=torch.int32,
+        device=device,
+    ).to(torch.uint32)
+    tok_map = torch.arange(M, dtype=torch.int32, device=device)
+    tok_w = torch.full((M,), 0.5, dtype=torch.float32, device=device)
+    task_expert = torch.repeat_interleave(
+        torch.arange(E, dtype=torch.int32, device=device), inter_tiles
+    )
+    task_valid = torch.repeat_interleave(
+        torch.tensor(counts, dtype=torch.int32, device=device), inter_tiles
+    )
+    expert_base = torch.arange(E + 1, dtype=torch.int32, device=device)
+    alpha = torch.ones((E,), dtype=torch.float32, device=device)
+    gs = torch.ones((E,), dtype=torch.float32, device=device)
+    lut = torch.zeros((1,), dtype=torch.uint8, device=device)
+    p2_head = torch.zeros((1,), dtype=torch.int32, device=device)
+    p1_head = torch.zeros((1,), dtype=torch.int32, device=device)
+
+    p2 = W4A8MaterializedPhase2Kernel(
+        source_tile_m=128,
+        n64_repacked=True,
+        deterministic_output=True,
+    )
+
+    def _p(dtype, t, align=16):
+        return make_ptr(
+            dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
+        )
+
+    def _compile(use_dyn: bool):
+        @cute.jit
+        def _wrap(
+            inter_p,
+            drp_p,
+            dsfb_p,
+            sc_p,
+            tm_p,
+            tw_p,
+            te_p,
+            tv_p,
+            eb_p,
+            al_p,
+            gs_p,
+            lut_p,
+            p2h_p,
+            p1h_p,
+            stream,
+        ):
+            inter_t = cute.make_tensor(
+                inter_p, cute.make_layout((inter.numel(),), stride=(1,))
+            )
+            drp_t = cute.make_tensor(
+                drp_p, cute.make_layout((down_rp.numel(),), stride=(1,))
+            )
+            dsfb_t = cute.make_tensor(
+                dsfb_p, cute.make_layout((down_sfb.numel(),), stride=(1,))
+            )
+            sc_t = cute.make_tensor(sc_p, cute.make_layout((M, K), stride=(K, 1)))
+            tm_t = cute.make_tensor(tm_p, cute.make_layout((M,), stride=(1,)))
+            tw_t = cute.make_tensor(tw_p, cute.make_layout((M,), stride=(1,)))
+            te_t = cute.make_tensor(
+                te_p, cute.make_layout((task_expert.numel(),), stride=(1,))
+            )
+            tv_t = cute.make_tensor(
+                tv_p, cute.make_layout((task_valid.numel(),), stride=(1,))
+            )
+            eb_t = cute.make_tensor(eb_p, cute.make_layout((E + 1,), stride=(1,)))
+            al_t = cute.make_tensor(al_p, cute.make_layout((E,), stride=(1,)))
+            gs_t = cute.make_tensor(gs_p, cute.make_layout((E,), stride=(1,)))
+            lut_t = cute.make_tensor(lut_p, cute.make_layout((1,), stride=(1,)))
+            p2h_t = cute.make_tensor(p2h_p, cute.make_layout((1,), stride=(1,)))
+            p1h_t = cute.make_tensor(p1h_p, cute.make_layout((1,), stride=(1,)))
+            p2(
+                inter_t,
+                drp_t,
+                dsfb_t,
+                sc_t,
+                tm_t,
+                tw_t,
+                te_t,
+                tv_t,
+                eb_t,
+                al_t,
+                gs_t,
+                lut_t,
+                cutlass.Int32(inter_tiles),
+                cutlass.Int32(packed_out_tiles),
+                cutlass.Int32(4),
+                cutlass.Int32(0),
+                stream,
+                task_head=p2h_t if use_dyn else None,
+                p1_task_head=p1h_t if use_dyn else None,
+            )
+
+        out_tmp = torch.zeros((M, K), dtype=torch.bfloat16, device=device)
+        return cute.compile(
+            _wrap,
+            _p(cutlass.Uint32, inter),
+            _p(cutlass.Uint32, down_rp),
+            _p(cutlass.Uint32, down_sfb),
+            _p(cutlass.BFloat16, out_tmp, 4),
+            _p(cutlass.Int32, tok_map, 4),
+            _p(cutlass.Float32, tok_w, 4),
+            _p(cutlass.Int32, task_expert, 4),
+            _p(cutlass.Int32, task_valid, 4),
+            _p(cutlass.Int32, expert_base, 4),
+            _p(cutlass.Float32, alpha, 4),
+            _p(cutlass.Float32, gs, 4),
+            _p(cutlass.Uint8, lut, 4),
+            _p(cutlass.Int32, p2_head, 4),
+            _p(cutlass.Int32, p1_head, 4),
+            current_cuda_stream(),
+        )
+
+    fn_static = _compile(False)
+    fn_dyn = _compile(True)
+    out_static = torch.zeros((M, K), dtype=torch.bfloat16, device=device)
+    out_dyn = torch.zeros((M, K), dtype=torch.bfloat16, device=device)
+
+    def _run(fn, out_buf, eb_buf):
+        out_buf.zero_()
+        fn(
+            _p(cutlass.Uint32, inter),
+            _p(cutlass.Uint32, down_rp),
+            _p(cutlass.Uint32, down_sfb),
+            _p(cutlass.BFloat16, out_buf, 4),
+            _p(cutlass.Int32, tok_map, 4),
+            _p(cutlass.Float32, tok_w, 4),
+            _p(cutlass.Int32, task_expert, 4),
+            _p(cutlass.Int32, task_valid, 4),
+            _p(cutlass.Int32, eb_buf, 4),
+            _p(cutlass.Float32, alpha, 4),
+            _p(cutlass.Float32, gs, 4),
+            _p(cutlass.Uint8, lut, 4),
+            _p(cutlass.Int32, p2_head, 4),
+            _p(cutlass.Int32, p1_head, 4),
+            current_cuda_stream(),
+        )
+        torch.cuda.synchronize()
+
+    _run(fn_static, out_static, expert_base)
+    assert torch.isfinite(out_static).all()
+    for tile_idx, live_rows in enumerate(counts):
+        row_start = tile_idx * 128
+        assert out_static[row_start : row_start + live_rows].ne(0).any()
+        if live_rows < 128:
+            assert out_static[row_start + live_rows : row_start + 128].eq(0).all()
+
+    # Multi-replay work stealing with poisoned p1_task_head reset each launch.
+    for _ in range(3):
+        p2_head.zero_()
+        p1_head.fill_(54321)
+        _run(fn_dyn, out_dyn, expert_base)
+        assert p1_head.item() == 0
+        assert torch.equal(out_static.view(torch.uint16), out_dyn.view(torch.uint16))
+
+    # Empty launch (task_tail == 0): p1_task_head resets to 0 and p2_head stays 0.
+    empty_base = torch.zeros((E + 1,), dtype=torch.int32, device=device)
+    p2_head.zero_()
+    p1_head.fill_(8765)
+    _run(fn_dyn, out_dyn, empty_base)
+    assert p1_head.item() == 0
+    assert p2_head.item() == 0
+    assert out_dyn.eq(0).all()
+
+
+@pytest.mark.parametrize(
+    "input_format,route_planner,deterministic,tile_m,m,top_k,expert_count,counts,inactive_routes",
+    [
+        pytest.param(
+            "mxfp8",
+            "triton",
+            False,
+            128,
+            384,
+            1,
+            6,
+            (16, 32, 48, 64, 96, 110),
+            12,
+            id="mxfp8-triton-m128",
+        ),
+        pytest.param(
+            "bf16",
+            "triton",
+            False,
+            16,
+            64,
+            1,
+            4,
+            (1, 15, 16, 17),
+            6,
+            id="bf16-triton-m16",
+        ),
+        pytest.param(
+            "bf16",
+            "internal",
+            True,
+            128,
+            160,
+            2,
+            4,
+            (16, 48, 65, 96),
+            12,
+            id="bf16-internal-m128",
+        ),
+    ],
+)
+def test_w4a8_m128_poisoned_scratch_replay(
+    input_format: str,
+    route_planner: str,
+    deterministic: bool,
+    tile_m: int,
+    m: int,
+    top_k: int,
+    expert_count: int,
+    counts: tuple[int, ...],
+    inactive_routes: int,
+):
+    """Supported route-planner paths reset poisoned scratch counters across replays."""
+    device = require_b12x()
+    k, n = 512, 576
+    experts, *_ = _build_experts(expert_count, k, n, device, seed=730)
+    gen = torch.Generator(device=device).manual_seed(731)
+    x = torch.randn((m, k), generator=gen, dtype=torch.bfloat16, device=device) * 0.25
+    prequant = input_format == "mxfp8"
+    a_vals, a_scales = _quantize_mxfp8(x) if prequant else (None, None)
+
+    def _sample_weights(route_ids: torch.Tensor) -> torch.Tensor:
+        if top_k == 1:
+            raw = torch.rand((m, 1), generator=gen, device=device) * 0.8 + 0.1
+        else:
+            raw = torch.softmax(
+                torch.randn((m, top_k), generator=gen, device=device), dim=-1
+            )
+        return torch.where(route_ids >= 0, raw, torch.zeros_like(raw))
+
+    ids = _make_skewed_routes(
+        m,
+        top_k,
+        expert_count,
+        counts=counts,
+        inactive_routes=inactive_routes,
+        seed=732,
+        device=device,
+    )
+    weights = _sample_weights(ids)
+    out = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+
+    plan = fused_moe.plan_execution(
+        experts=experts,
+        capacity=fused_moe.ExecutionCapacity(
+            max_tokens=m, top_k=top_k, input_format=input_format
+        ),
+        routing=fused_moe.RoutingSpec(deterministic_output=deterministic),
+        override=MoeDecodeConfig(
+            backend="dynamic",
+            route_planner=route_planner,
+            max_active_clusters=None,
+            dynamic_tile_m=tile_m,
+            dynamic_route_mode="grouped",
+        ),
+    )
+    session = PreparationSession(compile_workers=0, autotune=False)
+    box = {}
+
+    def _prep(state):
+        scratch = [
+            torch.full((spec.nbytes,), 0x55, dtype=spec.dtype, device=device)
+            for spec in state.scratch.scratch_specs()
+        ]
+        bind_kwargs = dict(a=a_vals, a_scales=a_scales) if prequant else dict(a=x)
+        binding = state.bind(
+            **bind_kwargs,
+            topk_ids=ids,
+            topk_weights=weights,
+            output=out,
+            scratch=scratch,
+            input_scales_static=True,
+        )
+        box["scratch"] = scratch
+        box["run"] = lambda: state.run(binding)
+        return PreparedCall(run=box["run"])
+
+    session.prepare(
+        (
+            plan.request(
+                name=f"{input_format}_{route_planner}_m{tile_m}", prepare_call=_prep
+            ),
+        )
+    )
+    try:
+        for step in range(3):
+            for buf in box["scratch"]:
+                buf.fill_(0x55)
+            out.fill_(float("nan"))
+            if step == 1:
+                ids.fill_(-1)
+                weights.zero_()
+            else:
+                ids.copy_(
+                    _make_skewed_routes(
+                        m,
+                        top_k,
+                        expert_count,
+                        counts=counts,
+                        inactive_routes=inactive_routes,
+                        seed=732 + step,
+                        device=device,
+                    )
+                )
+                weights.copy_(_sample_weights(ids))
+            ref = _run_moe(
+                experts,
+                x_bf16=None if prequant else x,
+                a_vals=a_vals if prequant else None,
+                a_scales=a_scales if prequant else None,
+                topk_ids=ids,
+                topk_weights=weights,
+                tile_m=64,
+                route_planner="internal",
+                deterministic=True,
+            )
+            box["run"]()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    finally:
+        session.close()
