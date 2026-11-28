@@ -2101,6 +2101,8 @@ class W4A8MaterializedPhase1Kernel:
                         self._run_task(*task_args, 32)
                     elif valid_rows <= Int32(64):
                         self._run_task(*task_args, 64)
+                    elif valid_rows <= Int32(96):
+                        self._run_task(*task_args, 96)
                     else:
                         self._run_task(*task_args, 128)
                 elif cutlass.const_expr(self.fast_m128_src and self.tile_m == 64):

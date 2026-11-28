@@ -286,13 +286,18 @@ def _run_moe(
     route_planner: str,
     csf_inline: bool = False,
     deterministic: bool = True,
+    output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     prequant = a_vals is not None
     M = a_vals.shape[0] if prequant else x_bf16.shape[0]
     K = a_vals.shape[1] if prequant else x_bf16.shape[1]
     top_k = topk_ids.shape[1]
     device = topk_ids.device
-    out = torch.full((M, K), -99.0, dtype=torch.bfloat16, device=device)
+    out = (
+        output
+        if output is not None
+        else torch.full((M, K), -99.0, dtype=torch.bfloat16, device=device)
+    )
 
     plan = fused_moe.plan_execution(
         experts=experts,
@@ -820,3 +825,604 @@ def test_w4a8_m128_triton_cuda_graph_capture_and_live_route_mutation(csf_inline:
     graph.reset()
     gc.collect()
     torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("live_rows", [65, 96, 97])
+def test_w4a8_m128_atomic_epilogue_preserves_each_sector(live_rows):
+    device = require_b12x()
+    m, k, n = 128, 512, 576
+    experts, *_ = _build_experts(4, k, n, device, seed=430)
+    gen = torch.Generator(device=device).manual_seed(431)
+    x = torch.randn((m, k), generator=gen, dtype=torch.bfloat16, device=device)
+    a, scales = _quantize_mxfp8(x * 0.25)
+    # A single route per live row makes the atomic result order-independent.
+    routes = torch.full((m, 1), -1, dtype=torch.int64, device=device)
+    routes[:live_rows] = 0
+    weights = routes.ge(0).to(torch.float32)
+    kwargs = dict(
+        a_vals=a,
+        a_scales=scales,
+        topk_ids=routes,
+        topk_weights=weights,
+        route_planner="internal",
+        deterministic=False,
+    )
+    # M64 retains the barrier at two stages. M128 has three stages and
+    # switches dispatch buckets at 64 and 96 rows.
+    ref = _run_moe(experts, tile_m=64, **kwargs)
+    got = _run_moe(experts, tile_m=128, **kwargs)
+    assert torch.isfinite(ref).all()
+    sectors = ref[:live_rows].reshape(live_rows, -1, 8)
+    assert sectors.ne(0).any(dim=-1).all()
+    assert sectors[:, 1:].ne(sectors[:, :-1]).any(dim=-1).all()
+    torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+    dropped = got.clone()
+    dropped[live_rows - 1, -8:] = 0
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(dropped, ref, rtol=0, atol=0)
+    swapped = got.clone()
+    swapped[live_rows - 1, -8:] = got[live_rows - 1, -16:-8]
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(swapped, ref, rtol=0, atol=0)
+
+
+def test_w4a8_m128_compute_m96_and_no_tail_barrier_invariants():
+    """CPU-only verification of compute_m=96 bounds, SMEM sizing, and 3-stage pipeline safety."""
+    from b12x.moe._shared.kernels.w4a8_phase1 import W4A8MaterializedPhase1Kernel
+    from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
+
+    for n64_repacked in (False, True):
+        p1 = W4A8MaterializedPhase1Kernel(
+            source_tile_m=128, n64_repacked=n64_repacked, num_topk=1
+        )
+        p2 = W4A8MaterializedPhase2Kernel(source_tile_m=128, n64_repacked=n64_repacked)
+        assert p1.tile_m == 128 and p1.tile_n == 64 and p1.stages == 3
+        assert p2.tile_m == 128 and p2.tile_n == 128 and p2.stages == 3
+        assert p2.tile_n % 8 == 0
+
+        for compute_m in (32, 64, 96, 128):
+            assert compute_m % 16 == 0
+            assert compute_m % 8 == 0
+            # Phase 1 M128xN64 epilogue covers all compute_m rows cleanly.
+            rows_per_iter = p1.threads_per_cta // 4
+            assert compute_m % rows_per_iter == 0
+            covered_p1 = {
+                (tid >> 2) + r * rows_per_iter
+                for r in range(compute_m // rows_per_iter)
+                for tid in range(p1.threads_per_cta)
+            }
+            assert covered_p1 == set(range(compute_m))
+            # Phase 2 M128xN128 epilogue covers all compute_m rows and fits in SMEM.
+            rows_per_warp = compute_m // 4
+            assert rows_per_warp % 2 == 0
+            covered_p2 = {
+                w * rows_per_warp + rp * 2 + (lane >> 4)
+                for w in range(p2.num_warps)
+                for rp in range(rows_per_warp // 2)
+                for lane in range(32)
+            }
+            assert covered_p2 == set(range(compute_m))
+            assert compute_m * (272 + 4 + 4) <= p2.shared_bytes
+
+    # Verify no_tail_barrier = (stages >= 3) with preload_slices = stages - 2 has
+    # zero WAR hazards: in every iteration t, the stage being written (next_stage)
+    # is disjoint from both the previous iteration's compute stage (still read by
+    # slower warps before sync_threads) and all in-flight preloaded stages.
+    for stages in (3, 4, 5):
+        preload_slices = stages - 2
+        for total_k64 in range(1, 16):
+            stage = 0
+            next_stage = preload_slices
+            in_flight = set(range(min(preload_slices, total_k64)))
+            prev_compute_stage = None
+            for k64_slice in range(total_k64):
+                next_slice = k64_slice + preload_slices
+                if next_slice < total_k64:
+                    assert next_stage != prev_compute_stage
+                    assert next_stage not in in_flight
+                    in_flight.add(next_stage)
+                assert stage in in_flight
+                in_flight.remove(stage)
+                prev_compute_stage = stage
+                stage = (stage + 1) % stages
+                next_stage = (next_stage + 1) % stages
+            assert not in_flight
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_w4a8_m128_phase2_alignment_fallback_and_compute_m96_direct(
+    deterministic: bool,
+):
+    """Direct SM120 Phase-2 check across compute_m buckets and 16B/4B/odd-stride alignment."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_ptr
+
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x.moe._shared.kernels.w4a8_phase2 import W4A8MaterializedPhase2Kernel
+
+    device = require_b12x()
+    E, M, N, K = 2, 128, 512, 512
+    inter_tiles = N // 128
+    packed_out_tiles = K // 256
+    words_per_row = inter_tiles * 32
+    gen = torch.Generator(device="cpu").manual_seed(437 + int(deterministic))
+    inter_vals = torch.randint(
+        0x30, 0x48, (M * words_per_row * 4,), generator=gen, dtype=torch.uint8
+    ).view(torch.uint32)
+    inter_scales = torch.full((inter_tiles * M,), 0x7F7F7F7F, dtype=torch.int32).view(
+        torch.uint32
+    )
+    inter = torch.cat([inter_vals, inter_scales]).to(device=device)
+    down_rp_words = E * K * (N // 32) * 4
+    down_rp = torch.randint(
+        0, 1 << 30, (down_rp_words,), generator=gen, dtype=torch.int32
+    ).to(device=device, dtype=torch.uint32)
+    down_sfb = torch.full(
+        (E * (K // 128) * inter_tiles * 128,),
+        0x7F7F7F7F,
+        dtype=torch.int32,
+        device=device,
+    ).to(torch.uint32)
+    tok_map = torch.arange(M, dtype=torch.int32, device=device)
+    tok_w = torch.full((M,), 0.5, dtype=torch.float32, device=device)
+    task_expert = torch.zeros((inter_tiles,), dtype=torch.int32, device=device)
+    task_valid = torch.full((inter_tiles,), 96, dtype=torch.int32, device=device)
+    expert_base = torch.tensor([0, 1, 1], dtype=torch.int32, device=device)
+    alpha = torch.ones((E,), dtype=torch.float32, device=device)
+    gs = torch.ones((E,), dtype=torch.float32, device=device)
+    lut = torch.zeros((1,), dtype=torch.uint8, device=device)
+
+    p2 = W4A8MaterializedPhase2Kernel(
+        source_tile_m=128,
+        n64_repacked=True,
+        deterministic_output=deterministic,
+    )
+
+    def _p(dtype, t, align=16):
+        return make_ptr(
+            dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
+        )
+
+    @cute.jit
+    def _wrap(
+        inter_p,
+        drp_p,
+        dsfb_p,
+        sc_p,
+        tm_p,
+        tw_p,
+        te_p,
+        tv_p,
+        eb_p,
+        al_p,
+        gs_p,
+        lut_p,
+        sc_n,
+        stream,
+    ):
+        inter_t = cute.make_tensor(
+            inter_p, cute.make_layout((inter.numel(),), stride=(1,))
+        )
+        drp_t = cute.make_tensor(
+            drp_p, cute.make_layout((down_rp.numel(),), stride=(1,))
+        )
+        dsfb_t = cute.make_tensor(
+            dsfb_p, cute.make_layout((down_sfb.numel(),), stride=(1,))
+        )
+        sc_t = cute.make_tensor(sc_p, cute.make_layout((M, sc_n), stride=(sc_n, 1)))
+        tm_t = cute.make_tensor(tm_p, cute.make_layout((M,), stride=(1,)))
+        tw_t = cute.make_tensor(tw_p, cute.make_layout((M,), stride=(1,)))
+        te_t = cute.make_tensor(te_p, cute.make_layout((inter_tiles,), stride=(1,)))
+        tv_t = cute.make_tensor(tv_p, cute.make_layout((inter_tiles,), stride=(1,)))
+        eb_t = cute.make_tensor(eb_p, cute.make_layout((E + 1,), stride=(1,)))
+        al_t = cute.make_tensor(al_p, cute.make_layout((E,), stride=(1,)))
+        gs_t = cute.make_tensor(gs_p, cute.make_layout((E,), stride=(1,)))
+        lut_t = cute.make_tensor(lut_p, cute.make_layout((1,), stride=(1,)))
+        p2(
+            inter_t,
+            drp_t,
+            dsfb_t,
+            sc_t,
+            tm_t,
+            tw_t,
+            te_t,
+            tv_t,
+            eb_t,
+            al_t,
+            gs_t,
+            lut_t,
+            cutlass.Int32(inter_tiles),
+            cutlass.Int32(packed_out_tiles),
+            cutlass.Int32(4),
+            cutlass.Int32(0),
+            stream,
+        )
+
+    out_16 = torch.zeros((M, K), dtype=torch.bfloat16, device=device)
+    compiled = cute.compile(
+        _wrap,
+        _p(cutlass.Uint32, inter),
+        _p(cutlass.Uint32, down_rp),
+        _p(cutlass.Uint32, down_sfb),
+        _p(cutlass.BFloat16, out_16, 4),
+        _p(cutlass.Int32, tok_map, 4),
+        _p(cutlass.Float32, tok_w, 4),
+        _p(cutlass.Int32, task_expert, 4),
+        _p(cutlass.Int32, task_valid, 4),
+        _p(cutlass.Int32, expert_base, 4),
+        _p(cutlass.Float32, alpha, 4),
+        _p(cutlass.Float32, gs, 4),
+        _p(cutlass.Uint8, lut, 4),
+        cutlass.Int32(K),
+        current_cuda_stream(),
+    )
+
+    backing4 = torch.zeros((M * K + 8,), dtype=torch.bfloat16, device=device)
+    out_4 = backing4[2 : 2 + M * K].view(M, K)
+    assert out_4.is_contiguous() and out_4.data_ptr() % 16 == 4
+    out_odd = torch.zeros((M, K + 4), dtype=torch.bfloat16, device=device)
+    assert out_odd.data_ptr() % 16 == 0 and out_odd.shape[1] % 8 == 4
+
+    def _run(buf: torch.Tensor, stride_n: int):
+        buf.zero_()
+        compiled(
+            _p(cutlass.Uint32, inter),
+            _p(cutlass.Uint32, down_rp),
+            _p(cutlass.Uint32, down_sfb),
+            _p(cutlass.BFloat16, buf, 4),
+            _p(cutlass.Int32, tok_map, 4),
+            _p(cutlass.Float32, tok_w, 4),
+            _p(cutlass.Int32, task_expert, 4),
+            _p(cutlass.Int32, task_valid, 4),
+            _p(cutlass.Int32, expert_base, 4),
+            _p(cutlass.Float32, alpha, 4),
+            _p(cutlass.Float32, gs, 4),
+            _p(cutlass.Uint8, lut, 4),
+            cutlass.Int32(stride_n),
+            current_cuda_stream(),
+        )
+        torch.cuda.synchronize()
+
+    for live_rows in (32, 64, 65, 96, 97, 128):
+        task_valid.fill_(live_rows)
+        _run(out_16, K)
+        _run(out_4, K)
+        _run(out_odd, K + 4)
+        assert torch.isfinite(out_16).all()
+        assert out_16[:live_rows].ne(0).any()
+        if live_rows < M:
+            assert out_16[live_rows:].eq(0).all()
+        assert out_odd[:, K:].eq(0).all()
+        assert torch.equal(out_16.view(torch.uint16), out_4.view(torch.uint16))
+        assert torch.equal(
+            out_16.view(torch.uint16), out_odd[:, :K].contiguous().view(torch.uint16)
+        )
+
+
+def test_w4a8_m128_output_2byte_alignment_rejected():
+    """2-byte dynamic output and 4-byte micro output fail closed before launch."""
+    device = require_b12x()
+    m, k, n = 128, 512, 576
+    experts, *_ = _build_experts(4, k, n, device, seed=438)
+    gen = torch.Generator(device=device).manual_seed(439)
+    x = torch.randn((m, k), generator=gen, dtype=torch.bfloat16, device=device)
+    a, scales = _quantize_mxfp8(x * 0.25)
+    routes = torch.full((m, 1), -1, dtype=torch.int64, device=device)
+    routes[:96] = 0
+    weights = routes.ge(0).to(torch.float32)
+
+    backing2 = torch.empty((m * k + 8,), dtype=torch.bfloat16, device=device)
+    out2 = backing2[1 : 1 + m * k].view(m, k)
+    assert out2.is_contiguous()
+    assert out2.data_ptr() % 4 == 2
+    with pytest.raises(ValueError, match="4-byte aligned"):
+        _run_moe(
+            experts,
+            a_vals=a,
+            a_scales=scales,
+            topk_ids=routes,
+            topk_weights=weights,
+            tile_m=128,
+            route_planner="internal",
+            deterministic=False,
+            output=out2,
+        )
+
+    # Micro backend retains 16-byte pointer assumptions and must fail closed at 4B.
+    m_micro = 4
+    x_micro = x[:m_micro].contiguous()
+    routes_micro = torch.zeros((m_micro, 1), dtype=torch.int64, device=device)
+    weights_micro = torch.ones((m_micro, 1), dtype=torch.float32, device=device)
+    plan_micro = fused_moe.plan_execution(
+        experts=experts,
+        capacity=fused_moe.ExecutionCapacity(
+            max_tokens=m_micro, top_k=1, input_format="bf16"
+        ),
+        routing=fused_moe.RoutingSpec(deterministic_output=False),
+        override=MoeDecodeConfig(
+            backend="micro",
+            route_planner="internal",
+            max_active_clusters=None,
+        ),
+    )
+    backing4 = torch.empty((m_micro * k + 8,), dtype=torch.bfloat16, device=device)
+    out4_micro = backing4[2 : 2 + m_micro * k].view(m_micro, k)
+    assert out4_micro.is_contiguous()
+    assert out4_micro.data_ptr() % 16 == 4
+    session_micro = PreparationSession(compile_workers=0, autotune=False)
+    box_micro = {}
+
+    def _prep_micro(state):
+        sc = [
+            torch.zeros(spec.nbytes, dtype=spec.dtype, device=device)
+            for spec in state.scratch.scratch_specs()
+        ]
+        b = state.bind(
+            a=x_micro,
+            topk_ids=routes_micro,
+            topk_weights=weights_micro,
+            output=torch.zeros((m_micro, k), dtype=torch.bfloat16, device=device),
+            scratch=sc,
+            input_scales_static=True,
+        )
+        box_micro["state"] = state
+        box_micro["sc"] = sc
+        return PreparedCall(run=lambda: state.run(b))
+
+    session_micro.prepare(
+        (plan_micro.request(name="micro_align_check", prepare_call=_prep_micro),)
+    )
+    b_bad = box_micro["state"].bind(
+        a=x_micro,
+        topk_ids=routes_micro,
+        topk_weights=weights_micro,
+        output=out4_micro,
+        scratch=box_micro["sc"],
+        input_scales_static=True,
+    )
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        box_micro["state"].run(b_bad)
+
+
+@pytest.mark.parametrize(
+    ("intermediate_size", "dynamic_tile_m"),
+    [(128, 128), (512, 16)],
+)
+def test_dynamic_monolithic_nvfp4_output_4byte_alignment_fallback(
+    intermediate_size: int,
+    dynamic_tile_m: int,
+):
+    """Monolithic NVFP4 dynamic MoE falls back cleanly on 4B/8B/12B mod-16 outputs."""
+    device = require_b12x()
+    e, h, n, m, top_k = 8, 256, intermediate_size, 32, 2
+    gen = torch.Generator(device="cpu").manual_seed(441)
+    w13 = torch.randint(0, 256, (e, 2 * n, h // 2), generator=gen, dtype=torch.uint8).to(
+        device
+    )
+    w2 = torch.randint(0, 256, (e, h, n // 2), generator=gen, dtype=torch.uint8).to(
+        device
+    )
+    s13 = (
+        torch.empty((e, 2 * n, h // 16), dtype=torch.float32)
+        .uniform_(0.5, 2.0, generator=gen)
+        .to(device=device, dtype=torch.float8_e4m3fn)
+    )
+    s2 = (
+        torch.empty((e, h, n // 16), dtype=torch.float32)
+        .uniform_(0.5, 2.0, generator=gen)
+        .to(device=device, dtype=torch.float8_e4m3fn)
+    )
+    one = torch.ones((e,), dtype=torch.float32, device=device)
+    wplan = fused_moe.plan_weights(
+        source=fused_moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
+        activation=fused_moe.ActivationSpec(
+            mode="a4", nonlinearity="silu", io_dtype=torch.bfloat16, swiglu_limit=None
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=e, hidden_size=h, intermediate_size=n
+        ),
+    )
+    experts = fused_moe.prepare_weights(
+        plan=wplan,
+        weights=fused_moe.PackedWeights(
+            w13=w13,
+            w2=w2,
+            w13_block_scales=s13,
+            w2_block_scales=s2,
+            w13_global_scales=one,
+            w2_global_scales=one.clone(),
+            input_scale=one.clone(),
+            intermediate_scale=one.clone(),
+            immutable_input_scales=True,
+        ),
+    )
+
+    x = (
+        torch.randn((m, h), generator=gen, dtype=torch.float32)
+        .mul(0.25)
+        .to(device=device, dtype=torch.bfloat16)
+    )
+    # First half: single active route per token (order-independent when n == 128).
+    # Second half: two distinct active routes per token (multi-CTA atomic accumulation).
+    topk_ids = torch.empty((m, top_k), dtype=torch.int32)
+    for tok in range(m):
+        if tok < m // 2:
+            topk_ids[tok, 0] = tok % e
+            topk_ids[tok, 1] = -1
+        else:
+            topk_ids[tok, 0] = tok % e
+            topk_ids[tok, 1] = (tok + 3) % e
+    topk_ids = topk_ids.to(device=device)
+    topk_weights = torch.where(
+        topk_ids >= 0,
+        torch.full((m, top_k), 0.5, dtype=torch.float32, device=device),
+        torch.zeros((m, top_k), dtype=torch.float32, device=device),
+    )
+
+    plan = fused_moe.plan_execution(
+        experts=experts,
+        capacity=fused_moe.ExecutionCapacity(
+            max_tokens=m,
+            top_k=top_k,
+            input_format="bf16",
+            output_layout="token",
+        ),
+        routing=fused_moe.RoutingSpec(deterministic_output=False),
+        override=MoeDecodeConfig(
+            backend="dynamic",
+            route_planner="internal",
+            max_active_clusters=None,
+            dynamic_tile_m=dynamic_tile_m,
+            dynamic_route_mode="grouped",
+            nvfp4_materialize_intermediate=False,
+        ),
+    )
+    session = PreparationSession(compile_workers=0, autotune=False)
+    box = {}
+
+    def _prep(state):
+        sc = [
+            torch.zeros(spec.nbytes, dtype=spec.dtype, device=device)
+            for spec in state.scratch.scratch_specs()
+        ]
+        b = state.bind(
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=torch.zeros((m, h), dtype=torch.bfloat16, device=device),
+            scratch=sc,
+            input_scales_static=True,
+        )
+        box["state"] = state
+        box["sc"] = sc
+        return PreparedCall(run=lambda: state.run(b))
+
+    session.prepare(
+        (
+            plan.request(
+                name=f"nvfp4_monolithic_4b_align_n{n}_m{dynamic_tile_m}",
+                prepare_call=_prep,
+            ),
+        )
+    )
+    assert box["state"].config.backend == "dynamic"
+    assert not box["state"].config.nvfp4_materialize_intermediate
+
+    def _run_with_output(out_buf: torch.Tensor) -> torch.Tensor:
+        out_buf.fill_(-99.0)
+        b = box["state"].bind(
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=out_buf,
+            scratch=box["sc"],
+            input_scales_static=True,
+        )
+        box["state"].run(b)
+        torch.cuda.synchronize()
+        return out_buf
+
+    ref = _run_with_output(torch.empty((m, h), dtype=torch.bfloat16, device=device))
+    assert ref.data_ptr() % 16 == 0
+    assert torch.isfinite(ref).all()
+    assert ref.ne(-99.0).all()
+    sectors = ref.reshape(m, -1, 8)
+    assert sectors.ne(0).any(dim=-1).all()
+    assert sectors[:, 1:].ne(sectors[:, :-1]).any(dim=-1).all()
+
+    backing4 = torch.full((m * h + 16,), -99.0, dtype=torch.bfloat16, device=device)
+    for elem_offset in (2, 4, 6):
+        out4 = backing4[elem_offset : elem_offset + m * h].view(m, h)
+        assert out4.is_contiguous()
+        assert out4.data_ptr() % 16 == elem_offset * 2
+        got4 = _run_with_output(out4)
+        assert got4.data_ptr() == out4.data_ptr()
+        assert torch.isfinite(got4).all()
+        assert got4.ne(0).any()
+        if n == 128:
+            # Single intermediate slice + single route per token has one atomic add
+            # per element, so the 4x bf16x2 fallback must match v4 bit-for-bit.
+            assert torch.equal(
+                got4[: m // 2].view(torch.uint16), ref[: m // 2].view(torch.uint16)
+            )
+            cos = F.cosine_similarity(
+                got4[m // 2 :].float().flatten(),
+                ref[m // 2 :].float().flatten(),
+                dim=0,
+            )
+            assert cos.item() > 0.9999
+        else:
+            # Multiple intermediate slices accumulate via concurrent BF16 atomics.
+            cos = F.cosine_similarity(
+                got4.float().flatten(), ref.float().flatten(), dim=0
+            )
+            assert cos.item() > 0.9999
+
+    # Confirm the CUDA context remains healthy after all 4B/8B/12B launches.
+    probe = torch.ones((16,), dtype=torch.float32, device=device)
+    assert float(probe.sum().item()) == 16.0
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_w4a8_m128_output_alignment_fallback_and_rejection(deterministic: bool):
+    """4-byte aligned output falls back cleanly; 2-byte aligned output fails closed."""
+    device = require_b12x()
+    m, k, n, live_rows = 128, 512, 576, 96
+    experts, *_ = _build_experts(4, k, n, device, seed=435)
+    gen = torch.Generator(device=device).manual_seed(436)
+    x = torch.randn((m, k), generator=gen, dtype=torch.bfloat16, device=device)
+    a, scales = _quantize_mxfp8(x * 0.25)
+    routes = torch.full((m, 1), -1, dtype=torch.int64, device=device)
+    routes[:live_rows] = 0
+    weights = routes.ge(0).to(torch.float32)
+
+    ref = _run_moe(
+        experts,
+        a_vals=a,
+        a_scales=scales,
+        topk_ids=routes,
+        topk_weights=weights,
+        tile_m=128,
+        route_planner="internal",
+        deterministic=deterministic,
+    )
+
+    # Exercise all non-16B 4-byte aligned BF16 offsets (4B, 8B, 12B mod 16).
+    backing4 = torch.full((m * k + 16,), -99.0, dtype=torch.bfloat16, device=device)
+    for elem_offset in (2, 4, 6):
+        out4 = backing4[elem_offset : elem_offset + m * k].view(m, k)
+        assert out4.is_contiguous()
+        assert out4.data_ptr() % 16 == elem_offset * 2
+        got4 = _run_moe(
+            experts,
+            a_vals=a,
+            a_scales=scales,
+            topk_ids=routes,
+            topk_weights=weights,
+            tile_m=128,
+            route_planner="internal",
+            deterministic=deterministic,
+            output=out4,
+        )
+        assert got4.data_ptr() == out4.data_ptr()
+        torch.testing.assert_close(got4, ref, rtol=0, atol=0)
+
+    # 2-byte aligned BF16 output view must fail closed with ValueError.
+    backing2 = torch.empty((m * k + 8,), dtype=torch.bfloat16, device=device)
+    out2 = backing2[1 : 1 + m * k].view(m, k)
+    assert out2.is_contiguous()
+    assert out2.data_ptr() % 4 == 2
+    with pytest.raises(ValueError, match="4-byte aligned"):
+        _run_moe(
+            experts,
+            a_vals=a,
+            a_scales=scales,
+            topk_ids=routes,
+            topk_weights=weights,
+            tile_m=128,
+            route_planner="internal",
+            deterministic=deterministic,
+            output=out2,
+        )

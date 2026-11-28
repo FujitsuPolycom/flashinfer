@@ -29,11 +29,13 @@ from b12x._lib.intrinsics.memory import (
     ld_shared_v4_u32,
     shared_ptr_to_u32,
     st_global_u32,
+    st_global_v4_u32,
 )
 from b12x._lib.intrinsics.mma import e2m1x8_to_qmma_e2m1x8, mxfp8_mma_m16n8k32_f32_e2m1
 from b12x._lib.intrinsics.atomics import (
     ld_shared_u32,
     red_add_global_bf16x2,
+    red_add_global_v4_bf16x2,
     scatter_add_bf16x2,
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
@@ -1286,7 +1288,7 @@ class W4A8MaterializedPhase2Kernel:
                 down_sfb_rp.iterator, expert_idx, output_tile, tid
             )
 
-        no_tail_barrier = False
+        no_tail_barrier = self.stages >= 3
         preload_slices = self.stages - 2 if no_tail_barrier else self.stages - 1
         for preload_slice in cutlass.range_constexpr(preload_slices):
             if Int32(preload_slice) < total_k64:
@@ -1532,27 +1534,52 @@ class W4A8MaterializedPhase2Kernel:
         cute.arch.sync_threads()
 
         out_col_base = output_tile * Int32(self.tile_n)
+        assert compute_m % 8 == 0
         rows_per_warp = compute_m // 4
-        for r in cutlass.range_constexpr(rows_per_warp):
-            row = warp_idx * Int32(rows_per_warp) + Int32(r)
-            if row < valid_rows:
-                tok = ld_shared_u32(epi_tok_base + (row << Int32(2))).to(Int32)
-                row_smem = smem_base + row * epi_row_bytes
-                v0 = ld_shared_u32(row_smem + (lane << Int32(2)))
-                v1 = ld_shared_u32(row_smem + Int32(128) + (lane << Int32(2)))
-                row_ptr_base = Int64(tok) * Int64(scatter_n) + Int64(out_col_base)
-                addr0 = get_ptr_as_int64(
-                    scatter_output, row_ptr_base + Int64(lane << Int32(1))
-                )
-                addr1 = get_ptr_as_int64(
-                    scatter_output, row_ptr_base + Int64(Int32(64) + (lane << Int32(1)))
-                )
-                if cutlass.const_expr(self.deterministic_output):
-                    st_global_u32(addr0, v0)
-                    st_global_u32(addr1, v1)
-                else:
-                    red_add_global_bf16x2(addr0, v0)
-                    red_add_global_bf16x2(addr1, v1)
+        sub_lane = lane & Int32(15)
+        lane_row_off = lane >> Int32(4)
+        scatter_base_ptr = get_ptr_as_int64(scatter_output, Int64(0))
+        vec16_aligned = (
+            cutlass.const_expr(self.tile_n % 8 == 0)
+            and ((scatter_base_ptr & Int64(15)) == Int64(0))
+            and ((scatter_n & Int32(7)) == Int32(0))
+        )
+        if vec16_aligned:
+            for rp in cutlass.range_constexpr(rows_per_warp // 2):
+                row = warp_idx * Int32(rows_per_warp) + Int32(rp * 2) + lane_row_off
+                if row < valid_rows:
+                    tok = ld_shared_u32(epi_tok_base + (row << Int32(2))).to(Int32)
+                    row_smem = smem_base + row * epi_row_bytes
+                    v0, v1, v2, v3 = ld_shared_v4_u32(row_smem + (sub_lane << Int32(4)))
+                    row_ptr_base = Int64(tok) * Int64(scatter_n) + Int64(out_col_base)
+                    addr = get_ptr_as_int64(
+                        scatter_output, row_ptr_base + Int64(sub_lane << Int32(3))
+                    )
+                    if cutlass.const_expr(self.deterministic_output):
+                        st_global_v4_u32(addr, v0, v1, v2, v3)
+                    else:
+                        red_add_global_v4_bf16x2(addr, v0, v1, v2, v3)
+        else:
+            for rp in cutlass.range_constexpr(rows_per_warp // 2):
+                row = warp_idx * Int32(rows_per_warp) + Int32(rp * 2) + lane_row_off
+                if row < valid_rows:
+                    tok = ld_shared_u32(epi_tok_base + (row << Int32(2))).to(Int32)
+                    row_smem = smem_base + row * epi_row_bytes
+                    v0, v1, v2, v3 = ld_shared_v4_u32(row_smem + (sub_lane << Int32(4)))
+                    row_ptr_base = Int64(tok) * Int64(scatter_n) + Int64(out_col_base)
+                    addr = get_ptr_as_int64(
+                        scatter_output, row_ptr_base + Int64(sub_lane << Int32(3))
+                    )
+                    if cutlass.const_expr(self.deterministic_output):
+                        st_global_u32(addr, v0)
+                        st_global_u32(addr + Int64(4), v1)
+                        st_global_u32(addr + Int64(8), v2)
+                        st_global_u32(addr + Int64(12), v3)
+                    else:
+                        red_add_global_bf16x2(addr, v0)
+                        red_add_global_bf16x2(addr + Int64(4), v1)
+                        red_add_global_bf16x2(addr + Int64(8), v2)
+                        red_add_global_bf16x2(addr + Int64(12), v3)
         cute.arch.sync_threads()
 
     @cute.jit
@@ -1861,6 +1888,8 @@ class W4A8MaterializedPhase2Kernel:
                         self._run_task_m128(*task_args, 32)
                     elif valid_rows <= Int32(64):
                         self._run_task_m128(*task_args, 64)
+                    elif valid_rows <= Int32(96):
+                        self._run_task_m128(*task_args, 96)
                     else:
                         self._run_task_m128(*task_args, 128)
                 else:
