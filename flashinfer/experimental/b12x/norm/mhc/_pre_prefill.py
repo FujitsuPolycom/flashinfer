@@ -376,6 +376,8 @@ def prepare_lagged_prefill(
             or not pre_mix.is_contiguous()
         ):
             raise ValueError("lagged MHC pre_mix must be contiguous FP32 [tokens,4]")
+        if overlaps(pre_mix, output) or overlaps(pre_mix, partials):
+            raise ValueError("lagged MHC pre_mix must not alias output or partials")
         if (
             y.dtype != torch.bfloat16
             or tuple(y.shape) != (tokens, hidden)
@@ -400,6 +402,10 @@ def prepare_lagged_prefill(
             ):
                 raise ValueError(
                     "lagged MHC norm_weight must be contiguous BF16 or FP32 [hidden] on the residual device"
+                )
+            if overlaps(norm_weight, output) or overlaps(norm_weight, partials):
+                raise ValueError(
+                    "lagged MHC norm_weight must not alias output or partials"
                 )
     if not tokens:
         return

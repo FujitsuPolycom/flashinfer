@@ -760,9 +760,7 @@ def test_lagged_tf32_tma_prepared_storage_offsets(operation, weight_dtype, mhc_s
         allocated = torch.cuda.memory_stats(device)["allocation.all.allocated"]
         run(live, narrow, offset_residual, offset_x, offset_weight)
         torch.cuda.synchronize(device)
-        assert (
-            torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
-        )
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
         for got, expected in zip(outputs(narrow), outputs(aligned), strict=True):
             torch.testing.assert_close(got[:live], expected[:live], rtol=0, atol=0)
             assert torch.isnan(got[live:]).all()
@@ -776,9 +774,7 @@ def test_lagged_tf32_tma_prepared_storage_offsets(operation, weight_dtype, mhc_s
         allocated = torch.cuda.memory_stats(device)["allocation.all.allocated"]
         with pytest.raises(ValueError, match="16-byte aligned"):
             run(live, bad_out_binding, residual, x, weight)
-        assert (
-            torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
-        )
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
         assert all(torch.isnan(tensor).all() for tensor in outputs(bad_out_binding))
 
         bad_fn = clone_offset(fn, 4)
@@ -788,9 +784,7 @@ def test_lagged_tf32_tma_prepared_storage_offsets(operation, weight_dtype, mhc_s
         allocated = torch.cuda.memory_stats(device)["allocation.all.allocated"]
         with pytest.raises(ValueError, match="16-byte aligned"):
             run(live, clean_binding, residual, x, weight, fn_in=bad_fn)
-        assert (
-            torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
-        )
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
         assert all(torch.isnan(tensor).all() for tensor in outputs(clean_binding))
 
     # Supply the alias through the same prepared API as the valid offset case.
@@ -1021,9 +1015,7 @@ def test_lagged_tf32_tma_pdl_cuda_graph_raw_safety(operation):
     b12x_parent = str(Path(b12x.__file__).resolve().parents[1])
     repo_root = str(Path(__file__).resolve().parents[4])
     existing_pp = os.environ.get("PYTHONPATH", "")
-    py_path = os.pathsep.join(
-        p for p in (b12x_parent, repo_root, existing_pp) if p
-    )
+    py_path = os.pathsep.join(p for p in (b12x_parent, repo_root, existing_pp) if p)
     env = {**os.environ, "B12X_MHC_PDL": "1", "PYTHONPATH": py_path}
     proc = subprocess.run(
         [
@@ -1044,3 +1036,369 @@ def test_lagged_tf32_tma_pdl_cuda_graph_raw_safety(operation):
         f"B12X_MHC_PDL=1 CUDA Graph RAW check failed for {operation}:\n"
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
+
+
+@pytest.mark.parametrize("single_cta_groups", [1, 2])
+@pytest.mark.parametrize("fuse_norm", [True, False])
+def test_single_cta_finalize_2byte_storage_offsets(single_cta_groups, fuse_norm):
+    """Non-lagged single-CTA finalize handles 2-byte storage-offset BF16 operands."""
+    from b12x._lib.compile_plan import compile_only_launches
+    from b12x.norm.mhc import _kernels
+
+    device = require_sm120()
+    tokens, hidden, split_k = 3, 4096, 64
+    residual, _, fn, scale, bias = _make_inputs(
+        tokens=tokens, hidden_size=hidden, seed=92171, device=device
+    )
+    weight = torch.linspace(0.5, 1.5, hidden, dtype=torch.bfloat16, device=device)
+    partials = torch.zeros((tokens, split_k, 25), dtype=torch.float32, device=device)
+    flat = residual.flatten(1).float()
+    partials[:, 0, 0] = flat.square().sum(dim=-1)
+    partials[:, 0, 1:25] = F.linear(flat, fn)
+    r_f = residual.float()
+    gram_pairs = (
+        (0, 0),
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (1, 2),
+        (1, 3),
+        (2, 3),
+    )
+    for gp, (a, b) in enumerate(gram_pairs):
+        partials[:, 32, gp] = (r_f[:, a] * r_f[:, b]).sum(dim=-1)
+
+    def clone_offset_2b(tensor: torch.Tensor) -> torch.Tensor:
+        storage = tensor.new_empty(tensor.numel() + 1)
+        view = storage[1:].view_as(tensor)
+        view.copy_(tensor)
+        assert view.is_contiguous() and view.data_ptr() % 4 == 2
+        return view
+
+    base_kwargs = dict(
+        partials=partials,
+        scale=scale,
+        bias=bias,
+        rms_eps=1e-20,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+        norm_eps=1e-20 if fuse_norm else 0.0,
+        fuse_norm=fuse_norm,
+        single_cta_threads=256,
+        single_cta_groups=single_cta_groups,
+        active_source_splits=32,
+    )
+
+    y_aligned = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+    post_aligned = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+    comb_aligned = torch.empty((tokens, 4, 4), dtype=torch.float32, device=device)
+    with compile_only_launches():
+        prog = _kernels._run_mhc_finalize_gram_launch(
+            residual=residual,
+            y=y_aligned,
+            post=post_aligned,
+            comb=comb_aligned,
+            norm_weight=weight,
+            **base_kwargs,
+        )
+    _kernels._run_mhc_finalize_gram_launch(
+        residual=residual,
+        y=y_aligned,
+        post=post_aligned,
+        comb=comb_aligned,
+        norm_weight=weight,
+        _prepared=prog,
+        **base_kwargs,
+    )
+    torch.cuda.synchronize(device)
+
+    y_pre_ref, post_ref, comb_ref = _mhc_pre_reference(
+        residual,
+        fn,
+        scale,
+        bias,
+        rms_eps=1e-20,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+    )
+    if fuse_norm:
+        y_f = y_pre_ref.float()
+        y_ref = (
+            y_f
+            * torch.rsqrt(y_f.square().mean(dim=-1, keepdim=True) + 1e-20)
+            * weight.float()
+        ).bfloat16()
+    else:
+        y_ref = y_pre_ref
+
+    torch.testing.assert_close(y_aligned, y_ref, rtol=1.6e-2, atol=0.008)
+    torch.testing.assert_close(post_aligned, post_ref, rtol=2e-5, atol=4e-5)
+    torch.testing.assert_close(comb_aligned, comb_ref, rtol=2e-5, atol=4e-5)
+
+    for res_2b, nw_2b, y_2b in (
+        (True, True, True),
+        (False, True, False),
+        (True, False, False),
+        (False, False, True),
+    ):
+        res_in = clone_offset_2b(residual) if res_2b else residual
+        nw_in = clone_offset_2b(weight) if nw_2b else weight
+        y_out = (
+            clone_offset_2b(torch.empty_like(y_aligned))
+            if y_2b
+            else torch.empty_like(y_aligned)
+        )
+        post_out = torch.empty_like(post_aligned)
+        comb_out = torch.empty_like(comb_aligned)
+        _kernels._run_mhc_finalize_gram_launch(
+            residual=res_in,
+            y=y_out,
+            post=post_out,
+            comb=comb_out,
+            norm_weight=nw_in,
+            _prepared=prog,
+            **base_kwargs,
+        )
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(y_out, y_aligned, rtol=0, atol=0)
+        torch.testing.assert_close(post_out, post_aligned, rtol=0, atol=0)
+        torch.testing.assert_close(comb_out, comb_aligned, rtol=0, atol=0)
+
+
+def test_direct_lagged_launchers_overlap_and_disjoint_views():
+    """Direct lagged launchers reject overlapping views but accept disjoint arena views."""
+    from b12x._lib.compile_plan import compile_only_launches
+    from b12x.norm.mhc import _kernels
+    from b12x.norm.mhc._pre_prefill import prepare_lagged_prefill
+
+    device = require_sm120()
+    tokens, hidden, split_k = 4, 4096, 64
+    residual, x, fn, scale, bias = _make_inputs(
+        tokens=tokens, hidden_size=hidden, seed=92172, device=device
+    )
+    _, prev_post, prev_comb = _mhc_pre_reference(
+        residual, fn, scale, bias, rms_eps=1e-20, hc_eps=1e-6, sinkhorn_iters=20
+    )
+    prev_post = prev_post.contiguous()
+    prev_comb = prev_comb.contiguous()
+    pre_mix = torch.tensor(
+        [[0.4, 0.3, 0.2, 0.1]], dtype=torch.float32, device=device
+    ).repeat(tokens, 1)
+    weight_bf16 = torch.linspace(0.5, 1.5, hidden, dtype=torch.bfloat16, device=device)
+    weight_fp32 = weight_bf16.float()
+
+    # Pack all operands into one CUDA byte arena with disjoint storage-offset views
+    # (including 2-byte offsets for BF16 and 4-byte offsets for FP32).
+    arena = torch.empty(4 * 1024 * 1024, dtype=torch.uint8, device=device)
+    cursor = 0
+
+    def alloc_view(shape, dtype, align_mod16: int):
+        nonlocal cursor
+        rem = cursor % 16
+        cursor += (align_mod16 - rem) % 16
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        assert cursor % elem_size == 0
+        nbytes = int(torch.Size(shape).numel()) * elem_size
+        view = arena[cursor : cursor + nbytes].view(dtype).view(shape)
+        cursor += nbytes
+        assert view.is_contiguous() and view.data_ptr() % 16 == align_mod16
+        return view
+
+    x_v = alloc_view(x.shape, torch.bfloat16, 2)
+    res_v = alloc_view(residual.shape, torch.bfloat16, 2)
+    out_v = alloc_view(residual.shape, torch.bfloat16, 2)
+    y_v = alloc_view(x.shape, torch.bfloat16, 2)
+    post_v = alloc_view(prev_post.shape, torch.float32, 4)
+    comb_v = alloc_view(prev_comb.shape, torch.float32, 4)
+    mix_v = alloc_view(pre_mix.shape, torch.float32, 4)
+    part_v = alloc_view((tokens, split_k, 25), torch.float32, 4)
+    nw_bf16_v = alloc_view(weight_bf16.shape, torch.bfloat16, 2)
+    nw_fp32_v = alloc_view(weight_fp32.shape, torch.float32, 4)
+
+    x_v.copy_(x)
+    res_v.copy_(residual)
+    post_v.copy_(prev_post)
+    comb_v.copy_(prev_comb)
+    mix_v.copy_(pre_mix)
+    nw_bf16_v.copy_(weight_bf16)
+    nw_fp32_v.copy_(weight_fp32)
+
+    def overlap_view(target: torch.Tensor, template: torch.Tensor) -> torch.Tensor:
+        elem = template.element_size()
+        nbytes = template.numel() * elem
+        raw = target.view(torch.uint8).reshape(-1)
+        pad = (-raw.data_ptr()) % elem
+        view = raw[pad : pad + nbytes].view(template.dtype).view_as(template)
+        assert view.is_contiguous()
+        return view
+
+    # 1. Direct Gram launcher: disjoint views sharing storage match aligned run
+    # bit-for-bit and match the PyTorch reference.
+    gram_kwargs = dict(
+        x=x_v,
+        residual=res_v,
+        prev_post=post_v,
+        prev_comb=comb_v,
+        partials=part_v,
+        out=out_v,
+        pre_mix=mix_v,
+        y=y_v,
+        norm_weight=nw_bf16_v,
+        norm_eps=1e-20,
+        fuse_norm=True,
+    )
+    with compile_only_launches():
+        gram_prog = _kernels._run_mhc_post_pre_prefill_gram_launch(**gram_kwargs)
+    out_aligned = torch.empty_like(residual)
+    part_aligned = torch.empty(
+        (tokens, split_k, 25), dtype=torch.float32, device=device
+    )
+    y_aligned = torch.empty_like(x)
+    _kernels._run_mhc_post_pre_prefill_gram_launch(
+        x=x,
+        residual=residual,
+        prev_post=prev_post,
+        prev_comb=prev_comb,
+        partials=part_aligned,
+        out=out_aligned,
+        pre_mix=pre_mix,
+        y=y_aligned,
+        norm_weight=weight_bf16,
+        norm_eps=1e-20,
+        fuse_norm=True,
+        _prepared=gram_prog,
+    )
+    out_v.fill_(float("nan"))
+    part_v.fill_(float("nan"))
+    y_v.fill_(float("nan"))
+    _kernels._run_mhc_post_pre_prefill_gram_launch(**gram_kwargs, _prepared=gram_prog)
+    torch.cuda.synchronize(device)
+
+    torch.testing.assert_close(out_v, out_aligned, rtol=0, atol=0)
+    torch.testing.assert_close(part_v[:, 0, 0], part_aligned[:, 0, 0], rtol=0, atol=0)
+    torch.testing.assert_close(y_v, y_aligned, rtol=0, atol=0)
+
+    expected_out = _mhc_post_reference(x, residual, prev_post, prev_comb)
+    torch.testing.assert_close(out_v, expected_out, rtol=0, atol=0.008)
+    expected_sq = out_v.flatten(1).float().square().sum(dim=-1)
+    torch.testing.assert_close(part_v[:, 0, 0], expected_sq, rtol=1e-4, atol=1e-2)
+    collapsed = (pre_mix.unsqueeze(-1) * out_v.float()).sum(1).bfloat16().float()
+    expected_y = (
+        collapsed
+        * torch.rsqrt(collapsed.square().mean(dim=-1, keepdim=True) + 1e-20)
+        * weight_bf16.float()
+    ).bfloat16()
+    torch.testing.assert_close(y_v, expected_y, rtol=1.6e-2, atol=0.008)
+
+    # Direct Gram launcher: overlapping y/out, pre_mix/(out|partials), and
+    # norm_weight/(out|partials) fail closed before launch.
+    y_overlap_out = out_v.view(-1)[1 : 1 + y_v.numel()].view_as(y_v)
+    mix_overlap_out = overlap_view(out_v, mix_v)
+    mix_overlap_part = overlap_view(part_v, mix_v)
+    nw_overlap_out = overlap_view(out_v, nw_bf16_v)
+    nw_overlap_part = overlap_view(part_v, nw_bf16_v)
+    for bad_updates in (
+        {"y": y_overlap_out},
+        {"pre_mix": mix_overlap_out},
+        {"pre_mix": mix_overlap_part},
+        {"norm_weight": nw_overlap_out},
+        {"norm_weight": nw_overlap_part},
+    ):
+        out_v.fill_(float("nan"))
+        part_v.fill_(float("nan"))
+        y_v.fill_(float("nan"))
+        with pytest.raises(ValueError, match="must not alias"):
+            _kernels._run_mhc_post_pre_prefill_gram_launch(
+                **{**gram_kwargs, **bad_updates},
+                _prepared=gram_prog,
+            )
+        assert bool(torch.isnan(out_v).all())
+        assert bool(torch.isnan(part_v).all())
+        assert bool(torch.isnan(y_v).all())
+
+    # 2. prepare_lagged_prefill: disjoint views sharing storage succeed accurately
+    # for both BF16 and FP32 norm_weight and without fuse_norm.
+    for nw_t, nw_aligned in (
+        (nw_bf16_v, weight_bf16),
+        (nw_fp32_v, weight_fp32),
+        (None, None),
+    ):
+        prep_kwargs = dict(
+            pre_mix=mix_v,
+            y=y_v,
+            norm_weight=nw_t,
+            norm_eps=1e-20 if nw_t is not None else 0.0,
+        )
+        with compile_only_launches():
+            prep_prog = prepare_lagged_prefill(res_v, out_v, part_v, **prep_kwargs)
+        out_a = torch.empty_like(residual)
+        part_a = torch.empty((tokens, split_k, 25), dtype=torch.float32, device=device)
+        y_a = torch.empty_like(x)
+        prepare_lagged_prefill(
+            residual,
+            out_a,
+            part_a,
+            pre_mix=pre_mix,
+            y=y_a,
+            norm_weight=nw_aligned,
+            norm_eps=1e-20 if nw_aligned is not None else 0.0,
+            _prepared=prep_prog,
+        )
+        out_v.fill_(float("nan"))
+        part_v.fill_(float("nan"))
+        y_v.fill_(float("nan"))
+        prepare_lagged_prefill(res_v, out_v, part_v, **prep_kwargs, _prepared=prep_prog)
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(out_v, out_a, rtol=0, atol=0)
+        torch.testing.assert_close(part_v[:, 0, 0], part_a[:, 0, 0], rtol=0, atol=0)
+        torch.testing.assert_close(y_v, y_a, rtol=0, atol=0)
+        torch.testing.assert_close(out_v, residual, rtol=0, atol=0)
+        torch.testing.assert_close(
+            part_v[:, 0, 0],
+            residual.flatten(1).float().square().sum(dim=-1),
+            rtol=1e-4,
+            atol=1e-2,
+        )
+        collapsed_res = (
+            (pre_mix.unsqueeze(-1) * residual.float()).sum(1).bfloat16().float()
+        )
+        if nw_t is not None:
+            want_y = (
+                collapsed_res
+                * torch.rsqrt(collapsed_res.square().mean(dim=-1, keepdim=True) + 1e-20)
+                * nw_t.float()
+            ).bfloat16()
+        else:
+            want_y = collapsed_res.bfloat16()
+        torch.testing.assert_close(y_v, want_y, rtol=1.6e-2, atol=0.008)
+
+        # Overlapping pre_mix/(output|partials) must fail before launch.
+        bad_cases = [
+            {"pre_mix": mix_overlap_out},
+            {"pre_mix": mix_overlap_part},
+        ]
+        if nw_t is not None:
+            bad_cases.extend(
+                [
+                    {"norm_weight": overlap_view(out_v, nw_t)},
+                    {"norm_weight": overlap_view(part_v, nw_t)},
+                ]
+            )
+        for bad_updates in bad_cases:
+            out_v.fill_(float("nan"))
+            part_v.fill_(float("nan"))
+            y_v.fill_(float("nan"))
+            with pytest.raises(ValueError, match="must not alias"):
+                prepare_lagged_prefill(
+                    res_v,
+                    out_v,
+                    part_v,
+                    **{**prep_kwargs, **bad_updates},
+                    _prepared=prep_prog,
+                )
+            assert bool(torch.isnan(out_v).all())
+            assert bool(torch.isnan(part_v).all())
+            assert bool(torch.isnan(y_v).all())
