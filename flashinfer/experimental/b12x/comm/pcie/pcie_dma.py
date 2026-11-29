@@ -48,7 +48,8 @@ SCRATCH_ALIGN = 256
 FP8_QUANT_BLOCK = 128
 # Flag slots [0 .. 2 * (max_world - 1) * MAX_PIECES - 1] (= 0..143 for TP10)
 # belong to ring/FP8 data steps, and slots 254..255 belong to ring done and
-# priming. Reserve disjoint ranges in 144..253 for all_to_all data and barriers.
+# priming. Reserve disjoint ranges in 144..253 for all_to_all data and shared
+# all-peer entry/exit barriers (used by both all_to_all and _all_reduce_fp8).
 _A2A_DATA_FLAG_BASE = 144
 _A2A_READY_FLAG_BASE = 224
 _A2A_DONE_FLAG_BASE = 240
@@ -352,9 +353,11 @@ class PCIeDmaAllReduce:
             self._wait_done_base = self._wait_done.data_ptr()
             self._copy_stream = _create_high_priority_stream(self.device)
             self._flag_stream = _create_high_priority_stream(self.device)
-            # Separate CE/flag streams for the a2a broadcast phase so allgather
-            # traffic overlaps reduce-scatter traffic instead of queueing
-            # behind it.
+            # Separate CE/flag streams for the a2a broadcast phase (so allgather
+            # traffic overlaps reduce-scatter traffic instead of queueing behind
+            # it). Ring all_gather also reuses _ag_copy_stream for decoupled
+            # local D2D output placement so main and copy_stream never stall
+            # next-hop forwarding behind local copies.
             self._ag_copy_stream = _create_high_priority_stream(self.device)
             self._ag_flag_stream = _create_high_priority_stream(self.device)
             self._owned_streams.extend(
@@ -606,6 +609,11 @@ class PCIeDmaAllReduce:
         ):
             raise TypeError("plan does not contain a prepared DMA channel")
         state.require_runtime(self)
+        if not self.should_all_gather(inp):
+            raise ValueError(
+                "input does not satisfy ring allgather requirements "
+                f"(shape={tuple(inp.shape)}, dtype={inp.dtype})"
+            )
         if out is None:
             out = torch.empty(
                 (self.world_size, *inp.shape), dtype=inp.dtype, device=inp.device
@@ -1080,6 +1088,7 @@ class PCIeDmaAllReduce:
         main = torch.cuda.current_stream(self.device)
         copy_stream = self._copy_stream
         flag_stream = self._flag_stream
+        local_stream = self._ag_copy_stream
         add_done = self._piece_events
         copied = self._copied_events
 
@@ -1098,14 +1107,15 @@ class PCIeDmaAllReduce:
         self._input_ready.record(main)
         copy_stream.wait_event(self._input_ready)
         flag_stream.wait_event(self._input_ready)
-        # Copy local shard into output[rank] on main while hop 0 P2P runs on CE.
-        kernels.dma_copy(base + rank * shard_bytes, in_base, shard_bytes)
+        local_stream.wait_event(self._input_ready)
+        # Copy local shard into output[rank] on local_stream while hop 0 P2P runs on CE.
+        with torch.cuda.stream(local_stream):
+            kernels.dma_copy(base + rank * shard_bytes, in_base, shard_bytes)
 
         for k in range(steps):
-            send_chunk = (rank - k) % world
             recv_chunk = (rank - k - 1) % world
             for p in range(pieces):
-                send_src = in_piece_ptr(p) if k == 0 else piece_ptr(send_chunk, p)
+                send_src = in_piece_ptr(p) if k == 0 else scratch_piece(rank, k - 1, p)
                 send_dst = scratch_piece(nxt, k, p)
                 with torch.cuda.stream(copy_stream):
                     if k > 0:
@@ -1122,15 +1132,20 @@ class PCIeDmaAllReduce:
                     self._flag_ptr(rank, slot(k, p)),
                     self._counter_ptr(self._wait_counters, slot(k, p)),
                 )
-                kernels.dma_copy(
-                    piece_ptr(recv_chunk, p),
-                    scratch_piece(rank, k, p),
-                    piece_bytes,
-                )
+                # Forwarding reads the received scratch piece verbatim, so hop k + 1
+                # depends only on the receive flag, not on local D2D output placement.
                 add_done[p].record(main)
+                with torch.cuda.stream(local_stream):
+                    local_stream.wait_event(add_done[p])
+                    kernels.dma_copy(
+                        piece_ptr(recv_chunk, p),
+                        scratch_piece(rank, k, p),
+                        piece_bytes,
+                    )
 
         main.wait_stream(copy_stream)
         main.wait_stream(flag_stream)
+        main.wait_stream(local_stream)
         done = FLAG_SLOTS - 2
         kernels.dma_set_flag(
             self._flag_ptr(prv, done), self._counter_ptr(self._send_counters, done)
@@ -1845,10 +1860,11 @@ class PCIeDmaAllReduce:
         next chunk's, with broadcast copies on their own CE stream so the
         two phases' wire time overlaps rather than queues.
 
-        No end handshake is needed: a rank re-enters the op only after its
-        stream finished, which required every peer's broadcast of every
-        chunk and therefore every peer's accumulate and placement; peers'
-        next-call writes are stream-ordered after that.
+        All-peer entry (ready) and exit (done) handshakes on the shared A2A
+        barrier slots keep scratch buffers and monotonic flag slots race-free
+        when interleaved on the same channel with ring collectives (whose
+        neighbor-only exit handshake does not synchronize non-neighbor peers)
+        or with differently chunked compressed all-reduce calls.
         """
 
         kernels = self._kernels
@@ -1901,11 +1917,39 @@ class PCIeDmaAllReduce:
         half = len(copied) // 2
         peers = [(rank + 1 + i) % world for i in range(world - 1)]
         pos_at = [(rank - j - 1) % world for j in peers]
+        steps = world - 1
 
-        # Quantize all outgoing chunks up front (cheap kernels on main);
-        # per-chunk events let the scatter start as soon as its chunk is
-        # ready while later quants still run.
-        for c in range(chunks):
+        # Entry handshake across every peer prevents overwriting remote scratch
+        # or flag slots still in use by a preceding collective on this channel
+        # (e.g. ring all_gather's decoupled local_stream reads on a non-neighbor
+        # rank, or a differently chunked collective). Uses the same all-peer
+        # bijection as _run_prepared_all_to_all so monotonic counters stay in
+        # lockstep across arbitrary call sequences, while overlapping chunk-0
+        # quantization on main.
+        for step in range(steps):
+            src_peer = (rank - 1 - step) % world
+            slot = _A2A_READY_FLAG_BASE + step
+            kernels.dma_set_flag(
+                self._flag_ptr(src_peer, slot),
+                self._counter_ptr(self._send_counters, slot),
+            )
+        # Quantize chunk 0 into local _fp8_stage while ready flags propagate;
+        # later chunks remain pipelined behind chunk 0's scatter.
+        for j in peers:
+            quantize(
+                in_base + j * shard_bytes,
+                stage_chunk(j, 0),
+                stage_chunk(j, 0) + chunk_payload,
+                chunk_elems,
+            )
+        for step in range(steps):
+            slot = _A2A_READY_FLAG_BASE + step
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, slot),
+                self._counter_ptr(self._wait_counters, slot),
+            )
+        self._a2a_qdone[0].record(main)
+        for c in range(1, chunks):
             for j in peers:
                 quantize(
                     in_base + j * shard_bytes + c * chunk_bytes,
@@ -2002,6 +2046,22 @@ class PCIeDmaAllReduce:
         main.wait_stream(flag_stream)
         main.wait_stream(ag_copy)
         main.wait_stream(ag_flag)
+        # All-peer exit handshake guarantees every peer finished reading
+        # ag_chunk scratch and waiting on ag_slot flags before any rank enters
+        # a subsequent ring collective or differently chunked _all_reduce_fp8.
+        for step in range(steps):
+            src_peer = (rank - 1 - step) % world
+            slot = _A2A_DONE_FLAG_BASE + step
+            kernels.dma_set_flag(
+                self._flag_ptr(src_peer, slot),
+                self._counter_ptr(self._send_counters, slot),
+            )
+        for step in range(steps):
+            slot = _A2A_DONE_FLAG_BASE + step
+            kernels.dma_wait_flag(
+                self._flag_ptr(rank, slot),
+                self._counter_ptr(self._wait_counters, slot),
+            )
         return out
 
     def close(self) -> None:
