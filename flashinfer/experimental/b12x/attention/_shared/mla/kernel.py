@@ -40,6 +40,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.intrinsics.atomics import st_shared_u32
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 
 from .decode_math import (
     EPILOGUE_FINAL_BF16,
@@ -417,6 +418,7 @@ class UnifiedDecodeKernel:
         vector_q=False,
         direct_output=False,
         has_attn_sink=False,
+        use_pdl=False,
     ):
         self.traits = traits
         self.layout = layout
@@ -518,6 +520,7 @@ class UnifiedDecodeKernel:
         )
         self.direct_output = bool(direct_output)
         self.has_attn_sink = bool(direct_output and has_attn_sink)
+        self.use_pdl = bool(use_pdl)
         self.vector_q_hpb = 8 if self.native_h8 else int(traits.hpb)
         if self.native_dsv4_h8 or self.native_dsv4_h16:
             packed_span = int(layout.kv_bufs) * int(
@@ -587,6 +590,7 @@ class UnifiedDecodeKernel:
             # target artificial multi-CTA register occupancy.
             min_blocks_per_mp=1,
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -636,6 +640,7 @@ class UnifiedDecodeKernel:
             block=[self.block_threads, 1, 1],
             min_blocks_per_mp=1,
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -677,6 +682,7 @@ class UnifiedDecodeKernel:
             block=[self.block_threads, 1, 1],
             min_blocks_per_mp=1,
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -725,6 +731,7 @@ class UnifiedDecodeKernel:
             block=[self.block_threads, 1, 1],
             min_blocks_per_mp=1,
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.jit
@@ -777,6 +784,7 @@ class UnifiedDecodeKernel:
             block=[self.block_threads, 1, 1],
             min_blocks_per_mp=1,
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -1041,24 +1049,6 @@ class UnifiedDecodeKernel:
             head_block = head_block + Int32(self.head_block_offset)
         head_base = head_block * Int32(8 if self.native_h8 else t.hpb)
 
-        # Load and clamp replay-time lengths before touching the shared KV
-        # pipeline. Capacity planning, launch geometry, and workspace addresses
-        # remain fixed across CUDA-graph capture and replay.
-        if cutlass.const_expr(per_token_len):
-            topk_total = Int32(self.topk)
-            section_len = Int32(topk_length[token_idx])
-            if section_len < Int32(0):
-                section_len = Int32(0)
-            if section_len > topk_total:
-                section_len = topk_total
-            if cutlass.const_expr(has_extra):
-                extra_total = Int32(self.extra_topk)
-                extra_section_len = Int32(extra_topk_length[token_idx])
-                if extra_section_len < Int32(0):
-                    extra_section_len = Int32(0)
-                if extra_section_len > extra_total:
-                    extra_section_len = extra_total
-
         smem = cutlass_utils.SmemAllocator()
         SharedStorage = get_unified_shared_storage_cls(t)
         st = smem.allocate(SharedStorage)
@@ -1177,6 +1167,30 @@ class UnifiedDecodeKernel:
                 cute.arch.mbarrier_init(mbar_base + n_buf + s, Int32(1))  # empty[s]
         cute.arch.barrier()  # Full-CTA structural fence.
 
+        # Consumer-side SM120 PDL wait: SMEM allocation, pointer setup, and
+        # mbarrier initialization above overlap with the prior grid; synchronize
+        # before reading any dependent global tensors (lengths, Q, indices).
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        # Load and clamp replay-time lengths before touching the shared KV
+        # pipeline. Capacity planning, launch geometry, and workspace addresses
+        # remain fixed across CUDA-graph capture and replay.
+        if cutlass.const_expr(per_token_len):
+            topk_total = Int32(self.topk)
+            section_len = Int32(topk_length[token_idx])
+            if section_len < Int32(0):
+                section_len = Int32(0)
+            if section_len > topk_total:
+                section_len = topk_total
+            if cutlass.const_expr(has_extra):
+                extra_total = Int32(self.extra_topk)
+                extra_section_len = Int32(extra_topk_length[token_idx])
+                if extra_section_len < Int32(0):
+                    extra_section_len = Int32(0)
+                if extra_section_len > extra_total:
+                    extra_section_len = extra_total
+
         # ── Length-independent prologue work. The Q staging and the first
         #    chunk's index loads do not depend on the per-token lengths loaded
         #    above, so they are issued before the length-dependent chunk
@@ -1199,6 +1213,7 @@ class UnifiedDecodeKernel:
                         q_rope_stride=L.q_rope_stride,
                         num_threads=self.math_threads,
                         barrier_id=2,
+                        coherent_q_loads=self.use_pdl,
                     )
                 else:
                     s0_quantize_q_vec(
@@ -1218,6 +1233,7 @@ class UnifiedDecodeKernel:
                         num_threads=self.math_threads,
                         barrier_id=2,
                         hpb_local=self.vector_q_hpb,
+                        coherent_q_loads=self.use_pdl,
                     )
         pre_idx0 = Int32(-1)
         pre_idx1 = Int32(-1)
@@ -1384,6 +1400,9 @@ class UnifiedDecodeKernel:
                     if tid == Int32(self.math_threads):
                         cute.arch.mbarrier_arrive(mbar_base)
                     cute.arch.mbarrier_wait(mbar_base, phase=0)
+            if cutlass.const_expr(self.use_pdl and not self.direct_output):
+                cute.arch.barrier()
+                cute.arch.griddepcontrol_launch_dependents()
             _exit_thread()
 
         # ════════════════════════════════════════════════════════════════════
@@ -1423,12 +1442,14 @@ class UnifiedDecodeKernel:
                     per_token_latent_scale=t.latent_scale_per_token,
                     dsv41=t.model_type == ModelType.DSV41,
                     dsv41_fp8=self.native_dsv41_fp8,
+                    coherent_loads=self.use_pdl,
                 )
                 packed_kw = dict(
                     kv_smem_stride=staged_kv_stride,
                     record_bytes=self.packed_record_bytes,
                     bulk_tx_bytes=t.bulk_tx_bytes,
                     dsv4_footer=self.native_dsv4_h8,
+                    coherent_loads=self.use_pdl,
                 )
                 # The first active chunk reuses the indices preloaded before the
                 # length-dependent prologue when it is the chunk they came from.
@@ -1682,6 +1703,7 @@ class UnifiedDecodeKernel:
                     ),
                     vectorized_rope_copy=(self.native_dsv4_h8 or self.native_h16),
                     packed_q_scale_words=self.native_h16 or self.native_dsv41_fp8,
+                    coherent_q_loads=self.use_pdl,
                 )
 
             accn_frag = cute.make_rmem_tensor(n_acc_tiles * 4, Float32)
@@ -2397,7 +2419,11 @@ class UnifiedDecodeKernel:
                     fin_gmax[0] = row_gmax1
                     fin_gsum[0] = row_gsum1
 
-            if cutlass.const_expr(self.native_dsv41_fp8 and self.valid_hpb < 8):
+            if cutlass.const_expr(
+                self.native_dsv41_fp8
+                and self.valid_hpb < 8
+                and not (self.use_pdl and not self.direct_output)
+            ):
                 # H8 MMA computes padded rows, but the output pool is sized for
                 # the actual TP shard. All cross-warp work is complete here.
                 if (lane >> Int32(2)) >= Int32(self.valid_hpb):
@@ -2423,35 +2449,71 @@ class UnifiedDecodeKernel:
                 + split_idx.to(Int64) * Int64(self.mid_lse_stride_split),
                 cute.make_layout((t.hpb,), stride=(self.mid_lse_stride_head,)),
             )
-            s7_epilogue(
-                fin_acc_nope,
-                fin_acc_rope,
-                fin_gmax,
-                fin_gsum,
-                out_o,
-                out_lse,
-                warp_sel,
-                lane,
-                n_v_chunks=t.n_v_chunks,
-                v_chunk=t.quant_tile,
-                d_nope=t.d_nope,
-                d_rope=t.d_rope,
-                n_warps=(4 if (self.native_h8 or self.native_h16) else 8),
-                valid_hpb=(8 if self.native_h16 else self.valid_hpb),
-                nt_per_warp_xv=t.nt_per_warp_xv,
-                v_has_rope=t.v_has_rope,
-                rope_tiles_per_warp=(
-                    2 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 1
-                ),
-                epilogue_mode=(
-                    EPILOGUE_FINAL_BF16
-                    if self.direct_output
-                    else EPILOGUE_PARTIAL_WRITEBACK
-                ),
-                has_attn_sink=(self.direct_output and self.has_attn_sink),
-                attn_sink=attn_sink,
-                head_base=head_base_stage,
-            )
+            if cutlass.const_expr(
+                self.native_dsv41_fp8
+                and self.valid_hpb < 8
+                and self.use_pdl
+                and not self.direct_output
+            ):
+                if (lane >> Int32(2)) < Int32(self.valid_hpb):
+                    s7_epilogue(
+                        fin_acc_nope,
+                        fin_acc_rope,
+                        fin_gmax,
+                        fin_gsum,
+                        out_o,
+                        out_lse,
+                        warp_sel,
+                        lane,
+                        n_v_chunks=t.n_v_chunks,
+                        v_chunk=t.quant_tile,
+                        d_nope=t.d_nope,
+                        d_rope=t.d_rope,
+                        n_warps=(4 if (self.native_h8 or self.native_h16) else 8),
+                        valid_hpb=(8 if self.native_h16 else self.valid_hpb),
+                        nt_per_warp_xv=t.nt_per_warp_xv,
+                        v_has_rope=t.v_has_rope,
+                        rope_tiles_per_warp=(
+                            2 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 1
+                        ),
+                        epilogue_mode=EPILOGUE_PARTIAL_WRITEBACK,
+                        has_attn_sink=False,
+                        attn_sink=attn_sink,
+                        head_base=head_base_stage,
+                    )
+            else:
+                s7_epilogue(
+                    fin_acc_nope,
+                    fin_acc_rope,
+                    fin_gmax,
+                    fin_gsum,
+                    out_o,
+                    out_lse,
+                    warp_sel,
+                    lane,
+                    n_v_chunks=t.n_v_chunks,
+                    v_chunk=t.quant_tile,
+                    d_nope=t.d_nope,
+                    d_rope=t.d_rope,
+                    n_warps=(4 if (self.native_h8 or self.native_h16) else 8),
+                    valid_hpb=(8 if self.native_h16 else self.valid_hpb),
+                    nt_per_warp_xv=t.nt_per_warp_xv,
+                    v_has_rope=t.v_has_rope,
+                    rope_tiles_per_warp=(
+                        2 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 1
+                    ),
+                    epilogue_mode=(
+                        EPILOGUE_FINAL_BF16
+                        if self.direct_output
+                        else EPILOGUE_PARTIAL_WRITEBACK
+                    ),
+                    has_attn_sink=(self.direct_output and self.has_attn_sink),
+                    attn_sink=attn_sink,
+                    head_base=head_base_stage,
+                )
+            if cutlass.const_expr(self.use_pdl and not self.direct_output):
+                cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
+                cute.arch.griddepcontrol_launch_dependents()
 
 
 def _to_cute(x, dtype, align=16, dynamic_layout=False):
@@ -2581,6 +2643,7 @@ def _sparse_mla_decode_grid_flat_launch(
     indexed_num_pages: int = 0,
     attn_sink: torch.Tensor | None = None,
     direct_output: bool = False,
+    use_pdl_override: bool | None = None,
     _prepared=None,
 ) -> None:
     q_head_dim = int(q_all.shape[-1])
@@ -2770,6 +2833,11 @@ def _sparse_mla_decode_grid_flat_launch(
     hpb = int(traits.hpb)
     d_v = int(traits.d_v)
 
+    use_pdl = (
+        bool(use_pdl_override)
+        if use_pdl_override is not None
+        else sm120_consumer_pdl_enabled(q_all.device, env_var="B12X_MLA_DECODE_PDL")
+    )
     kernel = UnifiedDecodeKernel(
         traits,
         layout,
@@ -2798,6 +2866,7 @@ def _sparse_mla_decode_grid_flat_launch(
         vector_q=vector_q,
         direct_output=direct_output,
         has_attn_sink=has_attn_sink,
+        use_pdl=use_pdl,
     )
     spec_fields = [
         key_field("model_type", traits.model_type),
@@ -2828,6 +2897,7 @@ def _sparse_mla_decode_grid_flat_launch(
         key_field("v41_heads_per_block", int(v41_heads_per_block)),
         key_field("direct_output", int(direct_output)),
         key_field("has_attn_sink", int(has_attn_sink)),
+        key_field("use_pdl", int(use_pdl)),
         tensor_key(
             "q_all",
             q_all,
@@ -2913,7 +2983,10 @@ def _sparse_mla_decode_grid_flat_launch(
         # EPILOGUE_FINAL_BF16 direct output with attn_sink fold (merge bypass).
         # v55: unified DSV4.1 BF16 consumer loop and single-path predicated S1/S6
         # dequant (halves SASS .text and eliminates cold I-cache P=8 regression).
-        55,
+        # v56: consumer-side SM120 PDL (use_pdl + griddepcontrol_wait/launch_dependents).
+        # v57: coherent Q loads when consumer PDL is enabled (no ld.global.nc).
+        # v58: synchronize CTA/math warps after epilogue stores before launch_dependents.
+        58,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

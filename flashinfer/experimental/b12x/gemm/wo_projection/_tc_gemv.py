@@ -20,17 +20,22 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_v4_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_v4_f32,
+)
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import cuda_stream_from_int_or_current, current_cuda_stream
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _atomic_add_gpu_u32,
     _e4m3x4_scaled_to_bf16x2x2_sm120,
     _f8_128x4_offset,
     _ld_global_cg_v4_f32,
-    _ld_global_nc_u8,
+    _load_u8,
+    _load_v4_u32,
     _st_global_release_u32,
     _st_global_wb_v4_f32,
     _ue8m0_to_bf16x2_sm120,
@@ -177,6 +182,7 @@ class GroupedWoaTCGemvKernel:
         nope_dim: int = 448,
         rope_dim: int = 64,
         positions_dtype: str = "int64",
+        use_pdl: bool = False,
     ):
         self.groups = int(groups)
         self.rank = int(rank)
@@ -184,6 +190,7 @@ class GroupedWoaTCGemvKernel:
         self.max_m_tiles = int(max_m_tiles)
         self.split_k = int(split_k)
         self.fuse_inv_rope = bool(fuse_inv_rope)
+        self.use_pdl = bool(use_pdl)
         self.head_dim = int(head_dim)
         self.nope_dim = int(nope_dim)
         self.rope_dim = int(rope_dim)
@@ -244,6 +251,7 @@ class GroupedWoaTCGemvKernel:
             grid=(self.total_n_blocks, self.split_k, 1),
             block=(self.warps * _LANES, 1, 1),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -285,6 +293,8 @@ class GroupedWoaTCGemvKernel:
                 acc[mt, e] = Float32(0.0)
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
         for step in cutlass.range_constexpr(self.chunks_per_warp):
             chunk = split_chunk_base + warp * self.chunks_per_warp + step
             k_col = chunk * Int32(64) + quad * Int32(16)
@@ -292,17 +302,21 @@ class GroupedWoaTCGemvKernel:
             w_off = Int64(k_col)
             x_off = Int64(k_col) * Int64(2)
 
-            pa0, pa1, pa2, pa3 = ld_global_nc_v4_u32(
-                w_base + Int64(row_a) * Int64(self.k) + w_off
+            pa0, pa1, pa2, pa3 = _load_v4_u32(
+                w_base + Int64(row_a) * Int64(self.k) + w_off, self.use_pdl
             )
-            pb0, pb1, pb2, pb3 = ld_global_nc_v4_u32(
-                w_base + Int64(row_b) * Int64(self.k) + w_off
+            pb0, pb1, pb2, pb3 = _load_v4_u32(
+                w_base + Int64(row_b) * Int64(self.k) + w_off, self.use_pdl
             )
             sa = _ue8m0_to_bf16x2_sm120(
-                _ld_global_nc_u8(s_base + _f8_128x4_offset(row_a, sf_g, self.k_blocks4))
+                _load_u8(
+                    s_base + _f8_128x4_offset(row_a, sf_g, self.k_blocks4), self.use_pdl
+                )
             )
             sb = _ue8m0_to_bf16x2_sm120(
-                _ld_global_nc_u8(s_base + _f8_128x4_offset(row_b, sf_g, self.k_blocks4))
+                _load_u8(
+                    s_base + _f8_128x4_offset(row_b, sf_g, self.k_blocks4), self.use_pdl
+                )
             )
 
             for half in cutlass.range_constexpr(2):
@@ -323,18 +337,26 @@ class GroupedWoaTCGemvKernel:
                 for mt in cutlass.range_constexpr(self.max_m_tiles):
                     token = cutlass.min(Int32(mt * 8) + group, rows - 1)
                     px = x_base + Int64(token) * x_row_bytes + h_off
-                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                    x0, x1, x2, x3 = _load_v4_u32(px, self.use_pdl)
                     if cutlass.const_expr(self.fuse_inv_rope):
                         if head_d >= Int32(self.nope_dim):
                             pair0 = (head_d - Int32(self.nope_dim)) >> Int32(1)
                             pos = Int64(positions[token])
                             row_cs = cs_base + pos * cos_sin_stride * Int64(4)
-                            c0, c1, c2, c3 = _ld_global_nc_v4_f32(
-                                row_cs + Int64(pair0) * Int64(4)
-                            )
-                            s0, s1, s2, s3 = _ld_global_nc_v4_f32(
-                                row_cs + Int64(self.half_rope + pair0) * Int64(4)
-                            )
+                            if cutlass.const_expr(self.use_pdl):
+                                c0, c1, c2, c3 = ld_global_v4_f32(
+                                    row_cs + Int64(pair0) * Int64(4)
+                                )
+                                s0, s1, s2, s3 = ld_global_v4_f32(
+                                    row_cs + Int64(self.half_rope + pair0) * Int64(4)
+                                )
+                            else:
+                                c0, c1, c2, c3 = _ld_global_nc_v4_f32(
+                                    row_cs + Int64(pair0) * Int64(4)
+                                )
+                                s0, s1, s2, s3 = _ld_global_nc_v4_f32(
+                                    row_cs + Int64(self.half_rope + pair0) * Int64(4)
+                                )
                             x0 = _inv_rotate_bf16x2(x0, c0, s0)
                             x1 = _inv_rotate_bf16x2(x1, c1, s1)
                             x2 = _inv_rotate_bf16x2(x2, c2, s2)
@@ -495,10 +517,13 @@ class GroupedWoaTCGemvKernel:
                 cute.arch.sync_threads()
                 if Int32(tid) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 @program_cache
-def compile_grouped_woa_tc_gemv(
+def _compile_grouped_woa_tc_gemv_cached(
     ordinal: int,
     groups: int,
     rank: int,
@@ -506,15 +531,17 @@ def compile_grouped_woa_tc_gemv(
     max_rows: int,
     split_k: int,
     warps: int,
-    fuse_inv_rope: bool = False,
-    head_dim: int = 512,
-    nope_dim: int = 448,
-    rope_dim: int = 64,
-    positions_dtype: str = "int64",
+    fuse_inv_rope: bool,
+    head_dim: int,
+    nope_dim: int,
+    rope_dim: int,
+    positions_dtype: str,
+    use_pdl: bool,
 ):
     max_m_tiles = (int(max_rows) + 7) // 8
     eff_warps = effective_mxfp8_tc_gemv_warps(group_width, split_k, warps)
     fuse_inv_rope = bool(fuse_inv_rope)
+    use_pdl = bool(use_pdl)
     pos_ct = Int64 if positions_dtype == "int64" else Int32
     kernel = GroupedWoaTCGemvKernel(
         groups=groups,
@@ -528,6 +555,7 @@ def compile_grouped_woa_tc_gemv(
         nope_dim=nope_dim,
         rope_dim=rope_dim,
         positions_dtype=positions_dtype,
+        use_pdl=use_pdl,
     )
     key = (
         int(groups),
@@ -541,6 +569,7 @@ def compile_grouped_woa_tc_gemv(
         int(nope_dim) if fuse_inv_rope else 0,
         int(rope_dim) if fuse_inv_rope else 0,
         positions_dtype if fuse_inv_rope else "",
+        use_pdl,
     )
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -565,7 +594,7 @@ def compile_grouped_woa_tc_gemv(
             Int64(rope_dim),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.wo_projection.grouped_woa_tc_gemv", 1, key
+                "gemm.wo_projection.grouped_woa_tc_gemv", 4, key
             ),
         )
 
@@ -653,3 +682,47 @@ def compile_grouped_woa_tc_gemv(
         )
 
     return attach_programs(run, raw)
+
+
+def compile_grouped_woa_tc_gemv(
+    ordinal: int,
+    groups: int,
+    rank: int,
+    group_width: int,
+    max_rows: int,
+    split_k: int,
+    warps: int,
+    fuse_inv_rope: bool = False,
+    head_dim: int = 512,
+    nope_dim: int = 448,
+    rope_dim: int = 64,
+    positions_dtype: str = "int64",
+    *,
+    use_pdl: bool | None = None,
+):
+    resolved_pdl = (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_WO_TC_GEMV_PDL")
+        if use_pdl is None
+        else bool(use_pdl)
+    )
+    return _compile_grouped_woa_tc_gemv_cached(
+        ordinal,
+        groups,
+        rank,
+        group_width,
+        max_rows,
+        split_k,
+        warps,
+        fuse_inv_rope,
+        head_dim,
+        nope_dim,
+        rope_dim,
+        positions_dtype,
+        resolved_pdl,
+    )
+
+
+compile_grouped_woa_tc_gemv.cache_clear = (
+    _compile_grouped_woa_tc_gemv_cached.cache_clear
+)
+compile_grouped_woa_tc_gemv.cache_info = _compile_grouped_woa_tc_gemv_cached.cache_info
