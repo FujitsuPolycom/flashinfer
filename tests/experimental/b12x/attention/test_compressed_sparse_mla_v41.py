@@ -1392,3 +1392,372 @@ def test_v41_bf16_decode_single_split_direct_output_matches_reference_and_multis
     if not with_sink:
         assert torch.isneginf(lse_direct[0]).all()
         assert torch.isneginf(lse_direct[8]).all()
+
+
+def test_v41_bf16_mg2_3buf_smem_and_schedule_invariants() -> None:
+    """CPU-only verification of DSV4.1 BF16 MG2 3-buffer SMEM layout and mbarrier phases."""
+    from b12x.attention._shared.mla.smem import SM120_SMEM_CARVEOUT_BYTES
+    from b12x.attention._shared.mla.smem_mg import (
+        get_prefill_mg_shared_storage_cls,
+        make_smem_layout_mg,
+    )
+    from b12x.attention._shared.mla.traits import (
+        ComputeMode,
+        ModelType,
+        ScaleFormat,
+        make_unified_traits,
+    )
+
+    traits = make_unified_traits(
+        ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3
+    )
+    l1 = make_smem_layout_mg(traits, mg_n_hg=1)
+    assert l1.kv_bufs == 2
+    assert l1.kv_smem_stride == 544
+    assert l1.mbar_bytes == 16
+    assert l1.total_bytes < SM120_SMEM_CARVEOUT_BYTES
+    assert get_prefill_mg_shared_storage_cls(traits, mg_n_hg=1).size_in_bytes() == (
+        l1.total_bytes
+    )
+
+    l2 = make_smem_layout_mg(traits, mg_n_hg=2)
+    assert l2.heads_per_cta == 32
+    assert l2.kv_bufs == 3
+    assert l2.kv_smem_stride == 304
+    assert l2.kv_fp8_buf_bytes == 64 * 304
+    # SWA occupies slots 0..1 while slot 2 prefetches indexed tile 0 concurrently.
+    assert l2.kv_fp8_buf_bytes * (l2.kv_bufs - 1) >= 64 * 544
+    assert l2.mbar_bytes >= l2.kv_bufs * 8
+    assert l2.mbar_bytes % 16 == 0
+    assert l2.total_bytes < SM120_SMEM_CARVEOUT_BYTES
+    assert get_prefill_mg_shared_storage_cls(traits, mg_n_hg=2).size_in_bytes() == (
+        l2.total_bytes
+    )
+
+    swa_range = (0, 64 * 544)
+    slot_bytes = l2.kv_fp8_buf_bytes
+
+    def slot_range(slot: int) -> tuple[int, int]:
+        return (slot * slot_bytes, (slot + 1) * slot_bytes)
+
+    def overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
+        return a[0] < b[1] and b[0] < a[1]
+
+    for active_main in range(11):
+        for num_extra in range(11):
+            loop_tiles = active_main + num_extra
+            idx_buf_off = 2 if active_main > 0 else 0
+
+            io_ops: list[tuple] = []
+            if loop_tiles > 0:
+                if active_main == 0:
+                    io_ops.append(("write", slot_range(0), 0, ("extra", 0)))
+                else:
+                    io_ops.append(("write", swa_range, 0, ("swa", 0)))
+            for lc_io_swa in range(active_main):
+                if lc_io_swa == active_main - 1 and num_extra > 0:
+                    io_ops.append(("write", slot_range(2), 2, ("extra", 0)))
+                io_ops.append(("bar1",))
+                next_lc = lc_io_swa + 1
+                if next_lc < active_main:
+                    io_ops.append(("write", swa_range, next_lc & 1, ("swa", next_lc)))
+            for pre_cis in range(2):
+                cis_p = pre_cis + 1
+                if cis_p < num_extra:
+                    buf_p = (cis_p + idx_buf_off) % 3
+                    io_ops.append(("write", slot_range(buf_p), buf_p, ("extra", cis_p)))
+            for lc_io_idx in range(num_extra):
+                io_ops.append(("bar1",))
+                next_cis = lc_io_idx + 3
+                if next_cis < num_extra:
+                    buf = (next_cis + idx_buf_off) % 3
+                    io_ops.append(("write", slot_range(buf), buf, ("extra", next_cis)))
+
+            math_ops: list[tuple] = []
+            if loop_tiles > 0:
+                math_ops.append(("wait", 0, 0))
+            p0_base = (active_main + 1) >> 1
+            p1_base = active_main >> 1
+            for ci_swa in range(active_main):
+                next_swa = ci_swa + 1
+                if next_swa < active_main:
+                    next_slot, next_phase = next_swa & 1, (next_swa >> 1) & 1
+                else:
+                    next_slot, next_phase = 2, 0
+                math_ops.append(("read", swa_range, ("swa", ci_swa)))
+                math_ops.append(("bar1",))
+                if ci_swa + 1 < loop_tiles:
+                    math_ops.append(("wait", next_slot, next_phase))
+            for cis_idx in range(num_extra):
+                ci_idx = active_main + cis_idx
+                buf_idx = (cis_idx + idx_buf_off) % 3
+                next_cis = cis_idx + 1
+                next_slot = (next_cis + idx_buf_off) % 3
+                cycle = next_cis // 3
+                base_p = 0
+                if active_main > 0:
+                    if next_slot == 0:
+                        base_p = p0_base
+                    elif next_slot == 1:
+                        base_p = p1_base
+                next_phase = (base_p + cycle) & 1
+                math_ops.append(("read", slot_range(buf_idx), ("extra", cis_idx)))
+                math_ops.append(("bar1",))
+                if ci_idx + 1 < loop_tiles:
+                    math_ops.append(("wait", next_slot, next_phase))
+
+            io_epochs: list[list[tuple]] = [[]]
+            for op in io_ops:
+                if op[0] == "bar1":
+                    io_epochs.append([])
+                else:
+                    io_epochs[-1].append(op)
+            math_epochs: list[list[tuple]] = [[]]
+            for op in math_ops:
+                if op[0] == "bar1":
+                    math_epochs.append([])
+                else:
+                    math_epochs[-1].append(op)
+            assert len(io_epochs) == len(math_epochs)
+
+            mbar_count = [0, 0, 0]
+            mbar_pending = [0, 0, 0]
+            mbar_payload: list[tuple | None] = [None, None, None]
+            mbar_range: list[tuple[int, int] | None] = [None, None, None]
+            for io_w, m_ops in zip(io_epochs, math_epochs, strict=True):
+                for _, wrange, mslot, payload in io_w:
+                    assert mbar_pending[mslot] == 0
+                    for s in range(3):
+                        if mbar_pending[s] > 0:
+                            assert mbar_range[s] is not None
+                            assert not overlaps(wrange, mbar_range[s])
+                    mbar_count[mslot] += 1
+                    mbar_pending[mslot] += 1
+                    mbar_payload[mslot] = payload
+                    mbar_range[mslot] = wrange
+                waits = [op for op in m_ops if op[0] == "wait"]
+                reads = [op for op in m_ops if op[0] == "read"]
+                consumed_slot = None
+                if waits:
+                    _, wslot, wphase = waits[0]
+                    assert mbar_pending[wslot] == 1
+                    assert ((mbar_count[wslot] - 1) & 1) == wphase
+                    consumed_slot = wslot
+                if reads:
+                    _, rrange, expected_payload = reads[0]
+                    assert consumed_slot is not None
+                    assert mbar_payload[consumed_slot] == expected_payload
+                    assert mbar_range[consumed_slot] == rrange
+                if consumed_slot is not None:
+                    mbar_pending[consumed_slot] -= 1
+            assert mbar_pending == [0, 0, 0]
+
+
+@torch.inference_mode()
+def test_v41_bf16_extend_3buf_wraparound_and_partial_validity(mla_session) -> None:
+    """Exercise DSV4.1 BF16 MG2 (32 heads/CTA) 3-buf KV wraparound and XV branches."""
+    from b12x.attention._shared.mla.compressed_reference import (
+        pack_deepseek_v41_cache_reference,
+    )
+
+    device = require_sm120()
+    heads, page_size = 32, 64
+    swa_width, indexed_width = 256, 384
+    # Cover M=0..4 x E=0..6, partial tails, empty row, and all-invalid middle tiles.
+    row_specs = [
+        (0, 0),
+        (0, 17),
+        (0, 64),
+        (0, 131),
+        (0, 260),
+        (0, 384),
+        (19, 0),
+        (64, 1),
+        (65, 200),
+        (128, 325),
+        (193, 384),
+        (256, 0),
+        (256, 129),
+        (256, 384),
+    ]
+    rows = len(row_specs)
+    gen = torch.Generator(device=device).manual_seed(4160)
+    group_scales = torch.linspace(0.05, 0.65, 32, device=device).repeat_interleave(16)
+    swa_kv = (
+        torch.randn((swa_width, 512), device=device, generator=gen) * group_scales
+    ).bfloat16()
+    indexed_kv = (
+        torch.randn((indexed_width, 512), device=device, generator=gen)
+        * group_scales.flip(0)
+        * 2.5
+    ).bfloat16()
+    swa_packed = pack_deepseek_v41_cache_reference(
+        swa_kv, page_size=page_size, cache_kind="swa"
+    )
+    indexed_packed = pack_deepseek_v41_cache_reference(
+        indexed_kv, page_size=page_size, cache_kind="indexed"
+    )
+    swa_cache = torch.empty(
+        (swa_packed.shape[0] + 1, swa_packed.shape[1]),
+        device=device,
+        dtype=torch.uint8,
+    )
+    swa_cache[0].fill_(127)
+    swa_cache[1:].copy_(swa_packed)
+    indexed_cache = torch.empty(
+        (indexed_packed.shape[0] + 1, indexed_packed.shape[1]),
+        device=device,
+        dtype=torch.uint8,
+    )
+    indexed_cache[0].fill_(127)
+    indexed_cache[1:].copy_(indexed_packed)
+
+    q = (torch.randn((rows, heads, 512), device=device, generator=gen) * 0.2).bfloat16()
+    swa_indices = (
+        torch.arange(swa_width, device=device, dtype=torch.int32).repeat(rows, 1)
+        + page_size
+    )
+    indexed_indices = (
+        torch.arange(indexed_width, device=device, dtype=torch.int32).repeat(rows, 1)
+        + page_size
+    )
+    # Inject partial-validity (-1) holes and one all-invalid middle tile so
+    # s6_xv_dsv41_source_mg2 exercises all_valid, mixed, and none_valid paths.
+    swa_indices[8, 10:15] = -1
+    indexed_indices[9, 64:128] = -1
+    indexed_indices[10, 130:140] = -1
+    swa_lengths = torch.tensor(
+        [m for m, _ in row_specs], device=device, dtype=torch.int32
+    )
+    indexed_lengths = torch.tensor(
+        [e for _, e in row_specs], device=device, dtype=torch.int32
+    )
+
+    caps = compressed_sparse_mla.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_width=swa_width + indexed_width,
+        swa_width=swa_width,
+        indexed_width=indexed_width,
+        swa_page_size=page_size,
+        indexed_page_size=page_size,
+        cache_format="deepseek_v41",
+        compute_mode="bf16",
+        mode="extend",
+        max_chunks_per_row=1,
+    )
+    output = torch.full_like(q, float("nan"))
+    invocation = compressed_sparse_mla.invocation_from_tensors(
+        q=q,
+        swa_k_cache=swa_cache,
+        indexed_k_cache=indexed_cache,
+        out=output,
+        return_lse=True,
+        lse_scale="natural",
+    )
+    plan = compressed_sparse_mla.plan(caps, invocation=invocation)
+    bind_args = dict(
+        q=q,
+        swa_indices=swa_indices,
+        swa_lengths=swa_lengths,
+        indexed_indices=indexed_indices,
+        indexed_lengths=indexed_lengths,
+    )
+    run_args = dict(
+        swa_k_cache=swa_cache,
+        swa_page_size=page_size,
+        indexed_k_cache=indexed_cache,
+        indexed_page_size=page_size,
+        sm_scale=_SM_SCALE,
+        return_lse=True,
+        lse_scale="natural",
+    )
+    binding, _ = _prepare_binding(mla_session, plan, bind_args, run_args, output)
+
+    # Also prepare a 16-head (mg_n_hg=1, 2-buf) plan to check bit-exact parity.
+    q_16_init = q[:, :16].contiguous()
+    out_16 = torch.empty_like(q_16_init)
+    plan_16 = compressed_sparse_mla.plan(
+        compressed_sparse_mla.Caps(
+            device=device,
+            num_q_heads=16,
+            max_q_rows=rows,
+            max_width=swa_width + indexed_width,
+            swa_width=swa_width,
+            indexed_width=indexed_width,
+            swa_page_size=page_size,
+            indexed_page_size=page_size,
+            cache_format="deepseek_v41",
+            compute_mode="bf16",
+            mode="extend",
+            max_chunks_per_row=1,
+        ),
+        invocation=compressed_sparse_mla.invocation_from_tensors(
+            q=q_16_init,
+            swa_k_cache=swa_cache,
+            indexed_k_cache=indexed_cache,
+            out=out_16,
+            return_lse=True,
+            lse_scale="natural",
+        ),
+    )
+    bind_16 = dict(bind_args, q=q_16_init)
+    _, scratch_16 = _prepare_binding(mla_session, plan_16, bind_16, run_args, out_16)
+    mla_session.freeze()
+
+    actual, actual_lse = compressed_sparse_mla.run(
+        binding=binding, out=output, **run_args
+    )
+    for g in range(2):
+        q_slice = q[:, g * 16 : (g + 1) * 16].contiguous()
+        b_16 = compressed_sparse_mla.bind(
+            plan_16, scratch=scratch_16, **(bind_16 | {"q": q_slice})
+        )
+        out_16.fill_(float("nan"))
+        _, lse_16 = compressed_sparse_mla.run(binding=b_16, out=out_16, **run_args)
+        assert torch.equal(
+            actual[:, g * 16 : (g + 1) * 16].view(torch.uint16),
+            out_16.view(torch.uint16),
+        )
+        assert torch.equal(
+            actual_lse[:, g * 16 : (g + 1) * 16].view(torch.uint32),
+            lse_16.view(torch.uint32),
+        )
+    torch.cuda.synchronize(device)
+
+    def _compact_valid_prefix(
+        idx_2d: torch.Tensor, lens: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        comp_idx = torch.full_like(idx_2d, -1)
+        comp_len = torch.zeros_like(lens)
+        for r in range(idx_2d.shape[0]):
+            lim = min(int(lens[r].item()), idx_2d.shape[1])
+            valid_r = idx_2d[r, :lim]
+            valid_r = valid_r[valid_r >= 0]
+            comp_len[r] = int(valid_r.numel())
+            if valid_r.numel() > 0:
+                comp_idx[r, : valid_r.numel()] = valid_r
+        return comp_idx, comp_len
+
+    ref_swa_idx, ref_swa_len = _compact_valid_prefix(swa_indices, swa_lengths)
+    ref_idx_idx, ref_idx_len = _compact_valid_prefix(indexed_indices, indexed_lengths)
+
+    expected, expected_lse = compressed_sparse_mla_reference(
+        q,
+        swa_cache,
+        ref_swa_idx,
+        ref_swa_len,
+        extra_k_cache=indexed_cache,
+        extra_indices=ref_idx_idx,
+        extra_topk_lengths=ref_idx_len,
+        swa_page_size=page_size,
+        extra_page_size=page_size,
+        sm_scale=_SM_SCALE,
+        return_lse=True,
+        cache_format="deepseek_v41",
+    )
+    torch.testing.assert_close(actual, expected, atol=0.035, rtol=0.035)
+    torch.testing.assert_close(actual_lse, expected_lse, atol=0.025, rtol=0.01)
+    assert torch.equal(actual[0], torch.zeros_like(actual[0]))
+    assert torch.isneginf(actual_lse[0]).all()
