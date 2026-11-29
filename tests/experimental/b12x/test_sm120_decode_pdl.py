@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 import cuda.bindings.driver as cuda
+from cuda.bindings import runtime as cudart
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32
@@ -20,8 +21,11 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.runtime import from_dlpack
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from b12x._lib.compiler import clear_compile_cache
+from b12x._lib.program_cache import PreparationProgramCache
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pdl import parse_pdl_env, sm120_consumer_pdl_enabled
 
@@ -46,6 +50,7 @@ from b12x.gemm.bf16_gemv._dual_tc import (
     dual_tc_flags_numel,
     dual_tc_scratch_numel,
 )
+from b12x.gemm.bf16_gemv._kernel import compile_projection
 
 from b12x.gemm.bf16_gemv._tensor_core import (
     compile_tc_projection,
@@ -212,6 +217,154 @@ def test_pdl_helper_gating_and_env_precedence(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
     monkeypatch.setenv("B12X_TEST_OP_PDL", "1")
     assert sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL") is True
+
+
+def test_preparation_program_cache_isolates_pdl_env_toggles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Toggling PDL env vars produces distinct outer @program_cache(scope='preparation') entries."""
+    from b12x.attention.compressed_sparse_mla._preparation import (
+        compile_compressed_sparse_mla,
+    )
+    from b12x.attention.sparse_mla._preparation import compile_sparse_mla
+    from b12x.gemm.bf16_gemv._preparation import compile_gemv
+    from b12x.gemm.blockscaled._preparation import compile_packed
+    from b12x.gemm.hyperconnection_gate._preparation import compile_gate
+    from b12x.moe.fused_moe._preparation import compile_fused_moe
+
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    for var in (
+        "B12X_SM120_CONSUMER_PDL",
+        "B12X_MXFP8_TC_GEMV_PDL",
+        "B12X_NVFP4_TC_GEMV_PDL",
+        "B12X_BF16_GEMV_PDL",
+        "B12X_MLA_DECODE_PDL",
+        "B12X_MLA_MERGE_PDL",
+        "B12X_W4A8_COMPACT_PDL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cases = [
+        (
+            "blockscaled_mxfp8",
+            compile_packed,
+            ({"q": 1}, {"c": 1}, None, None, 0, 188, (12, 0)),
+            "B12X_MXFP8_TC_GEMV_PDL",
+            True,
+        ),
+        (
+            "blockscaled_nvfp4",
+            compile_packed,
+            ({"q": 2}, {"c": 2}, None, None, 0, 188, (12, 0)),
+            "B12X_NVFP4_TC_GEMV_PDL",
+            True,
+        ),
+        (
+            "bf16_gemv",
+            compile_gemv,
+            ({"q": 1}, {"c": 1}, 0),
+            "B12X_BF16_GEMV_PDL",
+            False,
+        ),
+        (
+            "hyperconnection_gate",
+            compile_gate,
+            ({"q": 1}, {"c": 1}, 0),
+            "B12X_BF16_GEMV_PDL",
+            False,
+        ),
+        (
+            "compressed_sparse_mla_decode",
+            compile_compressed_sparse_mla,
+            ({"q": 1}, {"c": 1}, 0),
+            "B12X_MLA_DECODE_PDL",
+            True,
+        ),
+        (
+            "compressed_sparse_mla_merge",
+            compile_compressed_sparse_mla,
+            ({"q": 2}, {"c": 2}, 0),
+            "B12X_MLA_MERGE_PDL",
+            True,
+        ),
+        (
+            "sparse_mla_decode",
+            compile_sparse_mla,
+            ("fake_caps", 0, True),
+            "B12X_MLA_DECODE_PDL",
+            True,
+        ),
+        (
+            "sparse_mla_merge",
+            compile_sparse_mla,
+            ("fake_caps_2", 0, True),
+            "B12X_MLA_MERGE_PDL",
+            True,
+        ),
+        (
+            "fused_moe",
+            compile_fused_moe,
+            ({"q": 1}, {"c": 1}, {"w": 1}, (1, 1), 0),
+            "B12X_W4A8_COMPACT_PDL",
+            False,
+        ),
+    ]
+
+    for label, factory, args, env_var, multi_key in cases:
+        calls: list[object] = []
+
+        def _stub(*_args, _calls=calls):
+            token = object()
+            _calls.append(token)
+            return token
+
+        with monkeypatch.context() as mp:
+            mp.setattr(factory, "_function", _stub)
+            with PreparationProgramCache().activate():
+                mp.setenv(env_var, "0")
+                entry_off = factory(*args)
+                assert factory(*args) is entry_off, (
+                    f"{label}: expected cache hit for PDL=0"
+                )
+                assert len(calls) == 1
+
+                mp.setenv(env_var, "1")
+                entry_on = factory(*args)
+                assert entry_on is not entry_off, (
+                    f"{label}: toggling {env_var} served stale cached preparation"
+                )
+                assert factory(*args) is entry_on, (
+                    f"{label}: expected cache hit for PDL=1"
+                )
+                assert len(calls) == 2
+
+                mp.setenv(env_var, "0")
+                assert factory(*args) is entry_off, (
+                    f"{label}: toggling back to PDL=0 should reuse original entry"
+                )
+                assert len(calls) == 2
+
+                # Verify global B12X_SM120_CONSUMER_PDL toggle also isolates entries.
+                mp.delenv(env_var, raising=False)
+                mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+                entry_global_off = factory(*args)
+                assert entry_global_off is entry_off, (
+                    f"{label}: global B12X_SM120_CONSUMER_PDL=0 should match all-off entry"
+                )
+                mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+                entry_global_on = factory(*args)
+                assert entry_global_on is not entry_off, (
+                    f"{label}: global B12X_SM120_CONSUMER_PDL=1 served stale PDL=0 entry"
+                )
+                assert factory(*args) is entry_global_on
+                if multi_key:
+                    assert entry_global_on is not entry_on, (
+                        f"{label}: global PDL=1 should be distinct from single-op PDL=1"
+                    )
+                    assert len(calls) == 3
+                else:
+                    assert entry_global_on is entry_on
+                    assert len(calls) == 2
 
 
 def test_pdl_ast_contract_all_decode_kernels() -> None:
@@ -775,13 +928,11 @@ def test_pdl_cuda_graph_early_release_producer_raw_safety() -> None:
                 torch.cuda.synchronize(device)
                 assert float(out_actual.abs().max().item()) > 0.0
                 view_dt = (
-                    torch.uint16
-                    if out_actual.dtype == torch.bfloat16
-                    else torch.uint32
+                    torch.uint16 if out_actual.dtype == torch.bfloat16 else torch.uint32
                 )
-                assert torch.equal(
-                    out_actual.view(view_dt), out_ref.view(view_dt)
-                ), "CUDA Graph PDL RAW mismatch against non-PDL reference"
+                assert torch.equal(out_actual.view(view_dt), out_ref.view(view_dt)), (
+                    "CUDA Graph PDL RAW mismatch against non-PDL reference"
+                )
         finally:
             graph.reset()
 
@@ -915,8 +1066,12 @@ def test_pdl_sass_acqbulk_ordering_and_no_ldg_constant(
     for fn in cached_fns:
         fn.cache_clear()
     try:
-        compile_nvfp4_tc_gemv(ordinal, 2048, 5120, 5120, 8, 2, 4, n_per_cta=64, use_pdl=True)
-        compile_nvfp4_tc_gemv(ordinal, 2048, 5120, 5120, 8, 2, 4, n_per_cta=16, use_pdl=True)
+        compile_nvfp4_tc_gemv(
+            ordinal, 2048, 5120, 5120, 8, 2, 4, n_per_cta=64, use_pdl=True
+        )
+        compile_nvfp4_tc_gemv(
+            ordinal, 2048, 5120, 5120, 8, 2, 4, n_per_cta=16, use_pdl=True
+        )
         compile_mxfp8_tc_gemv(ordinal, 2112, 5120, 5120, 8, 2, 4, use_pdl=True)
         compile_mxfp8_tc_gemv_rope(ordinal, 1024, 5120, 5120, 8, 2, 4, use_pdl=True)
         compile_grouped_woa_tc_gemv(
@@ -968,3 +1123,866 @@ def test_pdl_sass_acqbulk_ordering_and_no_ldg_constant(
                     f"{ldg_const[:3]}"
                 )
     assert audited_funcs >= 7
+
+
+@triton.jit
+def _pdl_timer():
+    return tl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer;",
+        constraints="=l",
+        args=[],
+        dtype=tl.int64,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _delayed_f32_scalar(dst_ptr, val: tl.constexpr, DELAY_NS: tl.constexpr):
+    tl.extra.cuda.gdc_launch_dependents()
+    started = _pdl_timer()
+    now = started
+    while now - started < DELAY_NS:
+        now = _pdl_timer()
+    tl.store(dst_ptr, val)
+
+
+@triton.jit
+def _delayed_copy_u8(src_ptr, dst_ptr, COUNT: tl.constexpr, DELAY_NS: tl.constexpr):
+    tl.extra.cuda.gdc_launch_dependents()
+    started = _pdl_timer()
+    now = started
+    while now - started < DELAY_NS:
+        now = _pdl_timer()
+    offsets = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+    mask = offsets < COUNT
+    tl.store(
+        dst_ptr + offsets, tl.load(src_ptr + offsets, mask=mask, other=0), mask=mask
+    )
+
+
+@triton.jit
+def _delayed_copy_pair_u8(
+    src_a,
+    dst_a,
+    COUNT_A: tl.constexpr,
+    src_b,
+    dst_b,
+    COUNT_B: tl.constexpr,
+    DELAY_NS: tl.constexpr,
+):
+    tl.extra.cuda.gdc_launch_dependents()
+    started = _pdl_timer()
+    now = started
+    while now - started < DELAY_NS:
+        now = _pdl_timer()
+    offsets = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+    mask_a = offsets < COUNT_A
+    tl.store(
+        dst_a + offsets, tl.load(src_a + offsets, mask=mask_a, other=0), mask=mask_a
+    )
+    mask_b = offsets < COUNT_B
+    tl.store(
+        dst_b + offsets, tl.load(src_b + offsets, mask=mask_b, other=0), mask=mask_b
+    )
+
+
+@triton.jit
+def _dependent_copy_u8(src_ptr, dst_ptr, COUNT: tl.constexpr):
+    tl.extra.cuda.gdc_wait()
+    offsets = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+    mask = offsets < COUNT
+    tl.store(
+        dst_ptr + offsets, tl.load(src_ptr + offsets, mask=mask, other=0), mask=mask
+    )
+
+
+def _programmatic_edges(graph: torch.cuda.CUDAGraph) -> int:
+    status, _, _, _, count = cudart.cudaGraphGetEdges(graph.raw_cuda_graph())
+    assert status == cudart.cudaError_t.cudaSuccess
+    status, _, _, data, returned = cudart.cudaGraphGetEdges(
+        graph.raw_cuda_graph(), count
+    )
+    assert status == cudart.cudaError_t.cudaSuccess and returned == count
+    return sum(
+        int(edge.from_port) == 1 and int(edge.type) == 1 for edge in data[:returned]
+    )
+
+
+def _verify_delayed_pdl_graph(
+    device: torch.device,
+    *,
+    poison_fn,
+    run_body,
+    check_fn,
+    min_edges: int = 1,
+    trials: int = 10,
+    label: str = "",
+) -> None:
+    run_body()
+    torch.cuda.synchronize(device)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    try:
+        with torch.cuda.graph(graph):
+            run_body()
+        graph.instantiate()
+        edges = _programmatic_edges(graph)
+        assert edges >= min_edges, (
+            f"{label}: expected >= {min_edges} programmatic CUDA graph edges, got {edges}"
+        )
+        corrupt = 0
+        for _ in range(trials):
+            poison_fn()
+            torch.cuda.synchronize(device)
+            graph.replay()
+            torch.cuda.synchronize(device)
+            if not check_fn():
+                corrupt += 1
+        assert corrupt == 0, (
+            f"{label}: observed {corrupt}/{trials} PDL race corruptions"
+        )
+    finally:
+        graph.reset()
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("n_per_cta", [16, 32, 64])
+def test_pdl_delayed_nvfp4_global_scale_zero_corruption(n_per_cta: int) -> None:
+    """NVFP4MultiRowTCGemvKernel waits before reading global_scale (0/10 corruption)."""
+    device = _require_sm120()
+    ordinal = int(device.index or 0)
+    m, n, k, sk = 8, 512, 5120, 1
+    x = torch.ones((m, k), dtype=torch.bfloat16, device=device) * 0.25
+    w = torch.full((n, k // 2), 0x22, dtype=torch.uint8, device=device)
+    sw = torch.full((n, k // 16), 0x38, dtype=torch.uint8, device=device)
+    gs = torch.tensor([2.0], dtype=torch.float32, device=device)
+    out_ref = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    out_pdl = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+
+    fn_ref = compile_nvfp4_tc_gemv(ordinal, n, k, k, m, sk, 4, n_per_cta, use_pdl=False)
+    fn_pdl = compile_nvfp4_tc_gemv(ordinal, n, k, k, m, sk, 4, n_per_cta, use_pdl=True)
+    fn_ref(x, w, sw, gs, out_ref, None, None, None)
+    torch.cuda.synchronize(device)
+
+    def poison():
+        gs.fill_(1.0)
+        out_pdl.fill_(0.0)
+
+    def body():
+        _delayed_f32_scalar[(1,)](gs, val=2.0, DELAY_NS=300_000, launch_pdl=True)
+        fn_pdl(x, w, sw, gs, out_pdl, None, None, None)
+
+    _verify_delayed_pdl_graph(
+        device,
+        poison_fn=poison,
+        run_body=body,
+        check_fn=lambda: torch.equal(
+            out_pdl.view(torch.uint16), out_ref.view(torch.uint16)
+        ),
+        min_edges=1,
+        trials=10,
+        label=f"nvfp4_global_scale(n_per_cta={n_per_cta})",
+    )
+
+
+@torch.inference_mode()
+def test_pdl_delayed_rhs_weight_producer_zero_corruption() -> None:
+    """All 6 consumer-PDL GEMV kernels wait before reading delayed RHS weights/scales (0/10)."""
+    device = _require_sm120()
+    ordinal = int(device.index or 0)
+    gen = torch.Generator(device="cpu").manual_seed(777)
+    delay_ns = 300_000
+
+    # 1. MXFP8MultiRowTCGemvKernel (n_per_cta=16 and 32)
+    for n_per_cta in (16, 32):
+        m, n, k, sk = 8, 512, 2048, 1
+        x = (torch.randn((m, k), generator=gen) * 0.25).to(
+            device=device, dtype=torch.bfloat16
+        )
+        w_src, s_src = _make_mxfp8_weight(n, k, device, seed=100 + n_per_cta)
+        w_buf, s_buf = torch.empty_like(w_src), torch.empty_like(s_src)
+        out_ref = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+        out_pdl = torch.empty_like(out_ref)
+        compile_mxfp8_tc_gemv(ordinal, n, k, k, m, sk, 4, n_per_cta, use_pdl=False)(
+            x, w_src, s_src, out_ref, None, None, None
+        )
+        fn_pdl = compile_mxfp8_tc_gemv(
+            ordinal, n, k, k, m, sk, 4, n_per_cta, use_pdl=True
+        )
+        grid = (triton.cdiv(max(w_src.numel(), s_src.numel()), 1024),)
+        _verify_delayed_pdl_graph(
+            device,
+            poison_fn=lambda: (w_buf.zero_(), s_buf.fill_(127), out_pdl.zero_()),
+            run_body=lambda: (
+                _delayed_copy_pair_u8[grid](
+                    w_src.view(-1),
+                    w_buf.view(-1),
+                    w_src.numel(),
+                    s_src.view(-1),
+                    s_buf.view(-1),
+                    s_src.numel(),
+                    DELAY_NS=delay_ns,
+                    launch_pdl=True,
+                ),
+                fn_pdl(x, w_buf, s_buf, out_pdl, None, None, None),
+            ),
+            check_fn=lambda: torch.equal(
+                out_pdl.view(torch.uint16), out_ref.view(torch.uint16)
+            ),
+            label=f"mxfp8_delayed_rhs(n_per_cta={n_per_cta})",
+        )
+
+    # 2. NVFP4MultiRowTCGemvKernel (n_per_cta=16, 32, 64)
+    for n_per_cta in (16, 32, 64):
+        m, n, k, sk = 8, 512, 2048, 1
+        x = (torch.randn((m, k), generator=gen) * 0.25).to(
+            device=device, dtype=torch.bfloat16
+        )
+        w_src, s_src, gs = _make_nvfp4_weight(n, k, device, seed=200 + n_per_cta)
+        w_buf, s_buf = torch.empty_like(w_src), torch.empty_like(s_src)
+        out_ref = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+        out_pdl = torch.empty_like(out_ref)
+        compile_nvfp4_tc_gemv(ordinal, n, k, k, m, sk, 4, n_per_cta, use_pdl=False)(
+            x, w_src, s_src, gs, out_ref, None, None, None
+        )
+        fn_pdl = compile_nvfp4_tc_gemv(
+            ordinal, n, k, k, m, sk, 4, n_per_cta, use_pdl=True
+        )
+        grid = (triton.cdiv(max(w_src.numel(), s_src.numel()), 1024),)
+        _verify_delayed_pdl_graph(
+            device,
+            poison_fn=lambda: (w_buf.zero_(), s_buf.zero_(), out_pdl.zero_()),
+            run_body=lambda: (
+                _delayed_copy_pair_u8[grid](
+                    w_src.view(-1),
+                    w_buf.view(-1),
+                    w_src.numel(),
+                    s_src.view(-1),
+                    s_buf.view(-1),
+                    s_src.numel(),
+                    DELAY_NS=delay_ns,
+                    launch_pdl=True,
+                ),
+                fn_pdl(x, w_buf, s_buf, gs, out_pdl, None, None, None),
+            ),
+            check_fn=lambda: torch.equal(
+                out_pdl.view(torch.uint16), out_ref.view(torch.uint16)
+            ),
+            label=f"nvfp4_delayed_rhs(n_per_cta={n_per_cta})",
+        )
+
+    # 3. GroupedWoaTCGemvKernel
+    m, groups, rank, width, sk = 8, 2, 256, 2048, 2
+    src = (torch.randn((m, groups, width), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    wa_src, sa_src = _make_mxfp8_weight(groups * rank, width, device, seed=301)
+    wa_buf, sa_buf = torch.empty_like(wa_src), torch.empty_like(sa_src)
+    pos = torch.arange(m, dtype=torch.int64, device=device)
+    cs = torch.randn((16, 64), generator=gen, dtype=torch.float32).to(device)
+    sc = torch.empty(
+        wo_a16_tc_gemv_splitk_bytes(m, groups, rank, sk) // 4,
+        dtype=torch.float32,
+        device=device,
+    )
+    fl = torch.zeros(
+        wo_a16_tc_gemv_flags_bytes(groups, rank, sk) // 4,
+        dtype=torch.uint32,
+        device=device,
+    )
+    out_ref = torch.empty((m, groups * rank), dtype=torch.bfloat16, device=device)
+    out_pdl = torch.empty_like(out_ref)
+    compile_grouped_woa_tc_gemv(ordinal, groups, rank, width, m, sk, 4, use_pdl=False)(
+        src, pos, cs, wa_src, sa_src, out_ref, sc, fl, None
+    )
+    fn_woa = compile_grouped_woa_tc_gemv(
+        ordinal, groups, rank, width, m, sk, 4, use_pdl=True
+    )
+    grid = (triton.cdiv(max(wa_src.numel(), sa_src.numel()), 1024),)
+    _verify_delayed_pdl_graph(
+        device,
+        poison_fn=lambda: (wa_buf.zero_(), sa_buf.fill_(127), out_pdl.zero_()),
+        run_body=lambda: (
+            _delayed_copy_pair_u8[grid](
+                wa_src.view(-1),
+                wa_buf.view(-1),
+                wa_src.numel(),
+                sa_src.view(-1),
+                sa_buf.view(-1),
+                sa_src.numel(),
+                DELAY_NS=delay_ns,
+                launch_pdl=True,
+            ),
+            fn_woa(src, pos, cs, wa_buf, sa_buf, out_pdl, sc, fl, None),
+        ),
+        check_fn=lambda: torch.equal(
+            out_pdl.view(torch.uint16), out_ref.view(torch.uint16)
+        ),
+        label="grouped_woa_delayed_rhs",
+    )
+
+    # 4. TensorCoreGemvKernel (chunk_k=64 and chunk_k=32)
+    for k, sk in ((2048, 2), (96, 1)):
+        m, n = 8, 256
+        x = (torch.randn((m, k), generator=gen) * 0.25).to(
+            device=device, dtype=torch.bfloat16
+        )
+        w_src = (torch.randn((n, k), generator=gen) * 0.25).to(
+            device=device, dtype=torch.bfloat16
+        )
+        w_buf = torch.empty_like(w_src)
+        sc_tc = (
+            torch.empty(
+                tc_splitk_scratch_bytes(m, n, sk) // 4,
+                dtype=torch.float32,
+                device=device,
+            )
+            if sk > 1
+            else None
+        )
+        fl_tc = (
+            torch.zeros(
+                tc_splitk_flags_bytes(n, sk) // 4, dtype=torch.uint32, device=device
+            )
+            if sk > 1
+            else None
+        )
+        out_ref = torch.empty((m, n), dtype=torch.float32, device=device)
+        out_pdl = torch.empty_like(out_ref)
+        compile_tc_projection(ordinal, m, sk, n, k, "float32", use_pdl=False)(
+            x, w_src, out_ref, scratch=sc_tc, flags=fl_tc
+        )
+        fn_tc = compile_tc_projection(ordinal, m, sk, n, k, "float32", use_pdl=True)
+        w_nbytes = w_src.numel() * w_src.element_size()
+        grid = (triton.cdiv(w_nbytes, 1024),)
+        _verify_delayed_pdl_graph(
+            device,
+            poison_fn=lambda: (w_buf.zero_(), out_pdl.zero_()),
+            run_body=lambda: (
+                _delayed_copy_u8[grid](
+                    w_src.view(torch.uint8).view(-1),
+                    w_buf.view(torch.uint8).view(-1),
+                    w_nbytes,
+                    DELAY_NS=delay_ns,
+                    launch_pdl=True,
+                ),
+                fn_tc(x, w_buf, out_pdl, scratch=sc_tc, flags=fl_tc),
+            ),
+            check_fn=lambda: torch.equal(
+                out_pdl.view(torch.uint32), out_ref.view(torch.uint32)
+            ),
+            label=f"tc_gemv_delayed_rhs(k={k})",
+        )
+
+    # 5. DualBf16TCGemvKernel
+    m, n_a, n_b, k, sk = 8, 256, 128, 2048, 2
+    x = (torch.randn((m, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    wa_src = (torch.randn((n_a, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    wb_src = (torch.randn((n_b, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    wa_buf, wb_buf = torch.empty_like(wa_src), torch.empty_like(wb_src)
+    sc_d = torch.empty(
+        dual_tc_scratch_numel(n_a, n_b, m, sk), dtype=torch.float32, device=device
+    )
+    fl_d = torch.zeros(dual_tc_flags_numel(n_a, n_b), dtype=torch.uint32, device=device)
+    oa_ref = torch.empty((m, n_a), dtype=torch.bfloat16, device=device)
+    ob_ref = torch.empty((m, n_b), dtype=torch.float32, device=device)
+    oa_pdl, ob_pdl = torch.empty_like(oa_ref), torch.empty_like(ob_ref)
+    compile_dual_tc_projection(ordinal, m, sk, n_a, n_b, k, use_pdl=False)(
+        x, wa_src, wb_src, oa_ref, ob_ref, scratch=sc_d, flags=fl_d
+    )
+    fn_dual = compile_dual_tc_projection(ordinal, m, sk, n_a, n_b, k, use_pdl=True)
+    wa_bytes = wa_src.numel() * wa_src.element_size()
+    wb_bytes = wb_src.numel() * wb_src.element_size()
+    grid = (triton.cdiv(max(wa_bytes, wb_bytes), 1024),)
+    _verify_delayed_pdl_graph(
+        device,
+        poison_fn=lambda: (
+            wa_buf.zero_(),
+            wb_buf.zero_(),
+            oa_pdl.zero_(),
+            ob_pdl.zero_(),
+        ),
+        run_body=lambda: (
+            _delayed_copy_pair_u8[grid](
+                wa_src.view(torch.uint8).view(-1),
+                wa_buf.view(torch.uint8).view(-1),
+                wa_bytes,
+                wb_src.view(torch.uint8).view(-1),
+                wb_buf.view(torch.uint8).view(-1),
+                wb_bytes,
+                DELAY_NS=delay_ns,
+                launch_pdl=True,
+            ),
+            fn_dual(x, wa_buf, wb_buf, oa_pdl, ob_pdl, scratch=sc_d, flags=fl_d),
+        ),
+        check_fn=lambda: (
+            torch.equal(oa_pdl.view(torch.uint16), oa_ref.view(torch.uint16))
+            and torch.equal(ob_pdl.view(torch.uint32), ob_ref.view(torch.uint32))
+        ),
+        label="dual_tc_delayed_rhs",
+    )
+
+    # 6. Bf16GemmKernel (backend="mma")
+    m, n, k = 16, 256, 1024
+    x = (torch.randn((m, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    w_src = (torch.randn((n, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    w_buf = torch.empty_like(w_src)
+    out_ref = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    out_pdl = torch.empty_like(out_ref)
+    compile_projection(
+        ordinal,
+        "mma",
+        8,
+        n,
+        k,
+        "bfloat16",
+        "bfloat16",
+        "bfloat16",
+        None,
+        128,
+        use_pdl=False,
+    )(x, w_src, out_ref)
+    fn_mma = compile_projection(
+        ordinal,
+        "mma",
+        8,
+        n,
+        k,
+        "bfloat16",
+        "bfloat16",
+        "bfloat16",
+        None,
+        128,
+        use_pdl=True,
+    )
+    w_nbytes = w_src.numel() * w_src.element_size()
+    grid = (triton.cdiv(w_nbytes, 1024),)
+    _verify_delayed_pdl_graph(
+        device,
+        poison_fn=lambda: (w_buf.zero_(), out_pdl.zero_()),
+        run_body=lambda: (
+            _delayed_copy_u8[grid](
+                w_src.view(torch.uint8).view(-1),
+                w_buf.view(torch.uint8).view(-1),
+                w_nbytes,
+                DELAY_NS=delay_ns,
+                launch_pdl=True,
+            ),
+            fn_mma(x, w_buf, out_pdl),
+        ),
+        check_fn=lambda: torch.equal(
+            out_pdl.view(torch.uint16), out_ref.view(torch.uint16)
+        ),
+        label="bf16_mma_delayed_rhs",
+    )
+
+
+@torch.inference_mode()
+def test_pdl_delayed_activation_producer_all_decode_kernels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All consumer-PDL decode GEMVs, W4A8CompactMicro, and MLA decode+merge pass 0/10."""
+    device = _require_sm120()
+    ordinal = int(device.index or 0)
+    gen = torch.Generator(device="cpu").manual_seed(900)
+    delay_ns = 300_000
+
+    # 1. MXFP8MultiRowTCGemvKernel (fused RoPE)
+    m, n, k, sk = 8, 512, 2048, 2
+    x_src = (torch.randn((m, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    x_buf = torch.empty_like(x_src)
+    w, s = _make_mxfp8_weight(n, k, device, seed=501)
+    cos_sin = torch.randn((m, 64), generator=gen, dtype=torch.float32).to(device)
+    sc = torch.empty(
+        mxfp8_tc_gemv_workspace_bytes(m, n, sk) // 4, dtype=torch.float32, device=device
+    )
+    fl = torch.zeros(
+        mxfp8_tc_gemv_flags_bytes(n, sk) // 4, dtype=torch.uint32, device=device
+    )
+    out_ref = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    out_pdl = torch.empty_like(out_ref)
+    x_nbytes = x_src.numel() * x_src.element_size()
+    grid = (triton.cdiv(x_nbytes, 1024),)
+    compile_mxfp8_tc_gemv_rope(ordinal, n, k, k, m, sk, 4, use_pdl=False)(
+        x_src, w, s, out_ref, cos_sin, sc, fl, None
+    )
+    fn_mx = compile_mxfp8_tc_gemv_rope(ordinal, n, k, k, m, sk, 4, use_pdl=True)
+    _verify_delayed_pdl_graph(
+        device,
+        poison_fn=lambda: (x_buf.zero_(), out_pdl.zero_()),
+        run_body=lambda: (
+            _delayed_copy_u8[grid](
+                x_src.view(torch.uint8).view(-1),
+                x_buf.view(torch.uint8).view(-1),
+                x_nbytes,
+                DELAY_NS=delay_ns,
+                launch_pdl=True,
+            ),
+            fn_mx(x_buf, w, s, out_pdl, cos_sin, sc, fl, None),
+        ),
+        check_fn=lambda: torch.equal(
+            out_pdl.view(torch.uint16), out_ref.view(torch.uint16)
+        ),
+        label="mxfp8_rope_delayed_act",
+    )
+
+    # 2. NVFP4MultiRowTCGemvKernel (n_per_cta=16 and 64)
+    for n_per_cta in (16, 64):
+        w4, s4, gs4 = _make_nvfp4_weight(n, k, device, seed=510 + n_per_cta)
+        sc4 = torch.empty(
+            nvfp4_tc_gemv_workspace_bytes(m, n, sk, n_per_cta) // 4,
+            dtype=torch.float32,
+            device=device,
+        )
+        fl4 = torch.zeros(
+            nvfp4_tc_gemv_flags_bytes(n, sk, n_per_cta) // 4,
+            dtype=torch.uint32,
+            device=device,
+        )
+        compile_nvfp4_tc_gemv(ordinal, n, k, k, m, sk, 4, n_per_cta, use_pdl=False)(
+            x_src, w4, s4, gs4, out_ref, sc4, fl4, None
+        )
+        fn_fp4 = compile_nvfp4_tc_gemv(
+            ordinal, n, k, k, m, sk, 4, n_per_cta, use_pdl=True
+        )
+        _verify_delayed_pdl_graph(
+            device,
+            poison_fn=lambda: (x_buf.zero_(), out_pdl.zero_()),
+            run_body=lambda: (
+                _delayed_copy_u8[grid](
+                    x_src.view(torch.uint8).view(-1),
+                    x_buf.view(torch.uint8).view(-1),
+                    x_nbytes,
+                    DELAY_NS=delay_ns,
+                    launch_pdl=True,
+                ),
+                fn_fp4(x_buf, w4, s4, gs4, out_pdl, sc4, fl4, None),
+            ),
+            check_fn=lambda: torch.equal(
+                out_pdl.view(torch.uint16), out_ref.view(torch.uint16)
+            ),
+            label=f"nvfp4_delayed_act(n_per_cta={n_per_cta})",
+        )
+
+    # 3. GroupedWoaTCGemvKernel (delayed act -> GroupedWoa -> dependent PDL consumer)
+    groups, rank, width, woa_sk = 2, 256, 2048, 2
+    woa_src = (torch.randn((m, groups, width), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    woa_buf = torch.empty_like(woa_src)
+    wa, sa = _make_mxfp8_weight(groups * rank, width, device, seed=520)
+    pos = torch.arange(m, dtype=torch.int64, device=device)
+    cs = torch.randn((16, 64), generator=gen, dtype=torch.float32).to(device)
+    sc_w = torch.empty(
+        wo_a16_tc_gemv_splitk_bytes(m, groups, rank, woa_sk) // 4,
+        dtype=torch.float32,
+        device=device,
+    )
+    fl_w = torch.zeros(
+        wo_a16_tc_gemv_flags_bytes(groups, rank, woa_sk) // 4,
+        dtype=torch.uint32,
+        device=device,
+    )
+    woa_ref = torch.empty((m, groups * rank), dtype=torch.bfloat16, device=device)
+    woa_pdl = torch.empty_like(woa_ref)
+    woa_probe = torch.empty_like(woa_ref)
+    compile_grouped_woa_tc_gemv(
+        ordinal, groups, rank, width, m, woa_sk, 4, fuse_inv_rope=True, use_pdl=False
+    )(woa_src, pos, cs, wa, sa, woa_ref, sc_w, fl_w, None)
+    fn_woa = compile_grouped_woa_tc_gemv(
+        ordinal, groups, rank, width, m, woa_sk, 4, fuse_inv_rope=True, use_pdl=True
+    )
+    woa_in_bytes = woa_src.numel() * woa_src.element_size()
+    woa_out_bytes = woa_pdl.numel() * woa_pdl.element_size()
+    woa_in_grid = (triton.cdiv(woa_in_bytes, 1024),)
+    woa_out_grid = (triton.cdiv(woa_out_bytes, 1024),)
+    _verify_delayed_pdl_graph(
+        device,
+        poison_fn=lambda: (woa_buf.zero_(), woa_pdl.zero_(), woa_probe.zero_()),
+        run_body=lambda: (
+            _delayed_copy_u8[woa_in_grid](
+                woa_src.view(torch.uint8).view(-1),
+                woa_buf.view(torch.uint8).view(-1),
+                woa_in_bytes,
+                DELAY_NS=delay_ns,
+                launch_pdl=True,
+            ),
+            fn_woa(woa_buf, pos, cs, wa, sa, woa_pdl, sc_w, fl_w, None),
+            _dependent_copy_u8[woa_out_grid](
+                woa_pdl.view(torch.uint8).view(-1),
+                woa_probe.view(torch.uint8).view(-1),
+                woa_out_bytes,
+                launch_pdl=True,
+            ),
+        ),
+        check_fn=lambda: (
+            torch.equal(woa_pdl.view(torch.uint16), woa_ref.view(torch.uint16))
+            and torch.equal(woa_probe.view(torch.uint16), woa_ref.view(torch.uint16))
+        ),
+        min_edges=2,
+        label="grouped_woa_delayed_act",
+    )
+
+    # 4. TensorCoreGemvKernel + DualBf16TCGemvKernel + Bf16GemmKernel + SmallNGemvKernel
+    wb = (torch.randn((n, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    sc_tc = torch.empty(
+        tc_splitk_scratch_bytes(m, n, sk) // 4, dtype=torch.float32, device=device
+    )
+    fl_tc = torch.zeros(
+        tc_splitk_flags_bytes(n, sk) // 4, dtype=torch.uint32, device=device
+    )
+    tc_ref = torch.empty((m, n), dtype=torch.float32, device=device)
+    tc_pdl = torch.empty_like(tc_ref)
+    compile_tc_projection(ordinal, m, sk, n, k, "float32", use_pdl=False)(
+        x_src, wb, tc_ref, scratch=sc_tc, flags=fl_tc
+    )
+    fn_tc = compile_tc_projection(ordinal, m, sk, n, k, "float32", use_pdl=True)
+    _verify_delayed_pdl_graph(
+        device,
+        poison_fn=lambda: (x_buf.zero_(), tc_pdl.zero_()),
+        run_body=lambda: (
+            _delayed_copy_u8[grid](
+                x_src.view(torch.uint8).view(-1),
+                x_buf.view(torch.uint8).view(-1),
+                x_nbytes,
+                DELAY_NS=delay_ns,
+                launch_pdl=True,
+            ),
+            fn_tc(x_buf, wb, tc_pdl, scratch=sc_tc, flags=fl_tc),
+        ),
+        check_fn=lambda: torch.equal(
+            tc_pdl.view(torch.uint32), tc_ref.view(torch.uint32)
+        ),
+        label="tc_gemv_delayed_act",
+    )
+
+    n_a, n_b = 256, 128
+    w_a = (torch.randn((n_a, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    w_b = (torch.randn((n_b, k), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    sc_d = torch.empty(
+        dual_tc_scratch_numel(n_a, n_b, m, sk), dtype=torch.float32, device=device
+    )
+    fl_d = torch.zeros(dual_tc_flags_numel(n_a, n_b), dtype=torch.uint32, device=device)
+    oa_ref = torch.empty((m, n_a), dtype=torch.bfloat16, device=device)
+    ob_ref = torch.empty((m, n_b), dtype=torch.float32, device=device)
+    oa_pdl, ob_pdl = torch.empty_like(oa_ref), torch.empty_like(ob_ref)
+    compile_dual_tc_projection(ordinal, m, sk, n_a, n_b, k, use_pdl=False)(
+        x_src, w_a, w_b, oa_ref, ob_ref, scratch=sc_d, flags=fl_d
+    )
+    fn_dual = compile_dual_tc_projection(ordinal, m, sk, n_a, n_b, k, use_pdl=True)
+    _verify_delayed_pdl_graph(
+        device,
+        poison_fn=lambda: (x_buf.zero_(), oa_pdl.zero_(), ob_pdl.zero_()),
+        run_body=lambda: (
+            _delayed_copy_u8[grid](
+                x_src.view(torch.uint8).view(-1),
+                x_buf.view(torch.uint8).view(-1),
+                x_nbytes,
+                DELAY_NS=delay_ns,
+                launch_pdl=True,
+            ),
+            fn_dual(x_buf, w_a, w_b, oa_pdl, ob_pdl, scratch=sc_d, flags=fl_d),
+        ),
+        check_fn=lambda: (
+            torch.equal(oa_pdl.view(torch.uint16), oa_ref.view(torch.uint16))
+            and torch.equal(ob_pdl.view(torch.uint32), ob_ref.view(torch.uint32))
+        ),
+        label="dual_tc_delayed_act",
+    )
+
+    for backend in ("mma", "simt"):
+        out_b_ref = torch.empty((m, n_b), dtype=torch.bfloat16, device=device)
+        out_b_pdl = torch.empty_like(out_b_ref)
+        compile_projection(
+            ordinal,
+            backend,
+            8,
+            n_b,
+            k,
+            "bfloat16",
+            "bfloat16",
+            "bfloat16",
+            None,
+            128,
+            use_pdl=False,
+        )(x_src, w_b, out_b_ref)
+        fn_b = compile_projection(
+            ordinal,
+            backend,
+            8,
+            n_b,
+            k,
+            "bfloat16",
+            "bfloat16",
+            "bfloat16",
+            None,
+            128,
+            use_pdl=True,
+        )
+        _verify_delayed_pdl_graph(
+            device,
+            poison_fn=lambda: (x_buf.zero_(), out_b_pdl.zero_()),
+            run_body=lambda: (
+                _delayed_copy_u8[grid](
+                    x_src.view(torch.uint8).view(-1),
+                    x_buf.view(torch.uint8).view(-1),
+                    x_nbytes,
+                    DELAY_NS=delay_ns,
+                    launch_pdl=True,
+                ),
+                fn_b(x_buf, w_b, out_b_pdl),
+            ),
+            check_fn=lambda: torch.equal(
+                out_b_pdl.view(torch.uint16), out_b_ref.view(torch.uint16)
+            ),
+            label=f"bf16_{backend}_delayed_act",
+        )
+
+    # 5. W4A8CompactMicro (coalesced=True, use_pdl=True): delayed act -> 4-stage PDL MoE
+    from tests.experimental.b12x.moe.test_w4a8_compact_coalesced import (
+        _make_experts,
+    )
+
+    m_moe, k_moe, n_moe, top_k, num_experts = 8, 5120, 576, 6, 32
+    experts, *_ = _make_experts(
+        device,
+        num_experts=num_experts,
+        hidden_size=k_moe,
+        intermediate_size=n_moe,
+        csf=False,
+        seed=71,
+    )
+    impl = experts._impl
+    rep = impl.representation.value
+    a_src = (torch.randn((m_moe, k_moe), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    a_buf = torch.empty_like(a_src)
+    ids = torch.randint(
+        0, num_experts, (m_moe, top_k), generator=gen, dtype=torch.int32
+    ).to(device)
+    ids[-1, :] = -1
+    weights = torch.softmax(torch.randn((m_moe, top_k), generator=gen), dim=-1).to(
+        device=device, dtype=torch.float32
+    )
+    scratch = torch.empty(
+        micro_scratch_nbytes(m_moe, k_moe, n_moe, top_k),
+        dtype=torch.uint8,
+        device=device,
+    )
+    moe_ref = torch.empty((m_moe, k_moe), dtype=torch.bfloat16, device=device)
+    moe_pdl = torch.empty_like(moe_ref)
+    common = dict(
+        scratch=scratch,
+        topk_ids=ids,
+        topk_weights=weights,
+        w13=rep.w13_rp,
+        w13_scales=rep.w13_sfb,
+        w2=rep.w2_rp,
+        w2_scales=rep.w2_sfb,
+        alpha1=impl.w1_alphas,
+        alpha2=impl.w2_alphas,
+        input_scale=impl.a1_gscale,
+        down_scale=impl.a2_gscale,
+        max_tokens=m_moe,
+        num_topk=top_k,
+        swiglu_limit=10.0,
+        fast_math=True,
+        coalesced=True,
+    )
+    launch_w4a8_compact_micro(**common, a=a_src, output=moe_ref, use_pdl=False)
+    torch.cuda.synchronize(device)
+    a_nbytes = a_src.numel() * a_src.element_size()
+    a_grid = (triton.cdiv(a_nbytes, 1024),)
+    _verify_delayed_pdl_graph(
+        device,
+        poison_fn=lambda: (a_buf.zero_(), moe_pdl.zero_()),
+        run_body=lambda: (
+            _delayed_copy_u8[a_grid](
+                a_src.view(torch.uint8).view(-1),
+                a_buf.view(torch.uint8).view(-1),
+                a_nbytes,
+                DELAY_NS=delay_ns,
+                launch_pdl=True,
+            ),
+            launch_w4a8_compact_micro(**common, a=a_buf, output=moe_pdl, use_pdl=True),
+        ),
+        check_fn=lambda: torch.equal(
+            moe_pdl.view(torch.uint16), moe_ref.view(torch.uint16)
+        ),
+        min_edges=4,
+        label="w4a8_compact_micro_delayed_act",
+    )
+
+    # 6. UnifiedDecodeKernel + SparseMLASplitDecodeMergeKernel delayed Q producer
+    #    (exercises both empty and non-empty split launch_dependents paths)
+    rows, heads = 4, 16
+    q_src, mc, mi, ec, ei = _make_dsv4_mla_case(
+        rows=rows, heads=heads, main_width=128, extra_width=256, device=device, seed=83
+    )
+    q_buf = torch.empty_like(q_src)
+    ml = torch.tensor([128, 96, 64, 0], dtype=torch.int32, device=device)
+    el = torch.tensor([256, 128, 64, 0], dtype=torch.int32, device=device)
+    ws = _make_mla_workspace(
+        rows=rows, heads=heads, width=384, max_chunks=8, device=device
+    )
+    mla_ref = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device)
+    mla_pdl = torch.empty_like(mla_ref)
+    mla_kwargs = dict(
+        swa_k_cache=mc,
+        swa_indices=mi,
+        swa_topk_lengths=ml,
+        indexed_k_cache=ec,
+        indexed_indices=ei,
+        indexed_topk_lengths=el,
+        indexed_page_size=64,
+        workspace=ws,
+        sm_scale=512**-0.5,
+        swa_page_size=64,
+        forced_num_splits=4,
+    )
+    monkeypatch.setenv("B12X_MLA_DECODE_PDL", "0")
+    monkeypatch.setenv("B12X_MLA_MERGE_PDL", "0")
+    mla_kernel.run_unified_decode(q_all=q_src, out=mla_ref, **mla_kwargs)
+    torch.cuda.synchronize(device)
+    monkeypatch.setenv("B12X_MLA_DECODE_PDL", "1")
+    monkeypatch.setenv("B12X_MLA_MERGE_PDL", "1")
+    q_nbytes = q_src.numel() * q_src.element_size()
+    q_grid = (triton.cdiv(q_nbytes, 1024),)
+    _verify_delayed_pdl_graph(
+        device,
+        poison_fn=lambda: (q_buf.zero_(), mla_pdl.zero_()),
+        run_body=lambda: (
+            _delayed_copy_u8[q_grid](
+                q_src.view(torch.uint8).view(-1),
+                q_buf.view(torch.uint8).view(-1),
+                q_nbytes,
+                DELAY_NS=delay_ns,
+                launch_pdl=True,
+            ),
+            mla_kernel.run_unified_decode(q_all=q_buf, out=mla_pdl, **mla_kwargs),
+        ),
+        check_fn=lambda: torch.equal(
+            mla_pdl.view(torch.uint16), mla_ref.view(torch.uint16)
+        ),
+        min_edges=2,
+        label="mla_decode_and_merge_delayed_q",
+    )
