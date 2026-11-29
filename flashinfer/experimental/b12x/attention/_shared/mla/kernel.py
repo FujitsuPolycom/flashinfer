@@ -1401,6 +1401,7 @@ class UnifiedDecodeKernel:
                         cute.arch.mbarrier_arrive(mbar_base)
                     cute.arch.mbarrier_wait(mbar_base, phase=0)
             if cutlass.const_expr(self.use_pdl and not self.direct_output):
+                cute.arch.barrier()
                 cute.arch.griddepcontrol_launch_dependents()
             _exit_thread()
 
@@ -2418,7 +2419,11 @@ class UnifiedDecodeKernel:
                     fin_gmax[0] = row_gmax1
                     fin_gsum[0] = row_gsum1
 
-            if cutlass.const_expr(self.native_dsv41_fp8 and self.valid_hpb < 8):
+            if cutlass.const_expr(
+                self.native_dsv41_fp8
+                and self.valid_hpb < 8
+                and not (self.use_pdl and not self.direct_output)
+            ):
                 # H8 MMA computes padded rows, but the output pool is sized for
                 # the actual TP shard. All cross-warp work is complete here.
                 if (lane >> Int32(2)) >= Int32(self.valid_hpb):
@@ -2444,36 +2449,70 @@ class UnifiedDecodeKernel:
                 + split_idx.to(Int64) * Int64(self.mid_lse_stride_split),
                 cute.make_layout((t.hpb,), stride=(self.mid_lse_stride_head,)),
             )
-            s7_epilogue(
-                fin_acc_nope,
-                fin_acc_rope,
-                fin_gmax,
-                fin_gsum,
-                out_o,
-                out_lse,
-                warp_sel,
-                lane,
-                n_v_chunks=t.n_v_chunks,
-                v_chunk=t.quant_tile,
-                d_nope=t.d_nope,
-                d_rope=t.d_rope,
-                n_warps=(4 if (self.native_h8 or self.native_h16) else 8),
-                valid_hpb=(8 if self.native_h16 else self.valid_hpb),
-                nt_per_warp_xv=t.nt_per_warp_xv,
-                v_has_rope=t.v_has_rope,
-                rope_tiles_per_warp=(
-                    2 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 1
-                ),
-                epilogue_mode=(
-                    EPILOGUE_FINAL_BF16
-                    if self.direct_output
-                    else EPILOGUE_PARTIAL_WRITEBACK
-                ),
-                has_attn_sink=(self.direct_output and self.has_attn_sink),
-                attn_sink=attn_sink,
-                head_base=head_base_stage,
-            )
+            if cutlass.const_expr(
+                self.native_dsv41_fp8
+                and self.valid_hpb < 8
+                and self.use_pdl
+                and not self.direct_output
+            ):
+                if (lane >> Int32(2)) < Int32(self.valid_hpb):
+                    s7_epilogue(
+                        fin_acc_nope,
+                        fin_acc_rope,
+                        fin_gmax,
+                        fin_gsum,
+                        out_o,
+                        out_lse,
+                        warp_sel,
+                        lane,
+                        n_v_chunks=t.n_v_chunks,
+                        v_chunk=t.quant_tile,
+                        d_nope=t.d_nope,
+                        d_rope=t.d_rope,
+                        n_warps=(4 if (self.native_h8 or self.native_h16) else 8),
+                        valid_hpb=(8 if self.native_h16 else self.valid_hpb),
+                        nt_per_warp_xv=t.nt_per_warp_xv,
+                        v_has_rope=t.v_has_rope,
+                        rope_tiles_per_warp=(
+                            2 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 1
+                        ),
+                        epilogue_mode=EPILOGUE_PARTIAL_WRITEBACK,
+                        has_attn_sink=False,
+                        attn_sink=attn_sink,
+                        head_base=head_base_stage,
+                    )
+            else:
+                s7_epilogue(
+                    fin_acc_nope,
+                    fin_acc_rope,
+                    fin_gmax,
+                    fin_gsum,
+                    out_o,
+                    out_lse,
+                    warp_sel,
+                    lane,
+                    n_v_chunks=t.n_v_chunks,
+                    v_chunk=t.quant_tile,
+                    d_nope=t.d_nope,
+                    d_rope=t.d_rope,
+                    n_warps=(4 if (self.native_h8 or self.native_h16) else 8),
+                    valid_hpb=(8 if self.native_h16 else self.valid_hpb),
+                    nt_per_warp_xv=t.nt_per_warp_xv,
+                    v_has_rope=t.v_has_rope,
+                    rope_tiles_per_warp=(
+                        2 if (self.native_dsv4_h8 or self.native_dsv4_h16) else 1
+                    ),
+                    epilogue_mode=(
+                        EPILOGUE_FINAL_BF16
+                        if self.direct_output
+                        else EPILOGUE_PARTIAL_WRITEBACK
+                    ),
+                    has_attn_sink=(self.direct_output and self.has_attn_sink),
+                    attn_sink=attn_sink,
+                    head_base=head_base_stage,
+                )
             if cutlass.const_expr(self.use_pdl and not self.direct_output):
+                cute.arch.barrier(barrier_id=3, number_of_threads=self.math_threads)
                 cute.arch.griddepcontrol_launch_dependents()
 
 
@@ -2946,7 +2985,8 @@ def _sparse_mla_decode_grid_flat_launch(
         # dequant (halves SASS .text and eliminates cold I-cache P=8 regression).
         # v56: consumer-side SM120 PDL (use_pdl + griddepcontrol_wait/launch_dependents).
         # v57: coherent Q loads when consumer PDL is enabled (no ld.global.nc).
-        57,
+        # v58: synchronize CTA/math warps after epilogue stores before launch_dependents.
+        58,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

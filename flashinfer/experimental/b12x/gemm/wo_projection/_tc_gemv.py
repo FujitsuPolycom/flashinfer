@@ -388,8 +388,6 @@ class GroupedWoaTCGemvKernel:
                     acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
 
         storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_launch_dependents()
         partials = storage.partials.get_tensor(
             cute.make_layout((self.warps * _LANES * 4 * self.max_m_tiles,))
         )
@@ -519,6 +517,9 @@ class GroupedWoaTCGemvKernel:
                 cute.arch.sync_threads()
                 if Int32(tid) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 @program_cache
@@ -593,7 +594,7 @@ def _compile_grouped_woa_tc_gemv_cached(
             Int64(rope_dim),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.wo_projection.grouped_woa_tc_gemv", 3, key
+                "gemm.wo_projection.grouped_woa_tc_gemv", 4, key
             ),
         )
 
