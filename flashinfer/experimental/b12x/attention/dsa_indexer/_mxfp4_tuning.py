@@ -200,11 +200,24 @@ def default_fused_config(query, device, *, ctas_per_row=None):
 
 
 def multiquery_q_tile(
-    rows: int, heads: int, *, width: int = 0, hierarchical: bool = False
+    rows: int,
+    heads: int,
+    *,
+    width: int = 0,
+    hierarchical: bool = False,
+    sms: int = 0,
+    shared_pages: bool = False,
 ) -> int:
     """Choose grouped-query tile width balancing K reuse and SM utilization."""
     if hierarchical and rows < 16 and width < 131072:
         return 2
+    if shared_pages and heads <= 32 and rows >= 1024 and sms >= 64:
+        groups4 = (rows + 3) // 4
+        groups8 = (rows + 7) // 8
+        waves4 = (groups4 + sms - 1) // sms
+        waves8 = (groups8 + sms - 1) // sms
+        if waves8 * 2 <= waves4:
+            return 8
     return 4
 
 
@@ -220,15 +233,36 @@ def multiquery_ctas(
     groups = (rows + q_tile - 1) // q_tile
     tiles512 = max(1, (width + 511) // 512)
     wave = max(1, sms // max(1, groups))
-    if hierarchical:
-        if groups <= 4:
-            cap = 48 if width >= 131072 else 32
-            return max(1, min(tiles512, min(wave, cap)))
-        return max(1, min(tiles512, wave))
-    if groups * 2 >= sms and width <= 2048:
+    if groups <= 4:
+        if sms >= 64:
+            cap = 96 if width >= 98304 else 64
+            ctas = min(tiles512, min(wave, cap))
+            if ctas > 32:
+                # Only split beyond 32 partitions when per-CTA scoring depth
+                # strictly drops while keeping at least two 512-key tiles/CTA.
+                ctas = max(32, min(ctas, tiles512 // 2))
+                depth = (tiles512 + ctas - 1) // ctas
+                ctas = (tiles512 + depth - 1) // depth
+            return max(1, ctas)
+        cap = (48 if width >= 131072 else 32) if hierarchical else 32
+        return max(1, min(tiles512, min(wave, cap)))
+    if not hierarchical and groups * 2 >= sms and width <= 2048:
         return 1
-    cap = 32 if groups <= 4 else wave
-    return max(1, min(tiles512, min(wave, cap)))
+    if sms >= 64 and q_tile <= 4 and wave == 1 and tiles512 >= 64:
+        w1 = (groups + sms - 1) // sms
+        base_work = w1 * tiles512
+        best_c = 1
+        best_cost = base_work
+        for c, penalty, min_keep_pct in ((2, 7, 90), (3, 11, 86)):
+            wc = (groups * c + sms - 1) // sms
+            work = wc * ((tiles512 + c - 1) // c)
+            if work * 100 <= base_work * min_keep_pct:
+                cost = work + penalty * w1
+                if cost < best_cost:
+                    best_cost = cost
+                    best_c = c
+        return best_c
+    return max(1, min(tiles512, wave))
 
 
 def small_output_config(

@@ -196,6 +196,57 @@ def test_prepared_compressor_replays_dynamic_counts_against_streaming_oracle(rat
         session.close()
 
 
+def test_ratio2_vector_and_scalar_paths_match_bitwise():
+    session, result, plan, owned = _prepared()
+    try:
+        aligned = op.bind(plan, **owned)
+        scalar_owned = {**owned, "pending_position": owned["pending_position"].clone()}
+        for name in ("values", "gates", "pending_values", "pending_gates", "out"):
+            tensor = owned[name]
+            storage = torch.empty(
+                tensor.numel() + 1, device=tensor.device, dtype=tensor.dtype
+            )
+            scalar_owned[name] = storage[1:].view_as(tensor)
+            assert tensor.data_ptr() % 16 == 0
+            assert scalar_owned[name].data_ptr() % 16 != 0
+        # The emission arrays are independent so the comparison detects omissions.
+        scalar_owned["emitted"] = torch.empty_like(owned["emitted"])
+        scalar_owned["emitted_slots"] = torch.empty_like(owned["emitted_slots"])
+        scalar = op.bind(plan, **scalar_owned)
+
+        # Two steps: step 1 primes pending states (use_pending=False) and leaves
+        # odd tails at positions 2 (state 0) and 0 (state 1); step 2 resumes
+        # both requests at positions 3 and 1, exercising use_pending=True parity
+        # alongside non-emitting rows.
+        steps = (
+            ([3, 1], [0, 0], [0, 1], 37),
+            ([1, 2], [3, 1], [0, 1], 53),
+        )
+        states = [{}, {}]
+        for step_idx, (lengths, positions, ids, seed) in enumerate(steps):
+            for state, binding in zip(states, (aligned, scalar), strict=True):
+                kwargs = _prepare(binding, lengths, positions, ids, seed)
+                expected = streaming_reference(**kwargs, state=state)
+                binding.out.fill_(float("nan"))
+                binding.emitted.fill_(True)
+                binding.emitted_slots.fill_(42)
+                op.run(binding)
+                _assert_result(binding, expected)
+            if step_idx == 0:
+                assert aligned.pending_position[0].item() == 2
+                assert aligned.pending_position[1].item() == 0
+            assert aligned.emitted.any() and not aligned.emitted.all()
+            assert torch.equal(
+                aligned.out.view(torch.uint16), scalar.out.view(torch.uint16)
+            )
+            assert torch.equal(aligned.emitted, scalar.emitted)
+            assert torch.equal(aligned.emitted_slots, scalar.emitted_slots)
+            assert torch.equal(aligned.pending_position, scalar.pending_position)
+    finally:
+        result.close()
+        session.close()
+
+
 @pytest.mark.parametrize("ratio", [1, 2])
 def test_prepared_compressor_compiles_through_prepared_plan(ratio):
     session, result, plan, owned = _prepared(ratio)

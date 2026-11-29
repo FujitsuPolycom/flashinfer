@@ -75,3 +75,67 @@ def test_route_sum_ignores_unwritten_routes(ids_dtype, mapped, weighted):
         torch.cuda.synchronize()
         assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("weighted", [False, True])
+def test_route_sum_4byte_aligned_output(weighted):
+    """vec8_fast_path falls back to 4B stores for non-16B 4B-aligned output views."""
+    torch.manual_seed(912 + int(weighted))
+    rows, topk, hidden, experts = 32, 6, 512, 8
+    ids = torch.randint(experts, (rows, topk), device="cuda", dtype=torch.int32)
+    ids[-4:] = -1
+    values = torch.randn((rows, topk, hidden), device="cuda", dtype=torch.bfloat16)
+    weights = torch.randint(1, 5, (rows, topk), device="cuda").float() / 4
+    launcher = compile_w4a16_topk_sum(
+        m=rows,
+        topk=topk,
+        hidden_size=hidden,
+        route_ids_dtype=torch.int32,
+        num_experts=experts,
+        route_num_experts=experts,
+        use_expert_map=False,
+        apply_topk_weights=weighted,
+    )
+
+    ref_out = torch.full(
+        (rows, hidden), float("nan"), device="cuda", dtype=torch.bfloat16
+    )
+    _w4a16_topk_sum_launch_flat(
+        values,
+        ref_out,
+        rows,
+        topk,
+        hidden,
+        "bf16",
+        torch.cuda.current_stream().cuda_stream,
+        num_experts=experts,
+        route_expert_ids=ids,
+        topk_weights=weights if weighted else None,
+        launcher=launcher,
+    )
+    torch.cuda.synchronize()
+
+    backing = torch.full(
+        (rows * hidden + 16,), float("nan"), device="cuda", dtype=torch.bfloat16
+    )
+    for elem_offset in (2, 4, 6):
+        out4 = backing[elem_offset : elem_offset + rows * hidden].view(rows, hidden)
+        assert out4.is_contiguous()
+        assert out4.data_ptr() % 16 == elem_offset * 2
+        out4.fill_(float("nan"))
+        _w4a16_topk_sum_launch_flat(
+            values,
+            out4,
+            rows,
+            topk,
+            hidden,
+            "bf16",
+            torch.cuda.current_stream().cuda_stream,
+            num_experts=experts,
+            route_expert_ids=ids,
+            topk_weights=weights if weighted else None,
+            launcher=launcher,
+        )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out4, ref_out, rtol=0, atol=0)
