@@ -2173,6 +2173,8 @@ def _dynamic_route_plan_kernel(
     expert_tile_base,
     barrier_count,
     barrier_epoch,
+    task_head,
+    p2_task_head,
     live_routes,
     NUM_EXPERTS: tl.constexpr,
     TILE_M: tl.constexpr,
@@ -2182,6 +2184,8 @@ def _dynamic_route_plan_kernel(
     """Initialize grouped routing and its resident-grid barrier in one CTA."""
     tl.store(barrier_count, 0)
     tl.store(barrier_epoch, 0)
+    tl.store(task_head, 0)
+    tl.store(p2_task_head, 0)
     experts = tl.arange(0, BLOCK_E)
     expert_mask = experts < NUM_EXPERTS
     tl.store(row_counts + experts, 0, mask=expert_mask)
@@ -2212,6 +2216,8 @@ def _prequant_route_init_zero_kernel(
     expert_write_rows,
     barrier_count,
     barrier_epoch,
+    task_head,
+    p2_task_head,
     NUM_EXPERTS: tl.constexpr,
     BLOCK_E: tl.constexpr,
     RESET_BARRIER: tl.constexpr,
@@ -2221,6 +2227,8 @@ def _prequant_route_init_zero_kernel(
     mask = experts < NUM_EXPERTS
     tl.store(row_counts + experts, 0, mask=mask)
     tl.store(expert_write_rows + experts, 0, mask=mask)
+    tl.store(task_head, 0)
+    tl.store(p2_task_head, 0)
     if RESET_BARRIER:
         tl.store(barrier_count, 0)
         tl.store(barrier_epoch, 0)
@@ -12395,9 +12403,9 @@ def _get_dynamic_kernel(
     )
     scatter_fake = make_ptr(
         cutlass.Float32 if raw_routes else a_dtype,
-        16,
+        4,
         cute.AddressSpace.gmem,
-        assumed_align=16,
+        assumed_align=4,
     )
     token_map_fake = make_ptr(cutlass.Int32, 4, cute.AddressSpace.gmem, assumed_align=4)
     token_weights_fake = make_ptr(
@@ -12490,7 +12498,7 @@ def _get_dynamic_kernel(
         ),
         compile_spec=KernelCompileSpec.from_key(
             "integration.tp_moe.dynamic",
-            22,
+            24,
             cache_key,
         ),
         dsl_compile_options=dsl_compile_options,
@@ -12817,6 +12825,8 @@ def _launch_dynamic_flat(
     if volatile_launch_state and not external_route_plan:
         barrier_count.zero_()
         barrier_epoch.zero_()
+        task_head.zero_()
+        producers_done_count.zero_()
 
     if external_route_plan:
         block_e = 1 << (int(E) - 1).bit_length()
@@ -12839,6 +12849,8 @@ def _launch_dynamic_flat(
                 expert_write_rows,
                 barrier_count,
                 barrier_epoch,
+                task_head,
+                producers_done_count,
                 NUM_EXPERTS=E,
                 BLOCK_E=block_e,
                 RESET_BARRIER=not full_route_plan,
@@ -12909,6 +12921,8 @@ def _launch_dynamic_flat(
                 expert_tile_base,
                 barrier_count,
                 barrier_epoch,
+                task_head,
+                producers_done_count,
                 routed_rows,
                 NUM_EXPERTS=E,
                 TILE_M=selected_tile_m,
@@ -12987,7 +13001,7 @@ def _launch_dynamic_flat(
         w1_alpha,
         w2_alpha,
         down_input_scale,
-        _gptr(cutlass.Float32 if raw_routes else cutlass.BFloat16, scatter_output),
+        _gptr(cutlass.Float32 if raw_routes else cutlass.BFloat16, scatter_output, 4),
         _gptr(cutlass.Int32, token_map, 4),
         _gptr(cutlass.Float32, token_weights, 4),
         m,
@@ -14934,6 +14948,11 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         )
     if not scatter_output.is_contiguous():
         raise ValueError("output must be contiguous")
+    required_output_align = 4 if (impl == "dynamic" and not raw_routes) else 16
+    if int(scatter_output.data_ptr()) % required_output_align != 0:
+        raise ValueError(
+            f"output must be at least {required_output_align}-byte aligned"
+        )
 
     compact_w4a8_micro = bool(
         impl == "micro"
