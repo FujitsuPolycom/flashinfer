@@ -1864,21 +1864,28 @@ def _resolve_request_row(
     request_meta,
     request_mode: Int32,
     num_requests: Int32,
+    page_row_stride: Int64,
 ) -> Int32:
-    """Map query row to page-table row (0=identity, 1=request_ids, 2=query_start_loc)."""
-    res = row
+    """Map query row to a valid page-table row (0=identity, 1=request_ids, 2=query_start_loc) or -1."""
+    res = Int32(0) if page_row_stride == Int64(0) else row
     if request_mode == Int32(1):
-        res = Int32(request_meta[row])
+        raw = Int32(request_meta[row])
+        res = raw if (raw >= Int32(0)) & (raw < num_requests) else Int32(-1)
     elif request_mode == Int32(2):
-        lo = Int32(0)
-        hi = num_requests
-        while lo + Int32(1) < hi:
-            mid = (lo + hi) // Int32(2)
-            if Int32(request_meta[mid]) <= row:
-                lo = mid
-            else:
-                hi = mid
-        res = lo
+        start0 = Int32(request_meta[0])
+        end_total = Int32(request_meta[num_requests])
+        if (row < start0) | (row >= end_total):
+            res = Int32(-1)
+        else:
+            lo = Int32(0)
+            hi = num_requests
+            while lo + Int32(1) < hi:
+                mid = (lo + hi) // Int32(2)
+                if Int32(request_meta[mid]) <= row:
+                    lo = mid
+                else:
+                    hi = mid
+            res = lo
     return res
 
 
@@ -2048,7 +2055,7 @@ class MultiQueryFusedMXFP4:
         smem = cutlass.utils.SmemAllocator()
         num_ht = (self.heads + 7) // 8
         weight_pairs_per_row = (self.heads + 1) // 2
-        carry_cap = 1280
+        carry_cap = 1152 if (self.q_tile == 8 and self.heads > 32) else 1280
         # Vectorized 128-bit Q layout: [q_tile, num_ht, 32_lanes, 4_kchunks].
         q_smem = smem.allocate_tensor(
             Uint32, cute.make_layout((self.q_tile * num_ht * 128,)), byte_alignment=16
@@ -2087,11 +2094,13 @@ class MultiQueryFusedMXFP4:
         if tx < Int32(self.q_tile):
             r = row_base + tx
             ext = Int32(0)
-            prow = Int32(0)
+            prow = Int32(-1)
             if r < rows:
                 vis = cutlass.min(cutlass.max(Int32(lengths[r]), Int32(0)), active_val)
                 ext = cutlass.min(vis, width)
-                prow = _resolve_request_row(r, request_meta, request_mode, num_requests)
+                prow = _resolve_request_row(
+                    r, request_meta, request_mode, num_requests, page_row_stride
+                )
             q_extents[tx] = ext
             q_page_rows[tx] = prow
             _smem_st_i32(scalars_addr, Int32(4) + tx, Int32(0))
@@ -2197,7 +2206,7 @@ class MultiQueryFusedMXFP4:
 
             loaded_p0 = Int32(-2)
             loaded_p1 = Int32(-2)
-            last_prow = Int32(-1)
+            last_prow = Int32(-2)
             p0 = Int32(-1)
             p1 = Int32(-1)
             a0_0 = Uint32(0)
@@ -2214,33 +2223,33 @@ class MultiQueryFusedMXFP4:
                 ext_q = Int32(q_extents[ql])
                 if (base_col < ext_q) & (base_col < end):
                     prow_idx = Int32(q_page_rows[ql])
-                    if (last_prow < Int32(0)) | (
-                        (prow_idx != last_prow) & (page_row_stride != Int64(0))
-                    ):
-                        prow = Int64(prow_idx) * page_row_stride
+                    if (last_prow == Int32(-2)) | (prow_idx != last_prow):
                         p0 = Int32(-1)
-                        if pcol0 < page_width:
-                            raw_p0 = Int32(pages[prow + Int64(pcol0)])
-                            if (raw_p0 >= Int32(0)) & (Int64(raw_p0) < pool_pages):
-                                p0 = raw_p0
-                        if cutlass.const_expr(self.page_size % 16 != 0):
-                            p1 = p0
-                            if cutlass.const_expr(self.page_size == 8):
-                                p1 = Int32(-1)
-                                if pcol1 < page_width:
-                                    raw_p1 = Int32(pages[prow + Int64(pcol1)])
-                                    if (raw_p1 >= Int32(0)) & (
-                                        Int64(raw_p1) < pool_pages
-                                    ):
-                                        p1 = raw_p1
-                            elif pcol1 != pcol0:
-                                p1 = Int32(-1)
-                                if pcol1 < page_width:
-                                    raw_p1 = Int32(pages[prow + Int64(pcol1)])
-                                    if (raw_p1 >= Int32(0)) & (
-                                        Int64(raw_p1) < pool_pages
-                                    ):
-                                        p1 = raw_p1
+                        p1 = Int32(-1)
+                        if prow_idx >= Int32(0):
+                            prow = Int64(prow_idx) * page_row_stride
+                            if pcol0 < page_width:
+                                raw_p0 = Int32(pages[prow + Int64(pcol0)])
+                                if (raw_p0 >= Int32(0)) & (Int64(raw_p0) < pool_pages):
+                                    p0 = raw_p0
+                            if cutlass.const_expr(self.page_size % 16 != 0):
+                                p1 = p0
+                                if cutlass.const_expr(self.page_size == 8):
+                                    p1 = Int32(-1)
+                                    if pcol1 < page_width:
+                                        raw_p1 = Int32(pages[prow + Int64(pcol1)])
+                                        if (raw_p1 >= Int32(0)) & (
+                                            Int64(raw_p1) < pool_pages
+                                        ):
+                                            p1 = raw_p1
+                                elif pcol1 != pcol0:
+                                    p1 = Int32(-1)
+                                    if pcol1 < page_width:
+                                        raw_p1 = Int32(pages[prow + Int64(pcol1)])
+                                        if (raw_p1 >= Int32(0)) & (
+                                            Int64(raw_p1) < pool_pages
+                                        ):
+                                            p1 = raw_p1
                         last_prow = prow_idx
 
                     if cutlass.const_expr(self.page_size % 16 == 0):

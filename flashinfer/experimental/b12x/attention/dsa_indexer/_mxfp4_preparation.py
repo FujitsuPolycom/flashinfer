@@ -128,12 +128,33 @@ def _kernel(query, config, device):
     return DSAFusedIndexerKernel(**resolve_fused_mxfp4_kwargs(query, config, device))
 
 
-def _explicit_request_page_table(query) -> bool:
+def _single_row_page_table(query) -> bool:
     pt = query.operands.get("page_table")
     if pt is None:
         return False
     pt_rows = int(pt["shape"][0])
+    strides = pt.get("strides")
+    return pt_rows == 1 or (
+        strides is not None and len(strides) > 0 and int(strides[0]) == 0
+    )
+
+
+def _explicit_request_page_table(query) -> bool:
+    pt = query.operands.get("page_table")
+    if pt is None or _single_row_page_table(query):
+        return False
+    pt_rows = int(pt["shape"][0])
     return pt_rows not in (1, query.max_q_rows)
+
+
+def _shared_request_page_table(query) -> bool:
+    pt = query.operands.get("page_table")
+    if pt is None:
+        return False
+    if _single_row_page_table(query):
+        return query.max_q_rows >= 8
+    pt_rows = int(pt["shape"][0])
+    return 0 < pt_rows * 8 <= query.max_q_rows
 
 
 def _multiquery_dense_spec(query, config, device):
@@ -163,7 +184,13 @@ def _multiquery_dense_spec(query, config, device):
     )
     if fused != default_cfg:
         return None
-    q_tile = multiquery_q_tile(query.max_q_rows, query.num_q_heads, width=width)
+    q_tile = multiquery_q_tile(
+        query.max_q_rows,
+        query.num_q_heads,
+        width=width,
+        sms=device.identity.sm_count,
+        shared_pages=_shared_request_page_table(query),
+    )
     if fused.ctas_per_row == default_ctas(
         query.max_q_rows, width, device.identity.sm_count
     ):
@@ -179,6 +206,8 @@ def _multiquery_hierarchical_spec(query, config, device):
     """Return ``(q_tile, ctas, max_blocks)`` for direct multi-query Layer-20 path."""
     if not query.candidate_topk_blocks or query.max_q_rows < 2:
         return None
+    if query.max_q_rows < 16 and _single_row_page_table(query):
+        return None
     width = query.max_page_table_width * query.page_size
     max_blocks = max(1, (width + 7) // 8)
     # Keep direct uint16 block-max buffer bounded (<= 256K context / 32768 blocks);
@@ -188,7 +217,12 @@ def _multiquery_hierarchical_spec(query, config, device):
     from ._mxfp4_tuning import default_ctas, multiquery_ctas, multiquery_q_tile
 
     q_tile = multiquery_q_tile(
-        query.max_q_rows, query.num_q_heads, width=width, hierarchical=True
+        query.max_q_rows,
+        query.num_q_heads,
+        width=width,
+        hierarchical=True,
+        sms=device.identity.sm_count,
+        shared_pages=_shared_request_page_table(query),
     )
     fused = config.mxfp4
     if fused.ctas_per_row == default_ctas(
@@ -589,7 +623,7 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 5, spec_key
+            "attention.indexer.mxfp4_multiquery_local", 7, spec_key
         ),
     )
     merge = None
@@ -645,7 +679,7 @@ def _compile_multiquery_hierarchical(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_mq_hier_local", 5, spec_key
+            "attention.indexer.mxfp4_mq_hier_local", 7, spec_key
         ),
     )
     merge_expand = b12x_compile(

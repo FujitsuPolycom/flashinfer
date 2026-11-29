@@ -282,6 +282,7 @@ def _prepare_and_run(
     query_start_loc: torch.Tensor | None = None,
     poison_scratch: bool = True,
     override=None,
+    public_bind: bool = False,
 ):
     device = caps.device
     with PreparationSession(
@@ -313,7 +314,18 @@ def _prepare_and_run(
         session.prepare((plan.request(name="mq_test", prepare_call=prepare),))
         state, binding, scratch = retained[0]
         session.freeze()
-        state.run(binding)
+        if public_bind:
+            public_binding = api.bind(
+                plan,
+                scratch=scratch,
+                request_ids=request_ids,
+                query_start_loc=query_start_loc,
+                **arguments,
+            )
+            api.run(public_binding)
+            binding = public_binding.runtime
+        else:
+            state.run(binding)
         torch.cuda.synchronize()
         return state, binding, scratch
 
@@ -416,16 +428,27 @@ def test_multiquery_dense_bit_exact_page_sizes_and_heads(page_size: int, heads: 
 
 @pytest.mark.parametrize("hierarchical", [False, True])
 @pytest.mark.parametrize("mode", ["request_ids", "query_start_loc"])
-def test_multiquery_explicit_request_mapping(hierarchical: bool, mode: str):
-    """Explicit [B, W] page_table with request_ids or query_start_loc (variable q_len)."""
+def test_multiquery_explicit_request_mapping_qtile8(
+    hierarchical: bool, mode: str, monkeypatch
+):
+    """Use the public bind with 64 heads, explicit q_tile=8, partial tile and long KV partitions."""
+    from b12x.attention.dsa_indexer import _mxfp4_tuning
+    from b12x.attention.dsa_indexer._mxfp4_preparation import compile_fused_mxfp4
+    from b12x.attention.dsa_indexer._mxfp4_tuning import default_fused_config
+    from b12x.attention.dsa_indexer._preparation import _query
+    from b12x.attention.dsa_indexer._tuning import DsaIndexerConfig
+    from b12x.preparation.device import detect_device
+
+    monkeypatch.setattr(_mxfp4_tuning, "multiquery_q_tile", lambda *args, **kwargs: 8)
+    compile_fused_mxfp4.cache_clear()
+
     device = torch.device("cuda:0")
-    # Variable q_len per request including 1, 2, 0 (empty req), 4, 7, 8 -> total 22 rows.
-    q_lens = [1, 2, 0, 4, 7, 8]
+    q_lens = [1, 2, 0, 4, 27, 31]  # 65 rows, including an empty request.
     rows = sum(q_lens)
     batch = len(q_lens)
-    heads = 32
+    heads = 64
     page_size = 64
-    page_width = 40  # width = 2560
+    page_width = 272  # 2176 blocks, above the hierarchical selection limit.
     width = page_width * page_size
     pool_pages = batch * page_width
     q_mxfp4, q_scales, query_weights, pool = _make_mxfp4_inputs(
@@ -500,13 +523,23 @@ def test_multiquery_explicit_request_mapping(hierarchical: bool, mode: str):
         output_scores=out_v,
         **extra,
     )
-    state, _, _ = _prepare_and_run(
-        caps, args, request_ids=request_ids, query_start_loc=query_start_loc
+    query = _query(caps, api.invocation_from_tensors(caps, **args))
+    override = DsaIndexerConfig(
+        backend="native",
+        mxfp4=default_fused_config(
+            query, detect_device(device).identity, ctas_per_row=4
+        ),
     )
-    if hierarchical:
-        assert state.multiquery_hierarchical is not None
-    else:
-        assert state.multiquery_dense is not None
+    state, _, _ = _prepare_and_run(
+        caps,
+        args,
+        request_ids=request_ids,
+        query_start_loc=query_start_loc,
+        override=override,
+        public_bind=True,
+    )
+    spec = state.multiquery_hierarchical if hierarchical else state.multiquery_dense
+    assert spec is not None and spec[:2] == (8, 4)
 
     ref = _reference_scores(
         q_mxfp4,
@@ -528,6 +561,107 @@ def test_multiquery_explicit_request_mapping(hierarchical: bool, mode: str):
             ref,
             cache_lengths,
             int(active_width.item()),
+        )
+    compile_fused_mxfp4.cache_clear()
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+def test_multiquery_default_qtile8_shared_pages_h32(hierarchical: bool):
+    """Default policy selects q_tile=8, ctas=1 for wave-neutral H=32 shared-page batches."""
+    from b12x.attention.dsa_indexer._mxfp4_tuning import multiquery_q_tile
+    from b12x.preparation.device import detect_device
+
+    device = torch.device("cuda:0")
+    rows, batch, heads, page_size, page_width = 1024, 4, 32, 64, 16
+    width = page_size * page_width
+    pool_pages = batch * page_width
+    q_mxfp4, q_scales, query_weights, pool = _make_mxfp4_inputs(
+        rows=rows,
+        heads=heads,
+        width=width,
+        page_size=page_size,
+        pool_pages=pool_pages,
+        seed=541 + int(hierarchical),
+        device=device,
+    )
+    req_pages = (
+        torch.arange(pool_pages, dtype=torch.int32, device=device)
+        .view(batch, page_width)
+        .contiguous()
+    )
+    request_ids = (
+        torch.arange(rows, dtype=torch.int32, device=device) // (rows // batch)
+    ).contiguous()
+    cache_lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    out_i = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    out_v = torch.empty((rows, 512), dtype=torch.float32, device=device)
+    extra = {}
+    if hierarchical:
+        extra["candidate_output"] = torch.empty(
+            (rows, 16384), dtype=torch.int32, device=device
+        )
+        extra["candidate_output_lengths"] = torch.empty(
+            (rows,), dtype=torch.int32, device=device
+        )
+    caps = api.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=page_width,
+        topk=512,
+        page_size=page_size,
+        cache_format="mxfp4",
+        mode="decode",
+        candidate_topk_blocks=2048 if hierarchical else 0,
+    )
+    args = dict(
+        q_mxfp4=q_mxfp4,
+        q_scales=q_scales,
+        query_weights=query_weights,
+        index_k_cache=pool,
+        page_table=req_pages,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i,
+        output_scores=out_v,
+        **extra,
+    )
+    state, _, _ = _prepare_and_run(
+        caps, args, request_ids=request_ids, public_bind=True
+    )
+    sm_count = detect_device(device).identity.sm_count
+    expected_qt = multiquery_q_tile(
+        rows,
+        heads,
+        width=width,
+        hierarchical=hierarchical,
+        sms=sm_count,
+        shared_pages=True,
+    )
+    spec = state.multiquery_hierarchical if hierarchical else state.multiquery_dense
+    assert spec is not None and spec[:2] == (expected_qt, 1)
+    sample_rows = [0, 7, 255, 256, 511, 512, 767, 768, 1023]
+    ref = _reference_scores(
+        q_mxfp4[sample_rows],
+        q_scales[sample_rows],
+        query_weights[sample_rows],
+        pool,
+        req_pages,
+        cache_lengths[sample_rows],
+        width,
+        page_size,
+        width=width,
+        row_to_req=request_ids[sample_rows],
+    )
+    _assert_topk512_exact(out_i[sample_rows], out_v[sample_rows], ref)
+    if hierarchical:
+        _assert_hierarchical_exact(
+            extra["candidate_output"][sample_rows],
+            extra["candidate_output_lengths"][sample_rows],
+            ref,
+            cache_lengths[sample_rows],
+            width,
         )
 
 
@@ -1089,6 +1223,121 @@ def test_multiquery_validation_errors():
 
 
 @pytest.mark.parametrize("hierarchical", [False, True])
+@pytest.mark.parametrize("mode", ["request_ids", "query_start_loc"])
+def test_multiquery_out_of_range_request_mapping_is_guarded(
+    hierarchical: bool, mode: str
+):
+    """Out-of-bounds request_ids or unmapped query_start_loc rows must not read OOB pages."""
+    device = torch.device("cuda:0")
+    rows, batch, heads, page_size, page_width = 16, 4, 32, 64, 16
+    width = page_size * page_width
+    pool_pages = batch * page_width
+    q_mxfp4, q_scales, query_weights, pool = _make_mxfp4_inputs(
+        rows=rows,
+        heads=heads,
+        width=width,
+        page_size=page_size,
+        pool_pages=pool_pages,
+        seed=610 + int(hierarchical),
+        device=device,
+    )
+    page_table = (
+        torch.arange(pool_pages, dtype=torch.int32, device=device)
+        .view(batch, page_width)
+        .contiguous()
+    )
+    cache_lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    out_i = torch.full((rows, 512), -7, dtype=torch.int32, device=device)
+    out_v = torch.full((rows, 512), 123.0, dtype=torch.float32, device=device)
+    extra = {}
+    if hierarchical:
+        extra["candidate_output"] = torch.full(
+            (rows, 16384), -7, dtype=torch.int32, device=device
+        )
+        extra["candidate_output_lengths"] = torch.full(
+            (rows,), -7, dtype=torch.int32, device=device
+        )
+
+    if mode == "request_ids":
+        # Rows 0, 5, 11, 15 carry invalid request indices (-1, batch, huge, -100).
+        request_ids = torch.tensor(
+            [-1, 0, 1, 2, 3, batch, 0, 1, 2, 3, 0, 1000000, 1, 2, 3, -100],
+            dtype=torch.int32,
+            device=device,
+        )
+        query_start_loc = None
+        invalid_rows = {0, 5, 11, 15}
+        valid_req_map = request_ids.clamp(0, batch - 1)
+    else:
+        # Rows 0..1 precede query_start_loc[0] and rows 12..15 follow query_start_loc[-1].
+        request_ids = None
+        query_start_loc = torch.tensor(
+            [2, 5, 5, 9, 12], dtype=torch.int32, device=device
+        )
+        invalid_rows = {0, 1, 12, 13, 14, 15}
+        valid_req_map = torch.tensor(
+            [0, 0, 0, 0, 0, 2, 2, 2, 2, 3, 3, 3, 0, 0, 0, 0],
+            dtype=torch.int32,
+            device=device,
+        )
+
+    caps = api.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=page_width,
+        topk=512,
+        page_size=page_size,
+        cache_format="mxfp4",
+        mode="decode",
+        candidate_topk_blocks=2048 if hierarchical else 0,
+    )
+    args = dict(
+        q_mxfp4=q_mxfp4,
+        q_scales=q_scales,
+        query_weights=query_weights,
+        index_k_cache=pool,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i,
+        output_scores=out_v,
+        **extra,
+    )
+    _prepare_and_run(
+        caps,
+        args,
+        request_ids=request_ids,
+        query_start_loc=query_start_loc,
+        public_bind=True,
+    )
+    ref = _reference_scores(
+        q_mxfp4,
+        q_scales,
+        query_weights,
+        pool,
+        page_table,
+        cache_lengths,
+        width,
+        page_size,
+        width=width,
+        row_to_req=valid_req_map,
+    )
+    for r in invalid_rows:
+        ref[r].fill_(float("-inf"))
+    _assert_topk512_exact(out_i, out_v, ref)
+    if hierarchical:
+        _assert_hierarchical_exact(
+            extra["candidate_output"],
+            extra["candidate_output_lengths"],
+            ref,
+            cache_lengths,
+            width,
+        )
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
 def test_multiquery_q256_ctas32_repeated_merge_no_war_race(hierarchical: bool):
     """Repeated Q=256, ctas=32 multi-partition merge with carry trims (WAR barrier regression)."""
     from b12x.attention.dsa_indexer._mxfp4_preparation import (
@@ -1230,3 +1479,107 @@ def test_multiquery_q256_ctas32_repeated_merge_no_war_race(hierarchical: bool):
         if hierarchical:
             assert torch.equal(extra["candidate_output"].cpu(), expected_candidates)
             assert torch.equal(extra["candidate_output_lengths"].cpu(), lengths)
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+@pytest.mark.parametrize("layout", ["one_row", "broadcast"])
+def test_b1_w8_one_row_page_table_dispatches_fused_both_dense_and_hierarchical(
+    hierarchical: bool, layout: str
+):
+    """B1_W8 (rows=8, pt_rows=1 or stride0=0) stays on fused path for dense and Layer 20."""
+    device = torch.device("cuda:0")
+    rows = 8
+    heads = 64
+    page_size = 128
+    page_width = 32  # width = 4096
+    width = page_width * page_size
+    pool_pages = 32
+    q_mxfp4, q_scales, query_weights, pool = _make_mxfp4_inputs(
+        rows=rows,
+        heads=heads,
+        width=width,
+        page_size=page_size,
+        pool_pages=pool_pages,
+        seed=9201 + int(hierarchical) * 7 + (1 if layout == "broadcast" else 0),
+        device=device,
+    )
+    gen = torch.Generator(device=device).manual_seed(9205)
+    base_pt = torch.randint(
+        0,
+        pool_pages,
+        (1, page_width),
+        dtype=torch.int32,
+        device=device,
+        generator=gen,
+    )
+    page_table = base_pt if layout == "one_row" else base_pt.expand(rows, page_width)
+    cache_lengths = torch.tensor(
+        [0, 1, 7, 511, 512, 513, 2049, width], dtype=torch.int32, device=device
+    )
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    out_i = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    out_v = torch.empty((rows, 512), dtype=torch.float32, device=device)
+    extra = {}
+    if hierarchical:
+        extra["candidate_output"] = torch.empty(
+            (rows, 16384), dtype=torch.int32, device=device
+        )
+        extra["candidate_output_lengths"] = torch.empty(
+            (rows,), dtype=torch.int32, device=device
+        )
+
+    caps = api.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=page_width,
+        topk=512,
+        page_size=page_size,
+        cache_format="mxfp4",
+        mode="decode",
+        candidate_topk_blocks=2048 if hierarchical else 0,
+    )
+    args = dict(
+        q_mxfp4=q_mxfp4,
+        q_scales=q_scales,
+        query_weights=query_weights,
+        index_k_cache=pool,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i,
+        output_scores=out_v,
+        **extra,
+    )
+    state, _, scratch = _prepare_and_run(caps, args, public_bind=True)
+    assert state.multiquery_dense is None
+    assert state.multiquery_hierarchical is None
+
+    # Passing request_ids on a single-row/broadcast fused plan must raise cleanly.
+    with pytest.raises(ValueError, match="explicit request mapping requires"):
+        state.bind(
+            scratch=scratch,
+            request_ids=torch.zeros((rows,), dtype=torch.int32, device=device),
+            **args,
+        )
+
+    ref = _reference_scores(
+        q_mxfp4,
+        q_scales,
+        query_weights,
+        pool,
+        base_pt,
+        cache_lengths,
+        int(active_width.item()),
+        page_size,
+        width=width,
+    )
+    _assert_topk512_exact(out_i, out_v, ref)
+    if hierarchical:
+        _assert_hierarchical_exact(
+            extra["candidate_output"],
+            extra["candidate_output_lengths"],
+            ref,
+            cache_lengths,
+            int(active_width.item()),
+        )
