@@ -1479,3 +1479,107 @@ def test_multiquery_q256_ctas32_repeated_merge_no_war_race(hierarchical: bool):
         if hierarchical:
             assert torch.equal(extra["candidate_output"].cpu(), expected_candidates)
             assert torch.equal(extra["candidate_output_lengths"].cpu(), lengths)
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+@pytest.mark.parametrize("layout", ["one_row", "broadcast"])
+def test_b1_w8_one_row_page_table_dispatches_fused_both_dense_and_hierarchical(
+    hierarchical: bool, layout: str
+):
+    """B1_W8 (rows=8, pt_rows=1 or stride0=0) stays on fused path for dense and Layer 20."""
+    device = torch.device("cuda:0")
+    rows = 8
+    heads = 64
+    page_size = 128
+    page_width = 32  # width = 4096
+    width = page_width * page_size
+    pool_pages = 32
+    q_mxfp4, q_scales, query_weights, pool = _make_mxfp4_inputs(
+        rows=rows,
+        heads=heads,
+        width=width,
+        page_size=page_size,
+        pool_pages=pool_pages,
+        seed=9201 + int(hierarchical) * 7 + (1 if layout == "broadcast" else 0),
+        device=device,
+    )
+    gen = torch.Generator(device=device).manual_seed(9205)
+    base_pt = torch.randint(
+        0,
+        pool_pages,
+        (1, page_width),
+        dtype=torch.int32,
+        device=device,
+        generator=gen,
+    )
+    page_table = base_pt if layout == "one_row" else base_pt.expand(rows, page_width)
+    cache_lengths = torch.tensor(
+        [0, 1, 7, 511, 512, 513, 2049, width], dtype=torch.int32, device=device
+    )
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    out_i = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    out_v = torch.empty((rows, 512), dtype=torch.float32, device=device)
+    extra = {}
+    if hierarchical:
+        extra["candidate_output"] = torch.empty(
+            (rows, 16384), dtype=torch.int32, device=device
+        )
+        extra["candidate_output_lengths"] = torch.empty(
+            (rows,), dtype=torch.int32, device=device
+        )
+
+    caps = api.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=page_width,
+        topk=512,
+        page_size=page_size,
+        cache_format="mxfp4",
+        mode="decode",
+        candidate_topk_blocks=2048 if hierarchical else 0,
+    )
+    args = dict(
+        q_mxfp4=q_mxfp4,
+        q_scales=q_scales,
+        query_weights=query_weights,
+        index_k_cache=pool,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i,
+        output_scores=out_v,
+        **extra,
+    )
+    state, _, scratch = _prepare_and_run(caps, args, public_bind=True)
+    assert state.multiquery_dense is None
+    assert state.multiquery_hierarchical is None
+
+    # Passing request_ids on a single-row/broadcast fused plan must raise cleanly.
+    with pytest.raises(ValueError, match="explicit request mapping requires"):
+        state.bind(
+            scratch=scratch,
+            request_ids=torch.zeros((rows,), dtype=torch.int32, device=device),
+            **args,
+        )
+
+    ref = _reference_scores(
+        q_mxfp4,
+        q_scales,
+        query_weights,
+        pool,
+        base_pt,
+        cache_lengths,
+        int(active_width.item()),
+        page_size,
+        width=width,
+    )
+    _assert_topk512_exact(out_i, out_v, ref)
+    if hierarchical:
+        _assert_hierarchical_exact(
+            extra["candidate_output"],
+            extra["candidate_output_lengths"],
+            ref,
+            cache_lengths,
+            int(active_width.item()),
+        )

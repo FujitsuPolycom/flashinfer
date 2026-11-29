@@ -168,21 +168,32 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
         )
 
     # H=32 with shared pages uses q_tile=8, ctas=1 only when wave-neutral (1024, 2048).
-    for rows, expected in [(1024, (8, 1)), (1536, (4, 3)), (2048, (8, 1)), (4096, (4, 1))]:
+    for rows, expected in [
+        (1024, (8, 1)),
+        (1536, (4, 3)),
+        (2048, (8, 1)),
+        (4096, (4, 1)),
+    ]:
         q = make_query(rows, heads=32, pt_rows=2)
         cfg = TUNING.default_config(q, dev170)
-        assert _multiquery_dense_spec(q, cfg, SimpleNamespace(identity=dev170)) == expected
+        assert (
+            _multiquery_dense_spec(q, cfg, SimpleNamespace(identity=dev170)) == expected
+        )
         qh = make_query(rows, heads=32, pt_rows=2, hier=True)
         cfgh = TUNING.default_config(qh, dev170)
         assert (
-            _multiquery_hierarchical_spec(qh, cfgh, SimpleNamespace(identity=dev170))[:2]
+            _multiquery_hierarchical_spec(qh, cfgh, SimpleNamespace(identity=dev170))[
+                :2
+            ]
             == expected
         )
 
     # Broadcast page_table (pt_rows=1) also shares pages at H=32, M=2048.
     q_bcast = make_query(2048, heads=32, pt_rows=1)
     assert _multiquery_dense_spec(
-        q_bcast, TUNING.default_config(q_bcast, dev170), SimpleNamespace(identity=dev170)
+        q_bcast,
+        TUNING.default_config(q_bcast, dev170),
+        SimpleNamespace(identity=dev170),
     ) == (8, 1)
 
     # H=64, per-row page tables, thinly shared tables (pt_rows*8 > rows), and <64-SM devices
@@ -455,3 +466,149 @@ def test_mxfp4_plan_rejects_split_routes_and_preserves_fp8_routes(route):
         dsa_indexer.Caps(**capacities, cache_format="fp8", route=route).route == route
     )
     _validate_query(replace(query, cache_format="fp8", route=route), None)
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+@pytest.mark.parametrize(
+    "pt_shape,pt_strides,uses_multiquery",
+    [
+        ((1, 512), (512, 1), False),
+        ((1, 512), None, False),
+        ((8, 512), (0, 1), False),
+        ((2, 512), (0, 1), False),
+        ((2, 512), (512, 1), True),
+    ],
+)
+def test_one_row_and_broadcast_page_tables_stay_on_fused_decode_path(
+    hierarchical, pt_shape, pt_strides, uses_multiquery
+):
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_spec,
+        _multiquery_hierarchical_spec,
+    )
+    from b12x.attention.dsa_indexer._tuning import TUNING
+
+    device = SimpleNamespace(sm_count=188)
+    pt_desc = {"shape": pt_shape}
+    if pt_strides is not None:
+        pt_desc["strides"] = pt_strides
+    query = SimpleNamespace(
+        max_q_rows=8,
+        max_page_table_width=512,
+        page_size=128,
+        num_q_heads=64,
+        cache_format="mxfp4",
+        candidate_topk_blocks=2048 if hierarchical else 0,
+        max_candidates=0,
+        operands=FrozenMapping({"page_table": pt_desc}),
+    )
+    config = TUNING.default_config(query, device)
+    spec = (
+        _multiquery_hierarchical_spec(query, config, SimpleNamespace(identity=device))
+        if hierarchical
+        else _multiquery_dense_spec(query, config, SimpleNamespace(identity=device))
+    )
+    assert (spec is not None) is uses_multiquery
+
+
+def test_prefill_one_row_page_table_retains_multiquery_for_large_rows():
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_spec,
+        _multiquery_hierarchical_spec,
+    )
+    from b12x.attention.dsa_indexer._tuning import TUNING
+
+    for sm_count, expected_q_tile in ((170, 8), (188, 4)):
+        device = SimpleNamespace(sm_count=sm_count)
+        for pt_desc in (
+            {"shape": (1, 512), "strides": (512, 1)},
+            {"shape": (2048, 512), "strides": (0, 1)},
+        ):
+            for hierarchical, expected in (
+                (False, (expected_q_tile, 1)),
+                (True, (expected_q_tile, 1, 8192)),
+            ):
+                query = SimpleNamespace(
+                    max_q_rows=2048,
+                    max_page_table_width=512,
+                    page_size=128,
+                    num_q_heads=32,
+                    cache_format="mxfp4",
+                    candidate_topk_blocks=2048 if hierarchical else 0,
+                    max_candidates=0,
+                    operands=FrozenMapping({"page_table": pt_desc}),
+                )
+                config = TUNING.default_config(query, device)
+                spec = (
+                    _multiquery_hierarchical_spec(
+                        query, config, SimpleNamespace(identity=device)
+                    )
+                    if hierarchical
+                    else _multiquery_dense_spec(
+                        query, config, SimpleNamespace(identity=device)
+                    )
+                )
+                assert spec == expected
+
+
+@pytest.mark.parametrize("width_k", [256, 1024])
+@pytest.mark.parametrize("hierarchical", [False, True])
+@pytest.mark.parametrize("pt_rows", [1, 2048])
+@pytest.mark.parametrize("effort", ["default", "audit"])
+def test_m2048_prefill_tuning_bounds_scratch_at_256k_and_1m_context(
+    width_k, hierarchical, pt_rows, effort
+):
+    from b12x.attention import dsa_indexer
+    from b12x.attention.dsa_indexer._mxfp4_preparation import workspace_layout
+    from b12x.attention.dsa_indexer._tuning import TUNING
+    from b12x.preparation import DeviceIdentity
+
+    pages = (width_k * 1024) // 128
+    caps = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=32,
+        max_q_rows=2048,
+        max_page_table_width=pages,
+        topk=512,
+        mode="prefill",
+        page_size=128,
+        cache_format="mxfp4",
+        candidate_topk_blocks=2048 if hierarchical else 0,
+    )
+    inv = dsa_indexer.invocation_from_descriptors(
+        caps,
+        operands={
+            "page_table": {
+                "shape": (pt_rows, pages),
+                "strides": (pages, 1),
+                "dtype": "int32",
+                "alignment": 16,
+            }
+        },
+    )
+    query = replace(
+        dsa_indexer.plan(caps, invocation=inv).query, autotune_effort=effort
+    )
+    device = DeviceIdentity("nvidia", (12, 0), 188, "Blackwell")
+    candidates = [
+        config for _, config in TUNING.eligible_plan(query, device).candidates
+    ]
+    ctas_set = {config.mxfp4.ctas_per_row for config in candidates}
+    if hierarchical and width_k == 1024:
+        assert ctas_set == {1, 2}
+    else:
+        assert ctas_set == {1, 2, 4, 8}
+
+    max_scratch = max(
+        workspace_layout(caps, query, config, SimpleNamespace(identity=device)).nbytes
+        for config in candidates
+    )
+    if not hierarchical:
+        # Dense M=2048 at ctas=8: 4 MiB outputs + 64 MiB pack + align <= 70 MiB.
+        assert max_scratch <= 70 * 1024 * 1024
+    elif width_k == 256:
+        # MultiQueryHierarchical M=2048 at 256K: 132 MiB fixed + 48 MiB partial <= 185 MiB.
+        assert max_scratch <= 185 * 1024 * 1024
+    else:
+        # HierarchicalFused M=2048 at 1M: 36 MiB fixed + 80 MiB partial (ctas=2) <= 120 MiB.
+        assert max_scratch <= 120 * 1024 * 1024
