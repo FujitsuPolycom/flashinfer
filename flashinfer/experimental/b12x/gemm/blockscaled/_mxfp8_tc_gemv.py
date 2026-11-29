@@ -1,10 +1,11 @@
-"""Single-launch SM120a MXFP8 A16 Tensor-Core GEMV for up to 32 BF16 rows.
+"""Single-launch SM120a MXFP8 A16 Tensor-Core GEMV for up to 64 BF16 rows.
 
 Streams packed E4M3 weights + F8_128x4 UE8M0 block scales directly from global
 memory, dequantizes 8 weights per half-step on-the-fly with native SM120a PTX
 (``cvt.rn.bf16x2.e4m3x2`` + ``cvt.rn.bf16x2.ue8m0x2`` + ``mul.bf16x2`` —
 lossless in BF16 and sharing 1 scale byte across all 16 weights), and contracts
-against up to 4×8 = 32 BF16 activation rows via ``bf16_mma_m16n8k16_f32``.
+against up to 8×8 = 64 contiguous BF16 activation rows (up to 32 for strided
+inputs) via ``bf16_mma_m16n8k16_f32``.
 
 When ``split_k > 1``, partials are written to caller-provided workspace scratch
 with coalesced 128-bit L2-coherent vector stores/loads and reduced inside the
@@ -44,7 +45,7 @@ from b12x._lib.utils.dsmem import (
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
-MXFP8_TC_GEMV_MAX_ROWS = 32
+MXFP8_TC_GEMV_MAX_ROWS = 64
 _LANES = 32
 
 _FLAGS_CACHE: dict[tuple[int, int, int, int, int], torch.Tensor] = {}
@@ -317,7 +318,7 @@ def _f8_128x4_offset(row: Int32, g: Int32, k_blocks4: cutlass.Constexpr[int]) ->
 
 
 class MXFP8MultiRowTCGemvKernel:
-    """Single-launch SM120a MXFP8 A16 Tensor-Core GEMV for M <= 32 (N=16 or N=32 per CTA)."""
+    """Single-launch SM120a MXFP8 A16 Tensor-Core GEMV for up to 64 contiguous / 32 strided rows (N=16 or N=32 per CTA)."""
 
     def __init__(
         self,

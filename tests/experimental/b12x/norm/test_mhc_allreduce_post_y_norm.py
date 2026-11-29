@@ -17,9 +17,11 @@ Includes:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 from datetime import timedelta
+from types import SimpleNamespace
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -30,7 +32,12 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from cutlass import BFloat16, Int32, Int64, Uint32
 
-from b12x._lib.compile_plan import load_programs
+from b12x._lib.compile_plan import (
+    ProgramKey,
+    load_programs,
+    observe_programs,
+    program_keys,
+)
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.memory import ld_global_v4_u32
 from b12x._lib.program_cache import program_cache
@@ -48,10 +55,13 @@ from b12x.comm.pcie._oneshot_cute import (
     get_oneshot_launcher,
 )
 from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReducePool, _CuTeOneshotBackend
+import b12x.norm.mhc._split_lagged as _split_lagged_mod
 from b12x.norm.mhc._split_lagged import (
     CLUSTER_AR_MHC_MAX_TOKENS,
     CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS,
     _encode_bf16_sentinel_word,
+    _safe_cluster_allreduce_size,
+    cluster_allreduce_cluster_size,
     cluster_allreduce_transport,
     compile_cluster_allreduce_post_y_norm,
     compile_cluster_post_y_norm,
@@ -282,7 +292,7 @@ class _SimulatedLamportRing:
         tokens, hidden = peer_xs[0].shape
         packs = hidden // 8
         cs = (
-            split_lagged_cluster_size(tokens)
+            cluster_allreduce_cluster_size(tokens)
             if cluster_size is None
             else int(cluster_size)
         )
@@ -420,7 +430,7 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
     device = torch.device("cuda", torch.cuda.current_device())
     ordinal = int(device.index or 0)
     assert CLUSTER_AR_MHC_MAX_TOKENS == 128
-    assert CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS == 4
+    assert CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS == 1
     assert supports_cluster_allreduce_post_y_norm(
         device, tokens, hidden, torch.bfloat16, world_size
     )
@@ -479,7 +489,7 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
         False,
         1e-20,
         norm_dtype,
-        cluster_size=split_lagged_cluster_size(tokens),
+        cluster_size=cluster_allreduce_cluster_size(tokens),
         emit_mxfp8=emit_mxfp8,
     )
     load_programs(fused_runner)
@@ -661,17 +671,900 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
         assert ring_r.epoch_and_arrived(r_test) == (1, 0)
 
 
-@pytest.mark.parametrize("tokens", [4, 8])
+def test_cluster_allreduce_sizing_and_transport_policy():
+    """Verify AllReduce cluster sizing (4/1) and RSAG cutoff (M>=2) leave non-AR sizing at 8/4/1."""
+    assert CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS == 1
+    for m in (1, 2, 3, 4):
+        assert cluster_allreduce_cluster_size(m) == 4
+        assert split_lagged_cluster_size(m) == 8
+    for m in (5, 8, 16):
+        assert cluster_allreduce_cluster_size(m) == 1
+        assert split_lagged_cluster_size(m) == 8
+    for m in (17, 32, 48):
+        assert cluster_allreduce_cluster_size(m) == 1
+        assert split_lagged_cluster_size(m) == 4
+    for m in (49, 64, 128):
+        assert cluster_allreduce_cluster_size(m) == 1
+        assert split_lagged_cluster_size(m) == 1
+
+    for ws in (2, 3, 4, 6, 8):
+        assert cluster_allreduce_transport(1, ws) == "oneshot"
+    for m in (2, 4, 8, 16, 32, 64, 128):
+        assert cluster_allreduce_transport(m, 2) == "oneshot"
+        for ws in (3, 4, 6, 8):
+            assert cluster_allreduce_transport(m, ws) == "rsag"
+
+
+def test_supports_cluster_allreduce_post_y_norm_lamport_coresidency(monkeypatch):
+    """Verify full-grid CTA co-residency check rejects oversubscribed cluster grids."""
+    sm_holder = {"count": 188}
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev=None: SimpleNamespace(multi_processor_count=sm_holder["count"]),
+    )
+    dev = torch.device("cuda", 0)
+
+    # On 188-SM RTX PRO 6000: M=48 with cluster_size=4 launches 192 > 188 CTAs -> rejected.
+    assert not supports_cluster_allreduce_post_y_norm(
+        dev, 48, 5120, torch.bfloat16, 4, cluster_size=4
+    )
+    # M=48 with cluster_size=1 (and default 5-arg call) launches 48 <= 188 CTAs -> accepted.
+    assert supports_cluster_allreduce_post_y_norm(
+        dev, 48, 5120, torch.bfloat16, 4, cluster_size=1
+    )
+    assert supports_cluster_allreduce_post_y_norm(dev, 48, 5120, torch.bfloat16, 4)
+    assert not supports_cluster_allreduce_post_y_norm(
+        dev, 16, 5120, torch.bfloat16, 4, cluster_size=3
+    )
+    # Non-portable hardware cluster sizes (>8 or non-power-of-two) must be rejected.
+    for bad_cs in (5, 10, 16):
+        assert not supports_cluster_allreduce_post_y_norm(
+            dev, 1, 5120, torch.bfloat16, 4, cluster_size=bad_cs
+        )
+    # TP2 and TP8 obey the same co-residency bound.
+    for ws in (2, 8):
+        assert supports_cluster_allreduce_post_y_norm(dev, 48, 5120, torch.bfloat16, ws)
+        assert not supports_cluster_allreduce_post_y_norm(
+            dev, 48, 5120, torch.bfloat16, ws, cluster_size=4
+        )
+
+    # Default sizing fits 1..128 tokens across both 188-SM RTX PRO 6000 and 170-SM RTX 5090.
+    for sms in (188, 170):
+        sm_holder["count"] = sms
+        for m in (1, 2, 3, 4, 5, 16, 32, 48, 64, 128):
+            assert supports_cluster_allreduce_post_y_norm(
+                dev, m, 5120, torch.bfloat16, 4
+            )
+
+    # Under a 120-SM partition: M=32 cs=4 (128 > 120) and M=128 cs=1 (128 > 120) are rejected.
+    sm_holder["count"] = 120
+    assert not supports_cluster_allreduce_post_y_norm(
+        dev, 32, 5120, torch.bfloat16, 4, cluster_size=4
+    )
+    assert supports_cluster_allreduce_post_y_norm(
+        dev, 32, 5120, torch.bfloat16, 4, cluster_size=1
+    )
+    assert not supports_cluster_allreduce_post_y_norm(dev, 128, 5120, torch.bfloat16, 4)
+    assert supports_cluster_allreduce_post_y_norm(dev, 120, 5120, torch.bfloat16, 4)
+
+
+def test_safe_cluster_allreduce_size_clamp():
+    """Verify rank-uniform cluster-size capping is SM-independent and validates co-residency."""
+    # M >= 5 deterministically caps to cs=1 regardless of local SM count (188, 176, 170, 120, or None).
+    for sms in (256, 188, 176, 170, 120, None):
+        assert _safe_cluster_allreduce_size(48, 4, sms) == 1
+        assert _safe_cluster_allreduce_size(32, 4, sms) == 1
+        assert _safe_cluster_allreduce_size(16, 8, sms) == 1
+        assert _safe_cluster_allreduce_size(32, 8, sms) == 1
+    # M <= 4 deterministically caps cs=8 -> cs=4 and preserves legal cs <= 4 across all SM counts >= 16.
+    for sms in (188, 120, 48, None):
+        assert _safe_cluster_allreduce_size(4, 8, sms) == 4
+        assert _safe_cluster_allreduce_size(4, 4, sms) == 4
+        assert _safe_cluster_allreduce_size(4, 2, sms) == 2
+        assert _safe_cluster_allreduce_size(5, 2, sms) == 1
+        assert _safe_cluster_allreduce_size(1, 8, sms) == 4
+        assert _safe_cluster_allreduce_size(1, 1, sms) == 1
+
+    with pytest.raises(ValueError, match="<= available SM count"):
+        _safe_cluster_allreduce_size(128, 1, 120)
+    with pytest.raises(ValueError, match="<= available SM count"):
+        _safe_cluster_allreduce_size(192, 4, 188)
+    with pytest.raises(ValueError, match="<= available SM count"):
+        _safe_cluster_allreduce_size(4, 4, 12)
+    with pytest.raises(ValueError, match="cluster_size must be >= 1"):
+        _safe_cluster_allreduce_size(4, 0, 188)
+    for bad_cs in (3, 5, 10, 16):
+        with pytest.raises(ValueError, match="is not legal"):
+            _safe_cluster_allreduce_size(4, bad_cs, 188)
+
+
+def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
+    monkeypatch,
+):
+    """Verify unmodified callers passing cluster_size=4 compile and dispatch cs=1 at M=48."""
+
+    class _StubCompiled:
+        def __init__(self, cs: int, transport: str):
+            self.cluster_size = cs
+            self.transport = transport
+            self.__b12x_programs__ = (ProgramKey("cute", f"stub:{cs}:{transport}"),)
+
+    compiled_specs: list[tuple[int, str]] = []
+    dispatched: list[tuple[int, str, int]] = []
+    clamp_calls: list[tuple[int, int, int | None]] = []
+    sm_holder = {"count": 188}
+    real_clamp = _safe_cluster_allreduce_size
+
+    def tracking_clamp(tokens, requested_cs, sm_count, *, hidden=5120):
+        clamp_calls.append((int(tokens), int(requested_cs), sm_count))
+        return real_clamp(tokens, requested_cs, sm_count, hidden=hidden)
+
+    def fake_compile(kernel, *_args, **_kwargs):
+        spec = (kernel.cluster_size, kernel.transport)
+        compiled_specs.append(spec)
+        return _StubCompiled(kernel.cluster_size, kernel.transport)
+
+    def fake_run_compiled(raw, args):
+        tokens_arg = int(args[-2])
+        dispatched.append((raw.cluster_size, raw.transport, tokens_arg))
+
+    def make_cpu_call_args(tokens: int, hidden: int = 5120):
+        x = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+        residual = torch.empty((tokens, 4, hidden), dtype=torch.bfloat16)
+        prev_post = torch.empty((tokens, 4), dtype=torch.float32)
+        prev_comb = torch.empty((tokens, 4, 4), dtype=torch.float32)
+        incoming = torch.empty((tokens, 4), dtype=torch.float32)
+        norm_weight = torch.empty((hidden,), dtype=torch.bfloat16)
+        out = torch.empty_like(residual)
+        y = torch.empty_like(x)
+        return (x, residual, prev_post, prev_comb, incoming, norm_weight, out, y)
+
+    compile_cluster_allreduce_post_y_norm.cache_clear()
+    try:
+        monkeypatch.setattr(torch.cuda, "device", lambda _ord: contextlib.nullcontext())
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _dev=None: SimpleNamespace(multi_processor_count=sm_holder["count"]),
+        )
+        monkeypatch.setattr(_split_lagged_mod, "current_cuda_stream", lambda: None)
+        monkeypatch.setattr(
+            _split_lagged_mod, "cuda_stream_from_int_or_current", lambda _s: None
+        )
+        monkeypatch.setattr(_split_lagged_mod, "b12x_compile", fake_compile)
+        monkeypatch.setattr(_split_lagged_mod, "run_compiled", fake_run_compiled)
+        monkeypatch.setattr(
+            _split_lagged_mod, "_safe_cluster_allreduce_size", tracking_clamp
+        )
+
+        # Callers reusing split_lagged_cluster_size pass cluster_size=4, transport="rsag"
+        # identically for M=32 and M=48 on a 188-SM RTX PRO 6000.
+        runner = compile_cluster_allreduce_post_y_norm(
+            0,
+            5120,
+            4,
+            0,
+            1e-20,
+            torch.bfloat16,
+            cluster_size=4,
+            transport="rsag",
+        )
+        assert compiled_specs == [(4, "rsag"), (1, "rsag")]
+        assert {pk.key for pk in program_keys(runner)} == {
+            "stub:4:rsag",
+            "stub:1:rsag",
+        }
+
+        # Same cached runner keeps cs=4 for M<=4 and deterministically caps M>=5 to cs=1
+        # identically across all ranks regardless of local SM count.
+        runner(16, 32, *make_cpu_call_args(4), shard_packs=4 * 640)
+        runner(16, 32, *make_cpu_call_args(32), shard_packs=32 * 640)
+        runner(16, 32, *make_cpu_call_args(48), shard_packs=48 * 640)
+        assert dispatched == [(4, "rsag", 4), (1, "rsag", 32), (1, "rsag", 48)]
+        assert (48, 4, 188) in clamp_calls
+
+        # Also verify cluster_size=8 with transport="auto" on a 120-SM green context:
+        # M=1 caps 8 -> 4, M=16 and M=32 cap 8 -> 1 (identical to a 188-SM peer).
+        compiled_specs.clear()
+        dispatched.clear()
+        sm_holder["count"] = 120
+        compile_cluster_allreduce_post_y_norm.cache_clear()
+        runner_c8 = compile_cluster_allreduce_post_y_norm(
+            0,
+            5120,
+            4,
+            0,
+            1e-20,
+            torch.bfloat16,
+            cluster_size=8,
+            transport="auto",
+        )
+        assert compiled_specs == [
+            (4, "oneshot"),
+            (4, "rsag"),
+            (1, "rsag"),
+        ]
+        runner_c8(16, 32, *make_cpu_call_args(1), shard_packs=640)
+        runner_c8(16, 32, *make_cpu_call_args(16), shard_packs=16 * 640)
+        runner_c8(16, 32, *make_cpu_call_args(32), shard_packs=32 * 640)
+        assert dispatched == [
+            (4, "oneshot", 1),
+            (1, "rsag", 16),
+            (1, "rsag", 32),
+        ]
+        with pytest.raises(ValueError, match="<= available SM count"):
+            runner_c8(16, 32, *make_cpu_call_args(128), shard_packs=128 * 640)
+
+        # Verify explicit cluster_size=2 compiles only reachable (2, oneshot), (2, rsag), (1, rsag).
+        compiled_specs.clear()
+        dispatched.clear()
+        compile_cluster_allreduce_post_y_norm.cache_clear()
+        runner_c2 = compile_cluster_allreduce_post_y_norm(
+            0,
+            5120,
+            4,
+            0,
+            1e-20,
+            torch.bfloat16,
+            cluster_size=2,
+            transport="auto",
+        )
+        assert compiled_specs == [(2, "oneshot"), (2, "rsag"), (1, "rsag")]
+        runner_c2(16, 32, *make_cpu_call_args(1), shard_packs=640)
+        runner_c2(16, 32, *make_cpu_call_args(4), shard_packs=4 * 640)
+        runner_c2(16, 32, *make_cpu_call_args(5), shard_packs=5 * 640)
+        assert dispatched == [(2, "oneshot", 1), (2, "rsag", 4), (1, "rsag", 5)]
+
+        # Illegal non-portable cluster_size=16 fails closed at compile time.
+        with pytest.raises(ValueError, match="is not legal"):
+            compile_cluster_allreduce_post_y_norm(
+                0,
+                5120,
+                4,
+                0,
+                1e-20,
+                torch.bfloat16,
+                cluster_size=16,
+                transport="auto",
+            )
+    finally:
+        compile_cluster_allreduce_post_y_norm.cache_clear()
+
+
+def test_compile_cluster_allreduce_post_y_norm_no_unreachable_cs8(monkeypatch):
+    """Verify legacy cluster_size=8 callers never compile unreachable cs=8 cubins or plans."""
+
+    class _StubCompiled:
+        def __init__(self, cs: int, transport: str):
+            self.cluster_size = cs
+            self.transport = transport
+            self.__b12x_programs__ = (ProgramKey("cute", f"stub:{cs}:{transport}"),)
+
+    compiled_specs: list[tuple[int, str]] = []
+    dispatched: list[tuple[int, str, int]] = []
+
+    def fake_compile(kernel, *_args, **_kwargs):
+        spec = (kernel.cluster_size, kernel.transport)
+        compiled_specs.append(spec)
+        return _StubCompiled(kernel.cluster_size, kernel.transport)
+
+    def fake_run_compiled(raw, args):
+        dispatched.append((raw.cluster_size, raw.transport, int(args[-2])))
+
+    def make_cpu_call_args(tokens: int, hidden: int = 5120):
+        x = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+        residual = torch.empty((tokens, 4, hidden), dtype=torch.bfloat16)
+        prev_post = torch.empty((tokens, 4), dtype=torch.float32)
+        prev_comb = torch.empty((tokens, 4, 4), dtype=torch.float32)
+        incoming = torch.empty((tokens, 4), dtype=torch.float32)
+        norm_weight = torch.empty((hidden,), dtype=torch.bfloat16)
+        out = torch.empty_like(residual)
+        y = torch.empty_like(x)
+        return (x, residual, prev_post, prev_comb, incoming, norm_weight, out, y)
+
+    compile_cluster_allreduce_post_y_norm.cache_clear()
+    try:
+        monkeypatch.setattr(torch.cuda, "device", lambda _ord: contextlib.nullcontext())
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _dev=None: SimpleNamespace(multi_processor_count=188),
+        )
+        monkeypatch.setattr(_split_lagged_mod, "current_cuda_stream", lambda: None)
+        monkeypatch.setattr(
+            _split_lagged_mod, "cuda_stream_from_int_or_current", lambda _s: None
+        )
+        monkeypatch.setattr(_split_lagged_mod, "b12x_compile", fake_compile)
+        monkeypatch.setattr(_split_lagged_mod, "run_compiled", fake_run_compiled)
+
+        expected_by_mode = {
+            (4, "auto"): [(4, "oneshot"), (4, "rsag"), (1, "rsag")],
+            (4, "oneshot"): [(4, "oneshot"), (1, "oneshot")],
+            (4, "rsag"): [(4, "rsag"), (1, "rsag")],
+            (2, "auto"): [(4, "oneshot"), (1, "oneshot")],
+        }
+        for hidden in (4096, 5120, 7168):
+            for (ws, transport), expected in expected_by_mode.items():
+                compiled_specs.clear()
+                compile_cluster_allreduce_post_y_norm.cache_clear()
+                runner = compile_cluster_allreduce_post_y_norm(
+                    0,
+                    hidden,
+                    ws,
+                    0,
+                    1e-20,
+                    torch.bfloat16,
+                    cluster_size=8,
+                    transport=transport,
+                )
+                assert compiled_specs == expected
+                assert all(cs != 8 for cs, _ in compiled_specs)
+                assert {pk.key for pk in program_keys(runner)} == {
+                    f"stub:{cs}:{t}" for cs, t in expected
+                }
+
+        # Verify runtime dispatch across all regimes for cluster_size=8, ws=4, transport="auto".
+        compile_cluster_allreduce_post_y_norm.cache_clear()
+        runner = compile_cluster_allreduce_post_y_norm(
+            0, 5120, 4, 0, 1e-20, torch.bfloat16, cluster_size=8, transport="auto"
+        )
+        for m in (1, 2, 4, 5, 48):
+            runner(16, 32, *make_cpu_call_args(m), shard_packs=m * 640)
+        assert dispatched == [
+            (4, "oneshot", 1),
+            (4, "rsag", 2),
+            (4, "rsag", 4),
+            (1, "rsag", 5),
+            (1, "rsag", 48),
+        ]
+    finally:
+        compile_cluster_allreduce_post_y_norm.cache_clear()
+
+
+def test_green_context_and_available_sms_sm_guard(monkeypatch):
+    """Verify runtime green-context SM queries and available_sms are never frozen in @program_cache."""
+    from b12x._lib import compiler as _b12x_compiler
+
+    class _StubCompiled:
+        def __init__(self, cs: int, transport: str):
+            self.cluster_size = cs
+            self.transport = transport
+            self.__b12x_programs__ = (ProgramKey("cute", f"stub:{cs}:{transport}"),)
+
+    normal_stream = SimpleNamespace(cuda_stream=0x1001)
+    green_120_stream = SimpleNamespace(cuda_stream=0x2002)
+    error_stream = SimpleNamespace(cuda_stream=0x3003)
+    null_stream = SimpleNamespace(cuda_stream=0)
+    active_stream = {"cur": normal_stream}
+    dispatched: list[tuple[int, str, int]] = []
+    driver_queries: list[int] = []
+
+    def fake_cu_stream_get_green_ctx(cu_stream):
+        raw = int(cu_stream)
+        driver_queries.append(raw)
+        if raw == 0x2002:
+            return (cuda.CUresult.CUDA_SUCCESS, 0xBEEF)
+        if raw == 0x3003:
+            return (cuda.CUresult.CUDA_ERROR_INVALID_VALUE, None)
+        # Non-green stream returns CUDA_SUCCESS with null CUgreenCtx handle (0x0).
+        return (cuda.CUresult.CUDA_SUCCESS, 0)
+
+    def fake_cu_green_ctx_get_dev_resource(green_ctx, res_type):
+        assert int(green_ctx) == 0xBEEF
+        assert res_type == cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM
+        return (
+            cuda.CUresult.CUDA_SUCCESS,
+            SimpleNamespace(sm=SimpleNamespace(smCount=120)),
+        )
+
+    def fake_compile(kernel, *_args, **_kwargs):
+        return _StubCompiled(kernel.cluster_size, kernel.transport)
+
+    def fake_run_compiled(raw, args):
+        dispatched.append((raw.cluster_size, raw.transport, int(args[-2])))
+
+    def make_cpu_call_args(tokens: int, hidden: int = 5120):
+        x = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+        residual = torch.empty((tokens, 4, hidden), dtype=torch.bfloat16)
+        prev_post = torch.empty((tokens, 4), dtype=torch.float32)
+        prev_comb = torch.empty((tokens, 4, 4), dtype=torch.float32)
+        incoming = torch.empty((tokens, 4), dtype=torch.float32)
+        norm_weight = torch.empty((hidden,), dtype=torch.bfloat16)
+        out = torch.empty_like(residual)
+        y = torch.empty_like(x)
+        return (x, residual, prev_post, prev_comb, incoming, norm_weight, out, y)
+
+    dev = torch.device("cuda", 0)
+    compile_cluster_allreduce_post_y_norm.cache_clear()
+    try:
+        monkeypatch.setattr(torch.cuda, "device", lambda _ord: contextlib.nullcontext())
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda _dev=None: (12, 0)
+        )
+        # Physical device always reports 188 SMs even when running under a 120-SM green context.
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _dev=None: SimpleNamespace(multi_processor_count=188),
+        )
+        monkeypatch.setattr(
+            torch.cuda, "current_stream", lambda _dev=None: active_stream["cur"]
+        )
+        monkeypatch.setattr(
+            _split_lagged_mod,
+            "current_cuda_stream",
+            lambda: cuda.CUstream(active_stream["cur"].cuda_stream),
+        )
+        monkeypatch.setattr(
+            _split_lagged_mod,
+            "cuda_stream_from_int_or_current",
+            lambda s: cuda.CUstream(
+                active_stream["cur"].cuda_stream if s is None else int(s)
+            ),
+        )
+        monkeypatch.setattr(
+            _split_lagged_mod.cuda,
+            "cuStreamGetGreenCtx",
+            fake_cu_stream_get_green_ctx,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            _split_lagged_mod.cuda,
+            "cuGreenCtxGetDevResource",
+            fake_cu_green_ctx_get_dev_resource,
+            raising=False,
+        )
+        monkeypatch.setattr(_split_lagged_mod, "b12x_compile", fake_compile)
+        monkeypatch.setattr(_split_lagged_mod, "run_compiled", fake_run_compiled)
+
+        # 1. supports_cluster_allreduce_post_y_norm respects available_sms=120 override.
+        assert supports_cluster_allreduce_post_y_norm(dev, 128, 5120, torch.bfloat16, 4)
+        assert not supports_cluster_allreduce_post_y_norm(
+            dev, 128, 5120, torch.bfloat16, 4, available_sms=120
+        )
+        assert supports_cluster_allreduce_post_y_norm(
+            dev, 120, 5120, torch.bfloat16, 4, available_sms=120
+        )
+        assert not supports_cluster_allreduce_post_y_norm(
+            dev, 48, 5120, torch.bfloat16, 4, cluster_size=4, available_sms=120
+        )
+        assert supports_cluster_allreduce_post_y_norm(
+            dev, 48, 5120, torch.bfloat16, 4, available_sms=120
+        )
+
+        # 2. supports_cluster_allreduce_post_y_norm queries green-context SMs from stream / current_stream.
+        assert not supports_cluster_allreduce_post_y_norm(
+            dev, 128, 5120, torch.bfloat16, 4, stream=green_120_stream
+        )
+        assert supports_cluster_allreduce_post_y_norm(
+            dev, 120, 5120, torch.bfloat16, 4, stream=green_120_stream
+        )
+        # Driver error gracefully falls back to physical 188 SMs.
+        assert supports_cluster_allreduce_post_y_norm(
+            dev, 128, 5120, torch.bfloat16, 4, stream=error_stream
+        )
+        active_stream["cur"] = green_120_stream
+        assert not supports_cluster_allreduce_post_y_norm(
+            dev, 128, 5120, torch.bfloat16, 4
+        )
+        assert supports_cluster_allreduce_post_y_norm(dev, 120, 5120, torch.bfloat16, 4)
+
+        # 2b. Null stream (0) and offline compile workers never invoke CUDA driver green-ctx queries.
+        driver_queries.clear()
+        assert supports_cluster_allreduce_post_y_norm(
+            dev, 128, 5120, torch.bfloat16, 4, stream=null_stream
+        )
+        assert driver_queries == []
+        monkeypatch.setattr(_b12x_compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", 0)
+        assert supports_cluster_allreduce_post_y_norm(
+            dev, 128, 5120, torch.bfloat16, 4, stream=green_120_stream
+        )
+        assert driver_queries == []
+        monkeypatch.setattr(_b12x_compiler, "_OFFLINE_COMPILE_DEVICE_ORDINAL", None)
+
+        # 3. Compile ONE cached runner while on the 188-SM normal stream (must NOT freeze 188 SMs!).
+        active_stream["cur"] = normal_stream
+        runner = compile_cluster_allreduce_post_y_norm(
+            0, 5120, 4, 0, 1e-20, torch.bfloat16, cluster_size=4, transport="rsag"
+        )
+        # Same cached runner allows M=128 on 188-SM normal stream.
+        runner(16, 32, *make_cpu_call_args(128), shard_packs=128 * 640)
+        assert dispatched[-1] == (1, "rsag", 128)
+
+        # Same cached runner (NO cache_clear!) rejects M=128 on 120-SM green stream and clamps M=48 -> cs=1.
+        with pytest.raises(ValueError, match="<= available SM count"):
+            runner(
+                16,
+                32,
+                *make_cpu_call_args(128),
+                shard_packs=128 * 640,
+                stream=green_120_stream,
+            )
+        runner(
+            16,
+            32,
+            *make_cpu_call_args(48),
+            shard_packs=48 * 640,
+            stream=green_120_stream,
+        )
+        assert dispatched[-1] == (1, "rsag", 48)
+        runner(
+            16,
+            32,
+            *make_cpu_call_args(120),
+            shard_packs=120 * 640,
+            stream=green_120_stream,
+        )
+        assert dispatched[-1] == (1, "rsag", 120)
+
+        # Also works via current stream switch without passing stream explicitly.
+        active_stream["cur"] = green_120_stream
+        with pytest.raises(ValueError, match="<= available SM count"):
+            runner(16, 32, *make_cpu_call_args(128), shard_packs=128 * 640)
+        runner(16, 32, *make_cpu_call_args(48), shard_packs=48 * 640)
+        assert dispatched[-1] == (1, "rsag", 48)
+
+        # Explicit available_sms override on normal stream also enforces co-residency and clamps M=48 -> cs=1.
+        active_stream["cur"] = normal_stream
+        with pytest.raises(ValueError, match="<= available SM count"):
+            runner(
+                16,
+                32,
+                *make_cpu_call_args(128),
+                shard_packs=128 * 640,
+                available_sms=120,
+            )
+        runner(
+            16,
+            32,
+            *make_cpu_call_args(48),
+            shard_packs=48 * 640,
+            available_sms=120,
+        )
+        assert dispatched[-1] == (1, "rsag", 48)
+
+        # Back on 188-SM normal stream, M=128 succeeds again on the same cached runner.
+        runner(16, 32, *make_cpu_call_args(128), shard_packs=128 * 640)
+        assert dispatched[-1] == (1, "rsag", 128)
+    finally:
+        compile_cluster_allreduce_post_y_norm.cache_clear()
+
+
+def test_cluster_allreduce_post_y_norm_live_green_context_sm_guard():
+    """Verify real CUDA Green Context SM queries on SM120 are not frozen by @program_cache."""
+    _sm120_required()
+    if not hasattr(cuda, "cuStreamGetGreenCtx") or not hasattr(
+        cuda, "cuGreenCtxGetDevResource"
+    ):
+        pytest.skip("CUDA Green Context driver API unavailable")
+    device = torch.device("cuda", torch.cuda.current_device())
+    phys_sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    if phys_sms < 136:
+        pytest.skip(
+            f"need >= 136 physical SMs to split a 120-SM green context, got {phys_sms}"
+        )
+
+    from flashinfer.green_ctx import split_device_green_ctx_by_sm_count
+
+    streams, resources = split_device_green_ctx_by_sm_count(device, [120])
+    green_stream = streams[0]
+    green_sms = int(resources[0].sm.smCount)
+    assert 48 <= green_sms < 128
+
+    # Default stream sees full physical SMs (M=128 supported); green stream sees green_sms (< 128).
+    assert supports_cluster_allreduce_post_y_norm(device, 128, 5120, torch.bfloat16, 4)
+    assert not supports_cluster_allreduce_post_y_norm(
+        device, 128, 5120, torch.bfloat16, 4, stream=green_stream
+    )
+    assert supports_cluster_allreduce_post_y_norm(
+        device, green_sms, 5120, torch.bfloat16, 4, stream=green_stream
+    )
+    with torch.cuda.stream(green_stream):
+        assert not supports_cluster_allreduce_post_y_norm(
+            device, 128, 5120, torch.bfloat16, 4
+        )
+        assert supports_cluster_allreduce_post_y_norm(
+            device, green_sms, 5120, torch.bfloat16, 4
+        )
+
+    ordinal = int(device.index or 0)
+    hidden, world_size = 5120, 4
+    # Compile on the default (full-SM) stream, then invoke the SAME cached runner on green_stream.
+    runner_c4 = compile_cluster_allreduce_post_y_norm(
+        ordinal,
+        hidden,
+        world_size,
+        0,
+        1e-20,
+        torch.bfloat16,
+        cluster_size=4,
+        emit_mxfp8=True,
+        has_addend=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        transport="rsag",
+    )
+    runner_c1 = compile_cluster_allreduce_post_y_norm(
+        ordinal,
+        hidden,
+        world_size,
+        0,
+        1e-20,
+        torch.bfloat16,
+        cluster_size=1,
+        emit_mxfp8=True,
+        has_addend=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        transport="rsag",
+    )
+    load_programs(runner_c4)
+    load_programs(runner_c1)
+
+    # M=128 (> green_sms) must be rejected on green_stream even though runner_c4 was cached on 188 SMs.
+    m128_xs, m128_adds, m128_res, m128_pp, m128_pc, m128_in, m128_nw = (
+        _make_mhc_tensors(128, hidden, world_size, torch.bfloat16, device, seed=120128)
+    )
+    m128_out = torch.empty_like(m128_res)
+    m128_y = torch.empty_like(m128_xs[0])
+    with pytest.raises(ValueError, match="<= available SM count"):
+        runner_c4(
+            16,
+            32,
+            m128_xs[0],
+            m128_res,
+            m128_pp,
+            m128_pc,
+            m128_in,
+            m128_nw,
+            m128_out,
+            m128_y,
+            shard_packs=128 * (hidden // 8),
+            input_addend=m128_adds[0],
+            stream=green_stream,
+        )
+    with torch.cuda.stream(green_stream):
+        with pytest.raises(ValueError, match="<= available SM count"):
+            runner_c4(
+                16,
+                32,
+                m128_xs[0],
+                m128_res,
+                m128_pp,
+                m128_pc,
+                m128_in,
+                m128_nw,
+                m128_out,
+                m128_y,
+                shard_packs=128 * (hidden // 8),
+                input_addend=m128_adds[0],
+            )
+
+    # M=48 with explicit cluster_size=4 clamps to cs=1 (48 <= green_sms) and executes bit-exact on green_stream.
+    tokens = 48
+    shard_packs = tokens * (hidden // 8) + 64
+    region_packs = 128
+    peer_xs, peer_addends, residual, prev_post, prev_comb, incoming, norm_weight = (
+        _make_mhc_tensors(
+            tokens, hidden, world_size, torch.bfloat16, device, seed=12048
+        )
+    )
+    ring = _SimulatedLamportRing(
+        world_size=world_size,
+        shard_packs=shard_packs,
+        region_packs=region_packs,
+        device=device,
+    )
+    ar_out = ring.populate_rsag_remote_peers(
+        slot=0,
+        target_rank=0,
+        peer_xs=peer_xs,
+        peer_addends=peer_addends,
+        cluster_size=1,
+    )
+    post_y_runner = compile_cluster_post_y_norm(
+        ordinal,
+        hidden,
+        False,
+        1e-20,
+        torch.bfloat16,
+        cluster_size=1,
+        emit_mxfp8=True,
+    )
+    load_programs(post_y_runner)
+
+    out_fused = torch.empty_like(residual)
+    y_fused = torch.empty_like(peer_xs[0])
+    av_fused = torch.empty((tokens, hidden), dtype=torch.uint8, device=device)
+    as_fused = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=device)
+    torch.cuda.synchronize(device)
+    with observe_programs() as observed:
+        runner_c4(
+            ring.peer_table_address,
+            ring.signal_table_address,
+            peer_xs[0],
+            residual,
+            prev_post,
+            prev_comb,
+            incoming,
+            norm_weight,
+            out_fused,
+            y_fused,
+            shard_packs=shard_packs,
+            payload_ready_region_packs=region_packs,
+            input_addend=peer_addends[0],
+            a_values=av_fused,
+            a_scales=as_fused,
+            stream=green_stream,
+        )
+    green_stream.synchronize()
+    assert observed == set(program_keys(runner_c1))
+
+    out_ref = torch.empty_like(residual)
+    y_ref = torch.empty_like(peer_xs[0])
+    av_ref = torch.empty_like(av_fused)
+    as_ref = torch.empty_like(as_fused)
+    post_y_runner(
+        ar_out,
+        residual,
+        prev_post,
+        prev_comb,
+        incoming,
+        norm_weight,
+        out_ref,
+        y_ref,
+        a_values=av_ref,
+        a_scales=as_ref,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(out_fused.view(torch.uint16), out_ref.view(torch.uint16))
+    assert torch.equal(y_fused.view(torch.uint16), y_ref.view(torch.uint16))
+    assert torch.equal(av_fused, av_ref)
+    assert torch.equal(as_fused, as_ref)
+    assert ring.epoch_and_arrived(0) == (1, 0)
+
+
+def test_cluster_allreduce_post_y_norm_explicit_c4_m48_gpu_clamp():
+    """Verify explicit cluster_size=4 at M=48 executes cs=1 on SM120 GPUs with >=48 SMs."""
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+    if sm_count < 48:
+        pytest.skip(f"device has {sm_count} < 48 SMs; M=48 requires >= 48 SMs")
+    ordinal = int(device.index or 0)
+    tokens, hidden, world_size = 48, 5120, 4
+    shard_packs = tokens * (hidden // 8) + 64
+    region_packs = 128
+
+    peer_xs, peer_addends, residual, prev_post, prev_comb, incoming, norm_weight = (
+        _make_mhc_tensors(
+            tokens, hidden, world_size, torch.bfloat16, device, seed=48192
+        )
+    )
+    ring = _SimulatedLamportRing(
+        world_size=world_size,
+        shard_packs=shard_packs,
+        region_packs=region_packs,
+        device=device,
+    )
+    ar_out = ring.populate_rsag_remote_peers(
+        slot=0,
+        target_rank=0,
+        peer_xs=peer_xs,
+        peer_addends=peer_addends,
+        cluster_size=1,
+    )
+
+    runner_c4 = compile_cluster_allreduce_post_y_norm(
+        ordinal,
+        hidden,
+        world_size,
+        0,
+        1e-20,
+        torch.bfloat16,
+        cluster_size=4,
+        emit_mxfp8=True,
+        has_addend=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        transport="rsag",
+    )
+    runner_c1 = compile_cluster_allreduce_post_y_norm(
+        ordinal,
+        hidden,
+        world_size,
+        0,
+        1e-20,
+        torch.bfloat16,
+        cluster_size=1,
+        emit_mxfp8=True,
+        has_addend=True,
+        device_slot_selection=True,
+        slot_bias=0,
+        transport="rsag",
+    )
+    post_y_runner = compile_cluster_post_y_norm(
+        ordinal,
+        hidden,
+        False,
+        1e-20,
+        torch.bfloat16,
+        cluster_size=1,
+        emit_mxfp8=True,
+    )
+    load_programs(runner_c4)
+    load_programs(runner_c1)
+    load_programs(post_y_runner)
+
+    out_fused = torch.empty_like(residual)
+    y_fused = torch.empty_like(peer_xs[0])
+    av_fused = torch.empty((tokens, hidden), dtype=torch.uint8, device=device)
+    as_fused = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=device)
+    with observe_programs() as observed:
+        runner_c4(
+            ring.peer_table_address,
+            ring.signal_table_address,
+            peer_xs[0],
+            residual,
+            prev_post,
+            prev_comb,
+            incoming,
+            norm_weight,
+            out_fused,
+            y_fused,
+            shard_packs=shard_packs,
+            payload_ready_region_packs=region_packs,
+            input_addend=peer_addends[0],
+            a_values=av_fused,
+            a_scales=as_fused,
+        )
+    torch.cuda.synchronize()
+    assert observed == set(program_keys(runner_c1))
+
+    out_ref = torch.empty_like(residual)
+    y_ref = torch.empty_like(peer_xs[0])
+    av_ref = torch.empty_like(av_fused)
+    as_ref = torch.empty_like(as_fused)
+    post_y_runner(
+        ar_out,
+        residual,
+        prev_post,
+        prev_comb,
+        incoming,
+        norm_weight,
+        out_ref,
+        y_ref,
+        a_values=av_ref,
+        a_scales=as_ref,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_fused.view(torch.uint16), out_ref.view(torch.uint16))
+    assert torch.equal(y_fused.view(torch.uint16), y_ref.view(torch.uint16))
+    assert torch.equal(av_fused, av_ref)
+    assert torch.equal(as_fused, as_ref)
+    assert ring.epoch_and_arrived(0) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "transport_mode"),
+    [(4, "oneshot"), (4, "auto"), (8, "auto")],
+)
 @pytest.mark.parametrize("has_addend", [False, True])
 def test_cluster_allreduce_post_y_norm_adversarial_zero_and_exponents(
-    tokens: int, has_addend: bool
+    tokens: int, transport_mode: str, has_addend: bool
 ):
     """Test +0.0, -0.0, subnormals, extreme finite exponents, and mixed cancellation across oneshot & rsag."""
     _sm120_required()
     device = torch.device("cuda", torch.cuda.current_device())
     ordinal = int(device.index or 0)
     hidden, world_size = 5120, 4
-    transport = cluster_allreduce_transport(tokens, world_size)
+    transport = (
+        cluster_allreduce_transport(tokens, world_size)
+        if transport_mode == "auto"
+        else transport_mode
+    )
 
     # Construct adversarial BF16 bit patterns covering +0.0 (0x0000), -0.0 (0x8000),
     # smallest subnormal (0x0001 / 0x8001), tiny normal (0x0080), cancellation pairs,
@@ -757,10 +1650,16 @@ def test_cluster_allreduce_post_y_norm_adversarial_zero_and_exponents(
         has_addend=has_addend,
         device_slot_selection=True,
         slot_bias=0,
-        transport="auto",
+        transport=transport_mode,
     )
     post_y_runner = compile_cluster_post_y_norm(
-        ordinal, hidden, False, 1e-20, torch.bfloat16, cluster_size=8, emit_mxfp8=True
+        ordinal,
+        hidden,
+        False,
+        1e-20,
+        torch.bfloat16,
+        cluster_size=cluster_allreduce_cluster_size(tokens),
+        emit_mxfp8=True,
     )
     load_programs(fused_runner)
     load_programs(post_y_runner)
@@ -872,7 +1771,7 @@ def test_cluster_allreduce_post_y_norm_adversarial_zero_and_exponents(
     assert torch.all(as_fused[0] == 127)
 
 
-@pytest.mark.parametrize("tokens", [1, 8, 16, 32, 48, 64, 96, 128])
+@pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16, 32, 48, 64, 96, 128])
 def test_cluster_allreduce_post_y_norm_50_iter_zero_alloc_cuda_graph(tokens: int):
     """Verify 50-iteration zero-allocation CUDA-graph replay alternating ping-pong slots."""
     _sm120_required()
@@ -910,7 +1809,7 @@ def test_cluster_allreduce_post_y_norm_50_iter_zero_alloc_cuda_graph(tokens: int
         False,
         1e-20,
         torch.bfloat16,
-        cluster_size=split_lagged_cluster_size(tokens),
+        cluster_size=cluster_allreduce_cluster_size(tokens),
         emit_mxfp8=True,
     )
     load_programs(fused_runner)
@@ -1080,7 +1979,7 @@ def test_cluster_allreduce_post_y_norm_50_iter_zero_alloc_cuda_graph(tokens: int
 
 
 def test_cluster_allreduce_post_y_norm_zero_register_spills():
-    """Verify 0 register spills (LMEM == 0) and launchable max_threads for cs in {8, 4, 1}."""
+    """Verify 0 register spills (LMEM == 0) and launchable max_threads for reachable cs in {4, 2, 1}."""
     _sm120_required()
     import glob
     import re
@@ -1096,9 +1995,10 @@ def test_cluster_allreduce_post_y_norm_zero_register_spills():
     )
     for hidden in (4096, 5120, 7168):
         for cs, transport in (
-            (8, "oneshot"),
-            (8, "rsag"),
+            (4, "oneshot"),
             (4, "rsag"),
+            (2, "oneshot"),
+            (2, "rsag"),
             (1, "rsag"),
             (1, "oneshot"),
         ):
@@ -1170,7 +2070,14 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _multi_gpu_worker(rank: int, world_size: int, port: int, hidden: int, tokens: int):
+def _multi_gpu_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    hidden: int,
+    tokens: int,
+    cluster_size: int | None = None,
+):
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group(
@@ -1189,7 +2096,7 @@ def _multi_gpu_worker(rank: int, world_size: int, port: int, hidden: int, tokens
             max_input_bytes=max_bytes,
             max_size=max_bytes,
         )
-        channel_id = f"fused-mhc:{hidden}:{tokens}"
+        channel_id = f"fused-mhc:{hidden}:{tokens}:{cluster_size}"
         pool.prepare_channels((channel_id,))
 
         # Replicate shared mHC state across ranks; per-rank x and input_addend differ.
@@ -1236,6 +2143,7 @@ def _multi_gpu_worker(rank: int, world_size: int, port: int, hidden: int, tokens
             rank,
             1e-20,
             torch.bfloat16,
+            cluster_size=cluster_size,
             emit_mxfp8=True,
             has_addend=True,
             device_slot_selection=True,
@@ -1248,7 +2156,7 @@ def _multi_gpu_worker(rank: int, world_size: int, port: int, hidden: int, tokens
             False,
             1e-20,
             torch.bfloat16,
-            cluster_size=split_lagged_cluster_size(tokens),
+            cluster_size=cluster_allreduce_cluster_size(tokens),
             emit_mxfp8=True,
         )
         load_programs(fused_runner)
@@ -1324,7 +2232,7 @@ def _multi_gpu_worker(rank: int, world_size: int, port: int, hidden: int, tokens
     reason="set B12X_RUN_PCIE_ONESHOT_TEST=1 on a multi-GPU SM120 host to run live multi-rank PCIe test",
 )
 @pytest.mark.parametrize("hidden", [4096, 5120])
-@pytest.mark.parametrize("tokens", [1, 4, 8, 16, 24, 64, 128])
+@pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16, 24, 48, 64, 128])
 def test_cluster_allreduce_post_y_norm_live_multi_gpu(hidden: int, tokens: int):
     _sm120_required()
     world_size = torch.cuda.device_count()
@@ -1334,6 +2242,25 @@ def test_cluster_allreduce_post_y_norm_live_multi_gpu(hidden: int, tokens: int):
     mp.spawn(
         _multi_gpu_worker,
         args=(world_size, port, hidden, tokens),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+@pytest.mark.skipif(
+    os.getenv("B12X_RUN_PCIE_ONESHOT_TEST") != "1",
+    reason="set B12X_RUN_PCIE_ONESHOT_TEST=1 on a multi-GPU SM120 host to run live multi-rank PCIe test",
+)
+def test_cluster_allreduce_post_y_norm_live_multi_gpu_c4_m48_clamp():
+    """Verify unmodified cluster_size=4 caller at M=48 clamps to cs=1 live across 4 GPUs (B6_W8)."""
+    _sm120_required()
+    world_size = torch.cuda.device_count()
+    if world_size not in (2, 4, 8):
+        pytest.skip(f"requires 2, 4, or 8 GPUs, found {world_size}")
+    port = _free_port()
+    mp.spawn(
+        _multi_gpu_worker,
+        args=(world_size, port, 5120, 48, 4),
         nprocs=world_size,
         join=True,
     )

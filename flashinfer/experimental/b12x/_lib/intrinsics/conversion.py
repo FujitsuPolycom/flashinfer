@@ -706,6 +706,34 @@ def pack_f32x2_to_f16x2(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
     )
 
 
+@dsl_user_op
+def pack_f32x2_to_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
+    """Pack two f32 values into one bf16x2 u32 without saturation."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Float32(lo).ir_value(loc=loc, ip=ip),
+                Float32(hi).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .b16 blo, bhi;
+                cvt.rn.bf16.f32 blo, $1;
+                cvt.rn.bf16.f32 bhi, $2;
+                mov.b32 $0, {blo, bhi};
+            }
+            """,
+            "=r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 # =============================================================================
 # UE8M0 Intrinsics (for MXFP4)
 # =============================================================================

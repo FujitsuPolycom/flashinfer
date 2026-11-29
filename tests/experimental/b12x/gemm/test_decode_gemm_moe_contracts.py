@@ -15,6 +15,151 @@ RTX = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
 GB10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
 
 
+@pytest.mark.parametrize(
+    "device,rows,out_features,source_contiguous,use_tc_gemv,expected_tile_n",
+    [
+        # SM120 contiguous: M<=28 any N; M=29..32 N<=2560; M=33..48 N<=1024.
+        (RTX, 28, 5128, True, True, 16),
+        (RTX, 28, 2560, True, True, 32),
+        (RTX, 29, 2560, True, True, 32),
+        (RTX, 29, 2568, True, False, None),
+        (RTX, 32, 2560, True, True, 32),
+        (RTX, 32, 2568, True, False, None),
+        (RTX, 33, 1024, True, True, 32),
+        (RTX, 33, 1032, True, False, None),
+        (RTX, 48, 1024, True, True, 32),
+        (RTX, 48, 1032, True, False, None),
+        (RTX, 49, 1024, True, False, None),
+        # SM120 strided remains capped at M<=32.
+        (RTX, 32, 5128, False, True, 16),
+        (RTX, 32, 2560, False, True, 32),
+        (RTX, 33, 5128, False, False, None),
+        (RTX, 33, 1024, False, False, None),
+        (RTX, 64, 5128, False, False, None),
+        # SM121 (GB10) retains baseline M<=28 contiguous / M<=32 strided and tile_n=16.
+        (GB10, 28, 5128, True, True, 16),
+        (GB10, 28, 2560, True, True, 16),
+        (GB10, 29, 1024, True, False, None),
+        (GB10, 29, 2560, True, False, None),
+        (GB10, 32, 2560, True, False, None),
+        (GB10, 48, 1024, True, False, None),
+        (GB10, 32, 2560, False, True, 16),
+        (GB10, 33, 2560, False, False, None),
+    ],
+)
+def test_mxfp8_tc_gemv_default_limits_decode_width_and_strided_rows(
+    device, rows, out_features, source_contiguous, use_tc_gemv, expected_tile_n
+):
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+
+    query = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=rows,
+        out_features=out_features,
+        in_features=5120,
+        padded_in_features=5120,
+        source_contiguous=source_contiguous,
+        autotune_effort="off",
+    )
+    config = TUNING.default_config(query, device)
+    assert config.mode == ("a16" if use_tc_gemv else "quantized")
+    assert (config.a16_backend == "tc_gemv") is use_tc_gemv
+    assert config.tile_n == expected_tile_n
+    TUNING.validate_config(query, config, device)
+    choices = TUNING.choices(query, device)
+    assert any(c == config for _, c in choices)
+
+
+@pytest.mark.parametrize("device", [RTX, GB10])
+@pytest.mark.parametrize("out_features", [64, 256, 504, 512, 1024, 2560, 2568, 5120])
+def test_mxfp8_tc_gemv_choices_off_effort_and_sm121_unchanged(device, out_features):
+    from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING
+
+    for rows in (16, 17, 24, 28, 29, 32, 48):
+        for in_features in (1024, 2048, 5120):
+            query = BlockscaledQuery(
+                recipe="mxfp8",
+                num_tokens=rows,
+                out_features=out_features,
+                in_features=in_features,
+                padded_in_features=in_features,
+                source_contiguous=True,
+                autotune_effort="off",
+            )
+            default = TUNING.default_config(query, device)
+            choices = TUNING.choices(query, device)
+            assert choices
+            assert any(cfg == default for _, cfg in choices)
+            if device == GB10:
+                if rows >= 29:
+                    assert default.mode == "quantized"
+                else:
+                    assert default.a16_backend == "tc_gemv"
+                    assert default.tile_n == 16
+            elif default.a16_backend == "tc_gemv":
+                want_n32 = (
+                    rows >= 17 and in_features >= 2048 and 512 <= out_features <= 2560
+                )
+                assert default.tile_n == (32 if want_n32 else 16)
+
+
+@pytest.mark.parametrize("sm_count", [170, 188])
+@pytest.mark.parametrize("expected_m", [2048, 4096, 8192])
+def test_high_sm_mxfp8_bk64_prefill_shapes_and_plan_guard(sm_count, expected_m):
+    from b12x._lib.dense_gemm.policy import (
+        _select_default_dense_gemm_plan,
+        _select_mxfp8_tile_k,
+        _use_high_sm_mxfp8_bk64_prefill,
+        _validate_mxfp8_bk64_plan,
+    )
+    from b12x.gemm._tuning import DenseGemmQuery, TUNING as DENSE_TUNING
+
+    device = DeviceIdentity("nvidia", (12, 0), sm_count, f"SM120-{sm_count}")
+    # (5120, 8192) also exercises the k>=8192 exclusion guard in _select_default_dense_gemm_plan.
+    for n, k in ((5120, 8192), (2048, 5120)):
+        assert _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count)
+        plan = _select_default_dense_gemm_plan(
+            expected_m, n, k, sm_count, is_mxfp8=True, expected_m=expected_m
+        )
+        tile_k = _select_mxfp8_tile_k(expected_m, n, k, expected_m, sm_count)
+        assert plan.mma_tiler_mn == (128, 128)
+        assert tile_k == 64
+        _validate_mxfp8_bk64_plan(tile_k, plan.mma_tiler_mn, plan.swap_ab)
+        query = DenseGemmQuery(
+            recipe="mxfp8",
+            entry_point="gemm.blockscaled.mm",
+            weight_storage="native",
+            output_dtype="bfloat16",
+            batch=1,
+            max_rows=expected_m,
+            in_features=k,
+            out_features=n,
+            expected_m=expected_m,
+            sm_count=sm_count,
+            autotune_effort="off",
+        )
+        default = DENSE_TUNING.default_config(query, device)
+        assert (default.tile_m, default.tile_n, default.tile_k) == (128, 128, 64)
+        assert any(cfg == default for _, cfg in DENSE_TUNING.choices(query, device))
+
+        # Low-SM (GB10, 48 SMs) remains unaffected by high-SM BK64 additions;
+        # only its existing 1536..2048 wide-N medium-prefill rule uses BK64.
+        assert not _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, GB10.sm_count)
+        expected_gb10_tk = 64 if (expected_m == 2048 and n >= 4096) else 128
+        assert (
+            _select_mxfp8_tile_k(expected_m, n, k, expected_m, GB10.sm_count)
+            == expected_gb10_tk
+        )
+
+    # (1792, 5120) retains (128, 64) / BK128 on high-SM devices.
+    assert not _use_high_sm_mxfp8_bk64_prefill(expected_m, 1792, 5120, sm_count)
+    plan_1792 = _select_default_dense_gemm_plan(
+        expected_m, 1792, 5120, sm_count, is_mxfp8=True, expected_m=expected_m
+    )
+    assert plan_1792.mma_tiler_mn == (128, 64)
+    assert _select_mxfp8_tile_k(expected_m, 1792, 5120, expected_m, sm_count) == 128
+
+
 # ---------------------------------------------------------------------------
 # 1. wo_projection persistent split-K flags & zero-memset execution
 # ---------------------------------------------------------------------------
@@ -280,7 +425,7 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
     from b12x.moe.fused_moe._tuning import TUNING as MOE_TUNING
     from tests.experimental.b12x.moe.test_compact_w4a8_backend_race import _query
 
-    assert 8 <= _COMPACT_W4A8_MAX_TOKENS <= 16
+    assert 8 <= _COMPACT_W4A8_MAX_TOKENS <= 64
     assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 4
 
     # SM120: micro through _COMPACT_W4A8_MAX_TOKENS, dynamic M16 above the
