@@ -31,8 +31,10 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
-    sm120_dsmem_occupancy_ok,
-    sm120_dsmem_split_enabled,
+    dsmem_partials_smem_bytes,
+    sm120_dsmem_auto_enabled,
+    sm120_dsmem_cluster_feasible,
+    validate_launcher_dsmem_cluster,
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
@@ -582,7 +584,9 @@ def _compile_dual_tc_projection_cached(
 
     def run(x, w_a, w_b, out_a, out_b, *, scratch=None, flags=None):
         if split_k > 1 and not use_dsmem and (scratch is None or flags is None):
-            raise ValueError("split_k > 1 without DSMEM requires scratch and flags buffers")
+            raise ValueError(
+                "split_k > 1 without DSMEM requires scratch and flags buffers"
+            )
         sc_ptr = (
             make_ptr(
                 Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
@@ -642,7 +646,45 @@ def _compile_dual_tc_projection_cached(
                 ),
             )
 
+    run.use_dsmem = use_dsmem
     return attach_programs(run, raw)
+
+
+def _dual_tc_warps(k: int, split_k: int) -> int:
+    if int(k) <= 0 or int(k) % 64 != 0 or int(split_k) <= 0:
+        return 1
+    chunks = int(k) // 64
+    if chunks % int(split_k) != 0:
+        return 1
+    chunks_per_split = chunks // int(split_k)
+    w = min(8, chunks_per_split)
+    while w > 1 and chunks_per_split % w:
+        w -= 1
+    return w
+
+
+def _dual_tc_auto_dsmem(
+    ordinal: int,
+    max_rows: int,
+    split_k: int,
+    n_a: int,
+    n_b: int,
+    k: int,
+) -> bool:
+    warps = _dual_tc_warps(k, split_k)
+    max_m_tiles = (int(max_rows) + 7) // 8
+    total_blocks = (int(n_a) + 15) // 16 + (int(n_b) + 15) // 16
+    return sm120_dsmem_auto_enabled(
+        ordinal,
+        n_blocks=total_blocks,
+        split_k=split_k,
+        warps=warps,
+        max_rows=max_rows,
+        n_tiles=1,
+        estimated_regs_per_thread=44 + 10 * max_m_tiles,
+        max_rows_for_split4=8,
+        env_var="B12X_TC_GEMV_DSMEM_SPLIT",
+    )
 
 
 def compile_dual_tc_projection(
@@ -661,19 +703,40 @@ def compile_dual_tc_projection(
         if use_pdl is None
         else bool(use_pdl)
     )
-    total_blocks = (int(n_a) + 15) // 16 + (int(n_b) + 15) // 16
-    resolved_dsmem = (
-        (int(split_k) == 2 or (int(split_k) == 4 and int(max_rows) <= 8))
-        and sm120_dsmem_split_enabled(
-            ordinal, num_splits=split_k, env_var="B12X_TC_GEMV_DSMEM_SPLIT"
-        )
-        and sm120_dsmem_occupancy_ok(ordinal, total_blocks, split_k)
-        if use_dsmem is None
-        else bool(use_dsmem)
-    )
-    return _compile_dual_tc_projection_cached(
+    auto_dsmem = use_dsmem is None
+    if auto_dsmem:
+        resolved_dsmem = _dual_tc_auto_dsmem(ordinal, max_rows, split_k, n_a, n_b, k)
+    else:
+        resolved_dsmem = bool(use_dsmem)
+        if resolved_dsmem and not sm120_dsmem_cluster_feasible(
+            ordinal, num_splits=split_k
+        ):
+            raise ValueError(
+                f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+            )
+    launcher = _compile_dual_tc_projection_cached(
         ordinal, max_rows, split_k, n_a, n_b, k, resolved_pdl, resolved_dsmem
     )
+    if resolved_dsmem:
+        warps = _dual_tc_warps(k, split_k)
+        total_blocks = (int(n_a) + 15) // 16 + (int(n_b) + 15) // 16
+        if not validate_launcher_dsmem_cluster(
+            launcher,
+            grid_x=total_blocks,
+            cluster_size=split_k,
+            threads_per_block=warps * _LANES,
+            dynamic_smem_bytes=dsmem_partials_smem_bytes(warps, max_rows, 1),
+            require_single_wave=auto_dsmem,
+            ordinal=ordinal,
+        ):
+            if auto_dsmem:
+                return _compile_dual_tc_projection_cached(
+                    ordinal, max_rows, split_k, n_a, n_b, k, resolved_pdl, False
+                )
+            raise RuntimeError(
+                f"Compiled DualBf16TCGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
+            )
+    return launcher
 
 
 compile_dual_tc_projection.cache_clear = _compile_dual_tc_projection_cached.cache_clear

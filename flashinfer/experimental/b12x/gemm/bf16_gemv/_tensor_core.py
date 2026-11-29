@@ -35,8 +35,10 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
-    sm120_dsmem_occupancy_ok,
-    sm120_dsmem_split_enabled,
+    dsmem_partials_smem_bytes,
+    sm120_dsmem_auto_enabled,
+    sm120_dsmem_cluster_feasible,
+    validate_launcher_dsmem_cluster,
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
@@ -659,9 +661,7 @@ def _compile_tc_projection_cached(
         fl_ptr = (
             make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
             if flags is not None
-            else make_ptr(
-                Uint32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            )
+            else make_ptr(Uint32, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
         )
         with torch.cuda.device(ordinal):
             run_compiled(
@@ -692,7 +692,45 @@ def _compile_tc_projection_cached(
                 ),
             )
 
+    run.use_dsmem = use_dsmem
     return attach_programs(run, raw)
+
+
+def _tc_warps(k: int, split_k: int) -> int:
+    if int(k) <= 0 or int(k) % TC_K_MULTIPLE != 0 or int(split_k) <= 0:
+        return 1
+    chunk_k = tc_chunk_k(k)
+    chunks = int(k) // chunk_k
+    if chunks % int(split_k) != 0:
+        return 1
+    chunks_per_split = chunks // int(split_k)
+    w = min(TC_MAX_WARPS, chunks_per_split)
+    while w > 1 and chunks_per_split % w:
+        w -= 1
+    return w
+
+
+def tc_gemv_auto_dsmem(
+    ordinal: int,
+    max_rows: int,
+    split_k: int,
+    n: int,
+    k: int,
+) -> bool:
+    warps = _tc_warps(k, split_k)
+    max_m_tiles = (int(max_rows) + 7) // 8
+    n_blocks = (int(n) + 15) // 16
+    return sm120_dsmem_auto_enabled(
+        ordinal,
+        n_blocks=n_blocks,
+        split_k=split_k,
+        warps=warps,
+        max_rows=max_rows,
+        n_tiles=1,
+        estimated_regs_per_thread=44 + 10 * max_m_tiles,
+        max_rows_for_split4=8,
+        env_var="B12X_TC_GEMV_DSMEM_SPLIT",
+    )
 
 
 def compile_tc_projection(
@@ -711,19 +749,40 @@ def compile_tc_projection(
         if use_pdl is None
         else bool(use_pdl)
     )
-    n_blocks = (int(n) + 15) // 16
-    resolved_dsmem = (
-        (int(split_k) == 2 or (int(split_k) == 4 and int(max_rows) <= 8))
-        and sm120_dsmem_split_enabled(
-            ordinal, num_splits=split_k, env_var="B12X_TC_GEMV_DSMEM_SPLIT"
-        )
-        and sm120_dsmem_occupancy_ok(ordinal, n_blocks, split_k)
-        if use_dsmem is None
-        else bool(use_dsmem)
-    )
-    return _compile_tc_projection_cached(
+    auto_dsmem = use_dsmem is None
+    if auto_dsmem:
+        resolved_dsmem = tc_gemv_auto_dsmem(ordinal, max_rows, split_k, n, k)
+    else:
+        resolved_dsmem = bool(use_dsmem)
+        if resolved_dsmem and not sm120_dsmem_cluster_feasible(
+            ordinal, num_splits=split_k
+        ):
+            raise ValueError(
+                f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+            )
+    launcher = _compile_tc_projection_cached(
         ordinal, max_rows, split_k, n, k, output_dtype, resolved_pdl, resolved_dsmem
     )
+    if resolved_dsmem:
+        warps = _tc_warps(k, split_k)
+        n_blocks = (int(n) + 15) // 16
+        if not validate_launcher_dsmem_cluster(
+            launcher,
+            grid_x=n_blocks,
+            cluster_size=split_k,
+            threads_per_block=warps * _LANES,
+            dynamic_smem_bytes=dsmem_partials_smem_bytes(warps, max_rows, 1),
+            require_single_wave=auto_dsmem,
+            ordinal=ordinal,
+        ):
+            if auto_dsmem:
+                return _compile_tc_projection_cached(
+                    ordinal, max_rows, split_k, n, k, output_dtype, resolved_pdl, False
+                )
+            raise RuntimeError(
+                f"Compiled TensorCoreGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
+            )
+    return launcher
 
 
 compile_tc_projection.cache_clear = _compile_tc_projection_cached.cache_clear

@@ -36,8 +36,10 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import cuda_stream_from_int_or_current, current_cuda_stream
 from b12x._lib.utils.dsmem import (
     SM120_DSMEM_CLUSTER_SIZES,
-    sm120_dsmem_occupancy_ok,
-    sm120_dsmem_split_enabled,
+    dsmem_partials_smem_bytes,
+    sm120_dsmem_auto_enabled,
+    sm120_dsmem_cluster_feasible,
+    validate_launcher_dsmem_cluster,
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
@@ -1095,7 +1097,9 @@ def _compile_mxfp8_tc_gemv_cached(
 
     def run(source, values, scale_bytes, output, scratch, flags, stream):
         if split_k > 1 and not use_dsmem and (scratch is None or flags is None):
-            raise ValueError("split_k > 1 without DSMEM requires scratch and flags buffers")
+            raise ValueError(
+                "split_k > 1 without DSMEM requires scratch and flags buffers"
+            )
         sc_ptr = (
             make_ptr(
                 Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
@@ -1144,6 +1148,7 @@ def _compile_mxfp8_tc_gemv_cached(
             ),
         )
 
+    run.use_dsmem = use_dsmem
     return attach_programs(run, raw)
 
 
@@ -1152,13 +1157,32 @@ def _mxfp8_tc_gemv_auto_dsmem(
     n: int,
     split_k: int,
     n_per_cta: int,
+    max_rows: int = 8,
+    warps: int = 4,
+    in_features: int | None = None,
+    padded_k: int | None = None,
 ) -> bool:
-    if not sm120_dsmem_split_enabled(
-        ordinal, num_splits=split_k, env_var="B12X_TC_GEMV_DSMEM_SPLIT"
-    ):
-        return False
-    n_blocks = (int(n) + int(n_per_cta) - 1) // int(n_per_cta)
-    return sm120_dsmem_occupancy_ok(ordinal, n_blocks, split_k)
+    n_per_cta = int(n_per_cta)
+    n_tiles = max(1, n_per_cta // 16)
+    n_blocks = (int(n) + n_per_cta - 1) // n_per_cta
+    if in_features is not None and padded_k is not None:
+        active_k = mxfp8_tc_gemv_active_k(in_features, padded_k)
+        eff_warps = effective_mxfp8_tc_gemv_warps(active_k, split_k, warps)
+    else:
+        eff_warps = max(1, int(warps))
+    max_m_tiles = (int(max_rows) + 7) // 8
+    est_regs = (48 + 14 * max_m_tiles) if n_tiles == 1 else (64 + 24 * max_m_tiles)
+    return sm120_dsmem_auto_enabled(
+        ordinal,
+        n_blocks=n_blocks,
+        split_k=split_k,
+        warps=eff_warps,
+        max_rows=max_rows,
+        n_tiles=n_tiles,
+        estimated_regs_per_thread=est_regs,
+        max_rows_for_split4=None,
+        env_var="B12X_TC_GEMV_DSMEM_SPLIT",
+    )
 
 
 def compile_mxfp8_tc_gemv(
@@ -1179,12 +1203,27 @@ def compile_mxfp8_tc_gemv(
         if use_pdl is None
         else bool(use_pdl)
     )
-    resolved_dsmem = (
-        _mxfp8_tc_gemv_auto_dsmem(ordinal, n, split_k, n_per_cta)
-        if use_dsmem is None
-        else bool(use_dsmem)
-    )
-    return _compile_mxfp8_tc_gemv_cached(
+    auto_dsmem = use_dsmem is None
+    if auto_dsmem:
+        resolved_dsmem = _mxfp8_tc_gemv_auto_dsmem(
+            ordinal,
+            n,
+            split_k,
+            n_per_cta,
+            max_rows=max_rows,
+            warps=warps,
+            in_features=in_features,
+            padded_k=padded_k,
+        )
+    else:
+        resolved_dsmem = bool(use_dsmem)
+        if resolved_dsmem and not sm120_dsmem_cluster_feasible(
+            ordinal, num_splits=split_k
+        ):
+            raise ValueError(
+                f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+            )
+    launcher = _compile_mxfp8_tc_gemv_cached(
         ordinal,
         n,
         in_features,
@@ -1196,6 +1235,37 @@ def compile_mxfp8_tc_gemv(
         resolved_pdl,
         resolved_dsmem,
     )
+    if resolved_dsmem:
+        active_k = mxfp8_tc_gemv_active_k(in_features, padded_k)
+        eff_warps = effective_mxfp8_tc_gemv_warps(active_k, split_k, warps)
+        n_blocks = (int(n) + int(n_per_cta) - 1) // int(n_per_cta)
+        n_tiles = int(n_per_cta) // 16
+        if not validate_launcher_dsmem_cluster(
+            launcher,
+            grid_x=n_blocks,
+            cluster_size=split_k,
+            threads_per_block=eff_warps * _LANES,
+            dynamic_smem_bytes=dsmem_partials_smem_bytes(eff_warps, max_rows, n_tiles),
+            require_single_wave=auto_dsmem,
+            ordinal=ordinal,
+        ):
+            if auto_dsmem:
+                return _compile_mxfp8_tc_gemv_cached(
+                    ordinal,
+                    n,
+                    in_features,
+                    padded_k,
+                    max_rows,
+                    split_k,
+                    warps,
+                    n_per_cta,
+                    resolved_pdl,
+                    False,
+                )
+            raise RuntimeError(
+                f"Compiled MXFP8MultiRowTCGemvKernel cannot launch cluster_size={split_k} on device {ordinal}"
+            )
+    return launcher
 
 
 compile_mxfp8_tc_gemv.cache_clear = _compile_mxfp8_tc_gemv_cached.cache_clear
@@ -1331,6 +1401,7 @@ def _compile_mxfp8_tc_gemv_rope_cached(
             ),
         )
 
+    run.use_dsmem = use_dsmem
     return attach_programs(run, raw)
 
 
@@ -1354,12 +1425,27 @@ def compile_mxfp8_tc_gemv_rope(
         if use_pdl is None
         else bool(use_pdl)
     )
-    resolved_dsmem = (
-        _mxfp8_tc_gemv_auto_dsmem(ordinal, n, split_k, n_per_cta)
-        if use_dsmem is None
-        else bool(use_dsmem)
-    )
-    return _compile_mxfp8_tc_gemv_rope_cached(
+    auto_dsmem = use_dsmem is None
+    if auto_dsmem:
+        resolved_dsmem = _mxfp8_tc_gemv_auto_dsmem(
+            ordinal,
+            n,
+            split_k,
+            n_per_cta,
+            max_rows=max_rows,
+            warps=warps,
+            in_features=in_features,
+            padded_k=padded_k,
+        )
+    else:
+        resolved_dsmem = bool(use_dsmem)
+        if resolved_dsmem and not sm120_dsmem_cluster_feasible(
+            ordinal, num_splits=split_k
+        ):
+            raise ValueError(
+                f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
+            )
+    launcher = _compile_mxfp8_tc_gemv_rope_cached(
         ordinal,
         n,
         in_features,
@@ -1373,6 +1459,39 @@ def compile_mxfp8_tc_gemv_rope(
         resolved_pdl,
         resolved_dsmem,
     )
+    if resolved_dsmem:
+        active_k = mxfp8_tc_gemv_active_k(in_features, padded_k)
+        eff_warps = effective_mxfp8_tc_gemv_warps(active_k, split_k, warps)
+        n_blocks = (int(n) + int(n_per_cta) - 1) // int(n_per_cta)
+        n_tiles = int(n_per_cta) // 16
+        if not validate_launcher_dsmem_cluster(
+            launcher,
+            grid_x=n_blocks,
+            cluster_size=split_k,
+            threads_per_block=eff_warps * _LANES,
+            dynamic_smem_bytes=dsmem_partials_smem_bytes(eff_warps, max_rows, n_tiles),
+            require_single_wave=auto_dsmem,
+            ordinal=ordinal,
+        ):
+            if auto_dsmem:
+                return _compile_mxfp8_tc_gemv_rope_cached(
+                    ordinal,
+                    n,
+                    in_features,
+                    padded_k,
+                    max_rows,
+                    split_k,
+                    warps,
+                    n_per_cta,
+                    head_dim,
+                    rope_dim,
+                    resolved_pdl,
+                    False,
+                )
+            raise RuntimeError(
+                f"Compiled MXFP8MultiRowTCGemvKernel (rope) cannot launch cluster_size={split_k} on device {ordinal}"
+            )
+    return launcher
 
 
 compile_mxfp8_tc_gemv_rope.cache_clear = _compile_mxfp8_tc_gemv_rope_cached.cache_clear
