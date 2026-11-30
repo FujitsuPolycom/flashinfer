@@ -119,6 +119,16 @@ def resolve_fused_mxfp4_kwargs(query, config, device):
         mxfp4_score_passes=fused.mxfp4_score_passes,
         mxfp4_coop_residency=fused.mxfp4_coop_residency,
         mxfp4_compact_shared=fused.mxfp4_compact_shared,
+        mxfp4_dynamic_cta_balance=(
+            getattr(device.identity, "compute_capability", None) == (12, 0)
+            and not serial
+            and fused.ctas_per_row > 1
+            and (width + 511) // 512 > 2 * fused.ctas_per_row
+            and 2 <= query.max_q_rows <= 32
+            and width <= (1 << 30)
+            and fused.mxfp4_merge_bits == 8
+            and fused.mxfp4_partition_count == 1
+        ),
     )
 
 
@@ -202,6 +212,19 @@ def _multiquery_dense_spec(query, config, device):
     return (q_tile, ctas)
 
 
+def _multiquery_dense_coop(query, device, mq_dense) -> bool:
+    """Enable SM120 resident cooperative merge + dynamic CTA balancing."""
+    if mq_dense is None:
+        return False
+    if getattr(device.identity, "compute_capability", None) != (12, 0):
+        return False
+    q_tile, ctas = mq_dense
+    if ctas <= 1 or q_tile > 4:
+        return False
+    num_groups = (query.max_q_rows + q_tile - 1) // q_tile
+    return 1 <= num_groups <= 32 and num_groups * ctas <= device.identity.sm_count
+
+
 def _multiquery_hierarchical_spec(query, config, device):
     """Return ``(q_tile, ctas, max_blocks)`` for direct multi-query Layer-20 path."""
     if not query.candidate_topk_blocks or query.max_q_rows < 2:
@@ -269,11 +292,12 @@ def workspace_layout(caps, query, config, device):
         if mq_dense is not None:
             from .mxfp4 import multiquery_scratch_shapes
 
-            _, ctas = mq_dense
+            q_tile, ctas = mq_dense
+            mq_coop = _multiquery_dense_coop(query, device, mq_dense)
             shapes = {
                 name: (shape, dtype)
                 for name, (dtype, shape) in multiquery_scratch_shapes(
-                    rows, ctas
+                    rows, ctas, cooperative_merge=mq_coop, q_tile=q_tile
                 ).items()
             }
         else:
@@ -462,7 +486,7 @@ def _request_meta_args(values):
     return values["cache_lengths"], Int32(0), Int32(page_table.shape[0])
 
 
-def _multiquery_dense_arguments(values, views, width, ctas):
+def _multiquery_dense_arguments(values, views, width, ctas, *, cooperative_merge=False):
     from .mxfp4 import _ptr
 
     rows = values["q_mxfp4"].shape[0]
@@ -514,7 +538,7 @@ def _multiquery_dense_arguments(values, views, width, ctas):
         num_requests,
     )
     merge = None
-    if ctas > 1:
+    if ctas > 1 and not cooperative_merge:
         merge = (*local[8:13], Int32(rows))
     return local, merge
 
@@ -586,10 +610,16 @@ def _multiquery_hierarchical_arguments(values, views, width, ctas):
     return local, merge_expand
 
 
-def _compile_multiquery_dense(query, q_tile, ctas, facts):
+def _compile_multiquery_dense(query, q_tile, ctas, facts, *, cooperative_merge=False):
     from .mxfp4 import MultiQueryFusedMXFP4
 
-    obj = MultiQueryFusedMXFP4(query.num_q_heads, query.page_size, ctas, q_tile)
+    obj = MultiQueryFusedMXFP4(
+        query.num_q_heads,
+        query.page_size,
+        ctas,
+        q_tile,
+        cooperative_merge=cooperative_merge,
+    )
     dtypes = (
         Uint8,
         Uint8,
@@ -609,7 +639,11 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
     pointers = tuple(
         make_ptr(d, 256, cute.AddressSpace.gmem, assumed_align=1) for d in dtypes
     )
-    spec_key = (query.num_q_heads, query.page_size, ctas, q_tile)
+    spec_key = (
+        (query.num_q_heads, query.page_size, ctas, q_tile, "coop_v4")
+        if cooperative_merge
+        else (query.num_q_heads, query.page_size, ctas, q_tile)
+    )
     local = b12x_compile(
         obj.local,
         *pointers,
@@ -623,11 +657,13 @@ def _compile_multiquery_dense(query, q_tile, ctas, facts):
         Int32(1),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_multiquery_local", 7, spec_key
+            "attention.indexer.mxfp4_multiquery_local",
+            9 if cooperative_merge else 7,
+            spec_key,
         ),
     )
     merge = None
-    if ctas > 1:
+    if ctas > 1 and not cooperative_merge:
         merge = b12x_compile(
             obj.merge,
             *pointers[8:13],
@@ -777,6 +813,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     )
     kwargs = resolve_fused_mxfp4_kwargs(query, config, detected)
     mq_dense = _multiquery_dense_spec(query, config, detected)
+    mq_coop = _multiquery_dense_coop(query, detected, mq_dense)
     mq_hier = _multiquery_hierarchical_spec(query, config, detected)
     facts = FrozenMapping(
         {
@@ -784,6 +821,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             "max_rows": query.max_q_rows,
             "hierarchical": bool(query.candidate_topk_blocks),
             "multiquery_dense": mq_dense,
+            "multiquery_dense_coop": mq_coop,
             "multiquery_hierarchical": mq_hier,
         }
     )
@@ -800,7 +838,39 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                 sort = _compile("sort", (2048, True), ordinal)
         elif mq_dense is not None:
             q_tile, ctas = mq_dense
-            local, merge = _compile_multiquery_dense(query, q_tile, ctas, facts)
+            local, merge = _compile_multiquery_dense(
+                query, q_tile, ctas, facts, cooperative_merge=mq_coop
+            )
+            if mq_coop:
+                from .kernel import _to_kernel_tensor
+                from .mxfp4 import (
+                    _MQ_COOP_STATE_WORDS,
+                    _MQ_STATE_ARRIVAL,
+                    _MQ_STATE_COARSE1,
+                )
+
+                state_dummy = torch.empty(
+                    (query.max_q_rows * _MQ_COOP_STATE_WORDS,),
+                    dtype=torch.int32,
+                    device=caps.device,
+                )
+                reset = b12x_compile(
+                    _FusedStateReset(
+                        query.max_q_rows,
+                        _MQ_COOP_STATE_WORDS,
+                        _MQ_STATE_COARSE1,
+                        _MQ_STATE_ARRIVAL,
+                        contiguous=False,
+                    ),
+                    _to_kernel_tensor(state_dummy, Int32, assumed_align=16),
+                    Int32(query.max_q_rows),
+                    current_cuda_stream(),
+                    compile_spec=KernelCompileSpec.from_key(
+                        "attention.indexer.mxfp4_state_reset",
+                        7,
+                        (query.max_q_rows, _MQ_COOP_STATE_WORDS),
+                    ),
+                )
         else:
             from .kernel import _to_kernel_tensor
 
@@ -885,6 +955,7 @@ class FusedMXFP4Binding:
     sort_tensors: tuple | None
     output_indices: torch.Tensor
     owners: tuple
+    reset_state: object = None
 
 
 class MXFP4PreparedState:
@@ -895,6 +966,9 @@ class MXFP4PreparedState:
         self.layout = workspace_layout(caps, query, config, device)
         self.programs = programs
         self.multiquery_dense = _multiquery_dense_spec(query, config, device)
+        self.multiquery_dense_coop = _multiquery_dense_coop(
+            query, device, self.multiquery_dense
+        )
         self.multiquery_hierarchical = _multiquery_hierarchical_spec(
             query, config, device
         )
@@ -910,6 +984,26 @@ class MXFP4PreparedState:
                     _kernel(query, config, device),
                     launcher,
                     num_rows=caps.max_q_rows,
+                    num_sms=device.identity.sm_count,
+                )
+            elif self.multiquery_dense is not None and self.multiquery_dense_coop:
+                from .fused_indexer import _check_mxfp4_cooperative_residency
+                from .mxfp4 import MultiQueryFusedMXFP4
+
+                q_tile, ctas = self.multiquery_dense
+                launcher = programs.local
+                if isinstance(launcher, DeferredCuTeKernel):
+                    launcher = launcher._load()
+                _check_mxfp4_cooperative_residency(
+                    MultiQueryFusedMXFP4(
+                        query.num_q_heads,
+                        query.page_size,
+                        ctas=ctas,
+                        q_tile=q_tile,
+                        cooperative_merge=True,
+                    ),
+                    launcher,
+                    num_rows=(caps.max_q_rows + q_tile - 1) // q_tile,
                     num_sms=device.identity.sm_count,
                 )
 
@@ -987,7 +1081,7 @@ class MXFP4PreparedState:
             raise ValueError(
                 "paired MXFP4 output stores require eight-byte-aligned caller outputs"
             )
-        merge_args = sort_tensors = None
+        merge_args = sort_tensors = reset_state = None
         if self.caps.candidate_topk_blocks:
             if self.multiquery_hierarchical is not None:
                 _, ctas, _ = self.multiquery_hierarchical
@@ -1014,8 +1108,18 @@ class MXFP4PreparedState:
         elif self.multiquery_dense is not None:
             _, ctas = self.multiquery_dense
             args, merge_args = _multiquery_dense_arguments(
-                values, runtime.scratch, runtime.score_width, ctas
+                values,
+                runtime.scratch,
+                runtime.score_width,
+                ctas,
+                cooperative_merge=self.multiquery_dense_coop,
             )
+            if self.multiquery_dense_coop:
+                from .kernel import _to_kernel_tensor
+
+                reset_state = _to_kernel_tensor(
+                    runtime.scratch["merge_state"], Int32, assumed_align=16
+                )
         else:
             if request_ids is not None or query_start_loc is not None:
                 raise ValueError(
@@ -1036,7 +1140,15 @@ class MXFP4PreparedState:
                 )
         owners = (*values.values(), *runtime.scratch.values())
         return FusedMXFP4Binding(
-            self, runtime, rows, args, merge_args, sort_tensors, output_indices, owners
+            self,
+            runtime,
+            rows,
+            args,
+            merge_args,
+            sort_tensors,
+            output_indices,
+            owners,
+            reset_state,
         )
 
     def run(self, binding):
@@ -1060,6 +1172,11 @@ class MXFP4PreparedState:
                         launcher=self.programs.sort,
                     )
             elif self.multiquery_dense is not None:
+                if self.programs.reset is not None:
+                    run_compiled(
+                        self.programs.reset,
+                        (binding.reset_state, Int32(rows), stream),
+                    )
                 run_compiled(self.programs.local, (*binding.args, stream))
                 if self.programs.merge is not None:
                     run_compiled(self.programs.merge, (*binding.merge_args, stream))

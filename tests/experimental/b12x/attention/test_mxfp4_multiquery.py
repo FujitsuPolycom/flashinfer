@@ -1583,3 +1583,298 @@ def test_b1_w8_one_row_page_table_dispatches_fused_both_dense_and_hierarchical(
             cache_lengths,
             int(active_width.item()),
         )
+
+
+@pytest.mark.parametrize(
+    ("rows", "page_width", "use_request_ids"),
+    [
+        (
+            8,
+            512,
+            False,
+        ),  # DSAFusedIndexerKernel dynamic CTA balancing (32K -> 64 tiles, c=16)
+        (16, 64, False),  # MultiQueryFusedMXFP4 independent cooperative merge
+        (
+            16,
+            64,
+            True,
+        ),  # MultiQueryFusedMXFP4 MTP-4 shared page_table cooperative merge
+        (64, 64, False),  # Hybrid 1-barrier SMEM gather + radix (M=64)
+        (
+            128,
+            64,
+            True,
+        ),  # Hybrid 1-barrier SMEM gather + adaptive contiguous/cyclic MTP-4 (M=128, c=5)
+    ],
+)
+def test_sm120_worksteal_single_capture_dynamic_cache_lengths_replay(
+    rows: int, page_width: int, use_request_ids: bool
+):
+    """Capture ONE CUDA graph and replay across uniform, skewed, flipped, zero, and clamped lengths."""
+    device = torch.device("cuda:0")
+    heads = 32
+    page_size = 64
+    width = page_width * page_size
+    pool_pages = 128
+    q_mxfp4, q_scales, query_weights, pool = _make_mxfp4_inputs(
+        rows=rows,
+        heads=heads,
+        width=width,
+        page_size=page_size,
+        pool_pages=pool_pages,
+        seed=7900 + rows + int(use_request_ids),
+        device=device,
+    )
+    gen = torch.Generator(device=device).manual_seed(7979)
+    if use_request_ids:
+        n_req = rows // 4
+        page_table = torch.randint(
+            0,
+            pool_pages,
+            (n_req, page_width),
+            dtype=torch.int32,
+            device=device,
+            generator=gen,
+        )
+        request_ids = torch.arange(
+            n_req, dtype=torch.int32, device=device
+        ).repeat_interleave(4)
+    else:
+        page_table = torch.randint(
+            0,
+            pool_pages,
+            (rows, page_width),
+            dtype=torch.int32,
+            device=device,
+            generator=gen,
+        )
+        request_ids = None
+    page_table[0, 3] = -1
+
+    cache_lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    out_i = torch.empty((rows, 512), dtype=torch.int32, device=device)
+    out_v = torch.empty((rows, 512), dtype=torch.float32, device=device)
+
+    caps = api.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=rows,
+        max_page_table_width=page_width,
+        topk=512,
+        page_size=page_size,
+        cache_format="mxfp4",
+        mode="decode",
+    )
+    args = dict(
+        q_mxfp4=q_mxfp4,
+        q_scales=q_scales,
+        query_weights=query_weights,
+        index_k_cache=pool,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i,
+        output_scores=out_v,
+    )
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1
+    ) as session:
+        plan = api.plan(caps, invocation=api.invocation_from_tensors(caps, **args))
+        retained = []
+
+        def prepare(state):
+            (spec,) = state.layout.scratch_specs()
+            scratch = torch.full(spec.shape, 0xA5, dtype=spec.dtype, device=device)
+            binding = state.bind(scratch=scratch, request_ids=request_ids, **args)
+            retained.append((state, binding, scratch))
+            return PreparedCall(
+                run=lambda: state.run(binding), owners=(binding, scratch)
+            )
+
+        session.prepare((plan.request(name="cg_dyn_ws", prepare_call=prepare),))
+        state, binding, _ = retained[0]
+        if torch.cuda.get_device_capability() == (12, 0):
+            if rows == 8:
+                assert (
+                    state.programs.facts["constructor"]["mxfp4_dynamic_cta_balance"]
+                    is True
+                )
+            else:
+                assert state.multiquery_dense_coop is True
+        session.freeze()
+
+        state.run(binding)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            state.run(binding)
+        torch.cuda.synchronize()
+
+        patterns = [
+            ([width] * rows, width),
+            ([width] + [512] * (rows - 1), width),
+            ([512] * (rows - 1) + [width], width),
+            ([max(64, width >> (i % 7)) for i in range(rows)], width),
+            (([0, 1, 7, 511, 512, 513, 0, width] * ((rows + 7) // 8))[:rows], width),
+            ([0] * rows, width),
+            ([width] * rows, 777),
+            ([width] * rows, 0),
+        ]
+        for lens, aw_val in patterns:
+            cache_lengths.copy_(torch.tensor(lens, dtype=torch.int32, device=device))
+            active_width.fill_(aw_val)
+            out_i.fill_(-9)
+            out_v.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            ref = _reference_scores(
+                q_mxfp4,
+                q_scales,
+                query_weights,
+                pool,
+                page_table,
+                cache_lengths,
+                aw_val,
+                page_size,
+                width=width,
+                row_to_req=request_ids,
+            )
+            _assert_topk512_exact(out_i, out_v, ref)
+            if "merge_state" in binding.runtime.scratch:
+                assert (
+                    int(binding.runtime.scratch["merge_state"].count_nonzero().item())
+                    == 0
+                )
+
+
+def test_sm120_dynamic_cta_plan_binds_runtime_rows_1():
+    """Binding runtime_rows=1 onto a max_q_rows=8 SM120 dynamic-CTA plan stays exact."""
+    device = torch.device("cuda")
+    max_rows = 8
+    runtime_rows = 1
+    heads = 32
+    page_size = 64
+    width = 32768
+    page_width = width // page_size
+    pool_pages = 128
+
+    q_mxfp4, q_scales, query_weights, pool = _make_mxfp4_inputs(
+        rows=max_rows,
+        heads=heads,
+        width=width,
+        page_size=page_size,
+        pool_pages=pool_pages,
+        seed=8101,
+        device=device,
+    )
+    gen = torch.Generator(device=device).manual_seed(8102)
+    page_table = torch.randint(
+        0,
+        pool_pages,
+        (max_rows, page_width),
+        dtype=torch.int32,
+        device=device,
+        generator=gen,
+    )
+    page_table[0, 3] = -1
+    cache_lengths = torch.full((max_rows,), width, dtype=torch.int32, device=device)
+    active_width = torch.tensor([width], dtype=torch.int32, device=device)
+    out_i = torch.empty((max_rows, 512), dtype=torch.int32, device=device)
+    out_v = torch.empty((max_rows, 512), dtype=torch.float32, device=device)
+
+    caps = api.Caps(
+        device=device,
+        num_q_heads=heads,
+        max_q_rows=max_rows,
+        max_page_table_width=page_width,
+        topk=512,
+        page_size=page_size,
+        cache_format="mxfp4",
+        mode="decode",
+    )
+    full_args = dict(
+        q_mxfp4=q_mxfp4,
+        q_scales=q_scales,
+        query_weights=query_weights,
+        index_k_cache=pool,
+        page_table=page_table,
+        cache_lengths=cache_lengths,
+        active_width=active_width,
+        output_indices=out_i,
+        output_scores=out_v,
+    )
+    row1_args = dict(
+        q_mxfp4=q_mxfp4[:runtime_rows],
+        q_scales=q_scales[:runtime_rows],
+        query_weights=query_weights[:runtime_rows],
+        index_k_cache=pool,
+        page_table=page_table[:runtime_rows],
+        cache_lengths=cache_lengths[:runtime_rows],
+        active_width=active_width,
+        output_indices=out_i[:runtime_rows],
+        output_scores=out_v[:runtime_rows],
+    )
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1
+    ) as session:
+        plan = api.plan(caps, invocation=api.invocation_from_tensors(caps, **full_args))
+        retained = []
+
+        def prepare(state):
+            (spec,) = state.layout.scratch_specs()
+            scratch = torch.full(spec.shape, 0xA5, dtype=spec.dtype, device=device)
+            binding = state.bind(scratch=scratch, **row1_args)
+            retained.append((state, binding, scratch))
+            return PreparedCall(
+                run=lambda: state.run(binding), owners=(binding, scratch)
+            )
+
+        session.prepare((plan.request(name="cg_dyn_ws_row1", prepare_call=prepare),))
+        state, binding, _ = retained[0]
+        if torch.cuda.get_device_capability() == (12, 0):
+            assert (
+                state.programs.facts["constructor"]["mxfp4_dynamic_cta_balance"] is True
+            )
+        session.freeze()
+
+        state.run(binding)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            state.run(binding)
+        torch.cuda.synchronize()
+
+        for seq_len, aw_val in (
+            (width, width),
+            (1024, width),
+            (512, width),
+            (777, 777),
+            (0, width),
+            (width, 0),
+        ):
+            cache_lengths[:runtime_rows].fill_(seq_len)
+            active_width.fill_(aw_val)
+            out_i[:runtime_rows].fill_(-9)
+            out_v[:runtime_rows].fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            ref = _reference_scores(
+                row1_args["q_mxfp4"],
+                row1_args["q_scales"],
+                row1_args["query_weights"],
+                pool,
+                row1_args["page_table"],
+                row1_args["cache_lengths"],
+                aw_val,
+                page_size,
+                width=width,
+            )
+            _assert_topk512_exact(
+                row1_args["output_indices"], row1_args["output_scores"], ref
+            )
+            if "merge_state" in binding.runtime.scratch:
+                assert (
+                    int(binding.runtime.scratch["merge_state"].count_nonzero().item())
+                    == 0
+                )

@@ -36,11 +36,19 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.intrinsics.atomics import (
+    atomic_add_global_i32,
+    atomic_add_global_u64,
     atomic_add_shared_i32,
     ld_shared_i32,
     ld_shared_u32,
+    red_add_global_i32,
+    red_add_global_release_i32,
     red_add_shared_i32,
     st_shared_i32,
+)
+from b12x._lib.intrinsics.sync import (
+    spin_wait_global_ge_i32,
+    threadfence,
 )
 from ..._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
@@ -1814,18 +1822,28 @@ def _bitonic_sort_512_u16_to_out(
     base: Int32,
     count: Int32,
     tx: Int32,
+    barrier_id: cutlass.Constexpr[int] = 1,
+    from_global: cutlass.Constexpr[bool] = False,
 ):
     """Sort up to 512 (int32 pos, uint16 bf16) pairs ascending by pos and write outputs."""
     if tx < Int32(512):
         pos = Int32(2147483647)
         val = Uint32(0xFF80)
-        if tx < count:
-            raw_pos = Int32(ids[base + tx])
-            raw_val = Uint32(vals_u16[base + tx])
+        if cutlass.const_expr(from_global):
+            in_off = Int64(row) * Int64(512) + Int64(tx)
+            raw_pos = Int32(out_indices[in_off])
+            raw_val = f32_to_raw_bits(Float32(out_values[in_off])) >> Uint32(16)
             if (raw_pos >= Int32(0)) & (raw_val != Uint32(0xFF80)):
                 pos = raw_pos
                 val = raw_val
-        cute.arch.barrier(barrier_id=1, number_of_threads=512)
+        else:
+            if tx < count:
+                raw_pos = Int32(ids[base + tx])
+                raw_val = Uint32(vals_u16[base + tx])
+                if (raw_pos >= Int32(0)) & (raw_val != Uint32(0xFF80)):
+                    pos = raw_pos
+                    val = raw_val
+        cute.arch.barrier(barrier_id=barrier_id, number_of_threads=512)
         for level in cutlass.range_constexpr(1, 10):
             for stage in cutlass.range_constexpr(level):
                 stride = 1 << (level - 1 - stage)
@@ -1837,11 +1855,11 @@ def _bitonic_sort_512_u16_to_out(
                 else:
                     ids[base + tx] = pos
                     vals_u16[base + tx] = Uint16(val)
-                    cute.arch.barrier(barrier_id=1, number_of_threads=512)
+                    cute.arch.barrier(barrier_id=barrier_id, number_of_threads=512)
                     partner = tx ^ Int32(stride)
                     other_pos = Int32(ids[base + partner])
                     other_val = Uint32(vals_u16[base + partner])
-                    cute.arch.barrier(barrier_id=1, number_of_threads=512)
+                    cute.arch.barrier(barrier_id=barrier_id, number_of_threads=512)
                 ascending = (tx & Int32(1 << level)) == Int32(0)
                 lower = (tx & Int32(stride)) == Int32(0)
                 take_min = ascending == lower
@@ -1889,10 +1907,189 @@ def _resolve_request_row(
     return res
 
 
-def multiquery_scratch_shapes(rows: int, ctas: int) -> dict:
+_MQ_COOP_STATE_WORDS = 520
+_MQ_STATE_COARSE0 = 0
+_MQ_STATE_COARSE1 = 256
+_MQ_STATE_ARRIVAL = 512
+_MQ_STATE_CLEANUP = 513
+_MQ_STATE_OUTPUT = 514  # 8-byte aligned pair: [514]=out_gt, [515]=out_eq
+
+
+@dsl_user_op
+def _mq_exit_thread(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "exit;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _mq_ctz_u32(val, *, loc=None, ip=None):
+    result = llvm.inline_asm(
+        T.i32(),
+        [Uint32(val).ir_value(loc=loc, ip=ip)],
+        """{
+        .reg .b32 rev;
+        brev.b32 rev, $1;
+        clz.b32 $0, rev;
+        }""",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(result)
+
+
+@cute.jit
+def _mq_warp_sum_i32(val: Int32) -> Int32:
+    for shift in cutlass.range_constexpr(5):
+        val = val + cute.arch.shuffle_sync_bfly(val, offset=1 << shift)
+    return val
+
+
+@cute.jit
+def _mq_warp_max_i32(val: Int32) -> Int32:
+    for shift in cutlass.range_constexpr(5):
+        val = cutlass.max(val, cute.arch.shuffle_sync_bfly(val, offset=1 << shift))
+    return val
+
+
+@cute.jit
+def _mq_warp_min_i32(val: Int32) -> Int32:
+    for shift in cutlass.range_constexpr(5):
+        val = cutlass.min(val, cute.arch.shuffle_sync_bfly(val, offset=1 << shift))
+    return val
+
+
+@cute.jit
+def _mq_warp_incl_scan_i32(val: Int32, lane: Int32) -> Int32:
+    for shift in cutlass.range_constexpr(5):
+        off = 1 << shift
+        other = cute.arch.shuffle_sync_up(val, offset=off)
+        if lane >= Int32(off):
+            val = val + other
+    return val
+
+
+@cute.jit
+def _mq_assign_dynamic_ctas_1warp(
+    work_u: Int32,
+    cap_u: Int32,
+    active_u: cutlass.Boolean,
+    num_units: Int32,
+    total_ctas: Int32,
+    flat_bid: Int32,
+    lane: Int32,
+) -> tuple[Int32, Int32, Int32]:
+    """Deterministic 1-warp minimax-optimal CTA-to-group assignment (num_units <= 32)."""
+    w = work_u if active_u else Int32(0)
+    cap = cap_u if active_u else Int32(0)
+    max_w = _mq_warp_max_i32(w)
+    min_w = _mq_warp_min_i32(work_u if active_u else Int32(2147483647))
+    max_cap = _mq_warp_max_i32(cap)
+    min_cap = _mq_warp_min_i32(cap_u if active_u else Int32(2147483647))
+    sum_cap = _mq_warp_sum_i32(cap)
+
+    unit_id = Int32(-1)
+    cta_in_unit = Int32(0)
+    ctas_for_unit = Int32(0)
+    if (min_w == max_w) & (min_cap == max_cap):
+        eq_c = cutlass.min(max_cap, cutlass.max(Int32(1), total_ctas // num_units))
+        u_id = flat_bid // eq_c
+        if u_id < num_units:
+            unit_id = u_id
+            cta_in_unit = flat_bid - u_id * eq_c
+            ctas_for_unit = eq_c
+    else:
+        c_u = Int32(0)
+        if sum_cap <= total_ctas:
+            c_u = cap
+        else:
+            lo = Int32(1)
+            hi = cutlass.max(Int32(1), max_w)
+            while lo < hi:
+                mid = lo + ((hi - lo) >> Int32(1))
+                need = Int32(0)
+                if active_u:
+                    need = cutlass.min(
+                        cap_u, cutlass.max(Int32(1), (work_u + mid - Int32(1)) // mid)
+                    )
+                if _mq_warp_sum_i32(need) <= total_ctas:
+                    hi = mid
+                else:
+                    lo = mid + Int32(1)
+            if active_u:
+                c_u = cutlass.min(
+                    cap_u, cutlass.max(Int32(1), (work_u + lo - Int32(1)) // lo)
+                )
+            spare = total_ctas - _mq_warp_sum_i32(c_u)
+            headroom = (cap_u - c_u) if active_u else Int32(0)
+            sum_head = _mq_warp_sum_i32(headroom)
+            if (spare > Int32(0)) & (sum_head > Int32(0)):
+                bonus = Int32(0)
+                if active_u & (headroom > Int32(0)):
+                    bonus = cutlass.min(
+                        headroom,
+                        Int32((Int64(spare) * Int64(headroom)) // Int64(sum_head)),
+                    )
+                c_u = c_u + bonus
+                rem = spare - _mq_warp_sum_i32(bonus)
+                if rem > Int32(0):
+                    elig = active_u & (c_u < cap_u)
+                    elig_mask = cute.arch.vote_ballot_sync(elig)
+                    lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
+                    rank = Int32(cute.arch.popc(elig_mask & lt_mask))
+                    if elig & (rank < rem):
+                        c_u = c_u + Int32(1)
+
+        end_u = _mq_warp_incl_scan_i32(c_u, lane)
+        start_u = end_u - c_u
+        hit = active_u & (flat_bid >= start_u) & (flat_bid < end_u)
+        hit_mask = cute.arch.vote_ballot_sync(hit)
+        if hit_mask != Uint32(0):
+            winner = _mq_ctz_u32(hit_mask)
+            unit_id = winner
+            win_start = cute.arch.shuffle_sync(start_u, winner)
+            win_c = cute.arch.shuffle_sync(c_u, winner)
+            cta_in_unit = flat_bid - win_start
+            ctas_for_unit = win_c
+    return unit_id, cta_in_unit, ctas_for_unit
+
+
+def _mq_pack_gather_ctas(ctas: int, q_tile: int, cooperative_merge: bool) -> int:
+    if not cooperative_merge or ctas <= 1 or q_tile > 4:
+        return 0
+    max_ctas = (int(q_tile) * 1280) // 512
+    return int(ctas) if int(ctas) <= max_ctas else 0
+
+
+def multiquery_scratch_shapes(
+    rows: int, ctas: int, *, cooperative_merge: bool = False, q_tile: int = 4
+) -> dict:
     """Return dtype/shape pairs for bounded multi-query dense MXFP4 scratch."""
     if rows < 1 or ctas < 1:
         raise ValueError("multiquery rows and CTA count must be positive")
+    if cooperative_merge and ctas > 1:
+        use_pack = _mq_pack_gather_ctas(ctas, q_tile, True) > 0
+        partial_shape = (rows, ctas, 512) if use_pack else (1,)
+        count_shape = (rows, ctas) if use_pack else (1,)
+        return {
+            "selected_values": (torch.float32, (rows, 512)),
+            "partial_indices": (torch.int32, partial_shape),
+            "partial_values": (torch.int16, partial_shape),
+            "partial_counts": (torch.int32, count_shape),
+            "merge_state": (torch.int32, (rows * _MQ_COOP_STATE_WORDS,)),
+        }
     partial_shape = (rows, ctas, 512) if ctas > 1 else (1,)
     count_shape = (rows, ctas) if ctas > 1 else (1,)
     return {
@@ -1918,6 +2115,7 @@ class MultiQueryFusedMXFP4:
         page_size: int,
         ctas: int = 1,
         q_tile: int = 8,
+        cooperative_merge: bool = False,
     ):
         if heads < 1 or heads > 64 or 64 % heads:
             raise ValueError("MXFP4 heads must divide 64")
@@ -1927,10 +2125,40 @@ class MultiQueryFusedMXFP4:
             raise ValueError("invalid multiquery CTA count")
         if q_tile not in (2, 4, 8):
             raise ValueError("multiquery q_tile must be 2, 4, or 8")
+        if cooperative_merge and q_tile > 4:
+            raise ValueError("cooperative multiquery merge requires q_tile <= 4")
         self.heads = int(heads)
         self.page_size = int(page_size)
         self.ctas = int(ctas)
         self.q_tile = int(q_tile)
+        self.cooperative_merge = bool(cooperative_merge and ctas > 1)
+        self.pack_gather_ctas = _mq_pack_gather_ctas(
+            self.ctas, self.q_tile, self.cooperative_merge
+        )
+
+    def _residency_spec(self) -> tuple[int, int, bool, int, int]:
+        """Return occupancy parameters matching ``_check_mxfp4_cooperative_residency``."""
+
+        def _align16(n: int) -> int:
+            return (n + 15) & ~15
+
+        num_ht = (self.heads + 7) // 8
+        weight_pairs_per_row = (self.heads + 1) // 2
+        carry_cap = 1152 if (self.q_tile == 8 and self.heads > 32) else 1280
+        scalars_len = 80 if self.cooperative_merge else (4 + 2 * self.q_tile)
+        shared_bytes = (
+            _align16(self.q_tile * num_ht * 128 * 4)
+            + _align16(self.q_tile * num_ht * 8 * 4)
+            + _align16(self.q_tile * weight_pairs_per_row * 4)
+            + _align16(self.q_tile * carry_cap * 2)
+            + _align16(self.q_tile * carry_cap * 4)
+            + _align16(1025 * 4)
+            + _align16(512 * 4)
+            + _align16(scalars_len * 4)
+            + _align16(self.q_tile * 4)
+            + _align16(self.q_tile * 4)
+        )
+        return (1024, shared_bytes, self.cooperative_merge, 1, self.ctas)
 
     @cute.jit
     def local(
@@ -1987,6 +2215,7 @@ class MultiQueryFusedMXFP4:
             grid=(num_groups * Int64(self.ctas), 1, 1),
             block=(1024, 1, 1),
             stream=stream,
+            use_pdl=self.cooperative_merge,
         )
 
     @cute.jit
@@ -2047,10 +2276,12 @@ class MultiQueryFusedMXFP4:
         lane = tx % Int32(32)
         group = block // Int32(self.ctas)
         partition = block % Int32(self.ctas)
+        ctas_pg = Int32(self.ctas)
         row_base = group * Int32(self.q_tile)
 
-        if (block == Int32(0)) & (tx < Int32(2)):
-            merge_state[tx] = Int32(0)
+        if cutlass.const_expr(not self.cooperative_merge):
+            if (block == Int32(0)) & (tx < Int32(2)):
+                merge_state[tx] = Int32(0)
 
         smem = cutlass.utils.SmemAllocator()
         num_ht = (self.heads + 7) // 8
@@ -2078,8 +2309,9 @@ class MultiQueryFusedMXFP4:
         out_slots = smem.allocate_tensor(
             Int32, cute.make_layout((512,)), byte_alignment=16
         )
+        scalars_len = 80 if self.cooperative_merge else (4 + 2 * self.q_tile)
         scalars = smem.allocate_tensor(
-            Int32, cute.make_layout((4 + 2 * self.q_tile,)), byte_alignment=16
+            Int32, cute.make_layout((scalars_len,)), byte_alignment=16
         )
         q_extents = smem.allocate_tensor(
             Int32, cute.make_layout((self.q_tile,)), byte_alignment=16
@@ -2089,8 +2321,51 @@ class MultiQueryFusedMXFP4:
         )
         scalars_addr = shared_ptr_to_u32(scalars.iterator)
         q_smem_addr = shared_ptr_to_u32(q_smem.iterator)
+        hist_addr = shared_ptr_to_u32(hist.iterator)
 
         active_val = cutlass.max(Int32(active[0]), Int32(0))
+        if cutlass.const_expr(self.cooperative_merge):
+            num_groups = (rows + Int32(self.q_tile - 1)) // Int32(self.q_tile)
+            if (num_groups >= Int32(1)) & (num_groups <= Int32(32)):
+                if tx < Int32(32):
+                    g_act = tx < num_groups
+                    g_work = Int32(0)
+                    g_max_t = Int32(0)
+                    if g_act:
+                        g_rbase = tx * Int32(self.q_tile)
+                        for ql_i in cutlass.range_constexpr(self.q_tile):
+                            rr = g_rbase + Int32(ql_i)
+                            if rr < rows:
+                                vis_r = cutlass.min(
+                                    cutlass.max(Int32(lengths[rr]), Int32(0)),
+                                    active_val,
+                                )
+                                ext_r = cutlass.min(vis_r, width)
+                                t_r = (ext_r + Int32(511)) // Int32(512)
+                                g_work = g_work + t_r
+                                g_max_t = cutlass.max(g_max_t, t_r)
+                    g_cap = cutlass.max(Int32(1), g_max_t)
+                    u_g, u_p, u_c = _mq_assign_dynamic_ctas_1warp(
+                        g_work,
+                        g_cap,
+                        g_act,
+                        num_groups,
+                        num_groups * Int32(self.ctas),
+                        block,
+                        tx,
+                    )
+                    if tx == Int32(0):
+                        _smem_st_i32(scalars_addr, Int32(16), u_g)
+                        _smem_st_i32(scalars_addr, Int32(17), u_p)
+                        _smem_st_i32(scalars_addr, Int32(18), u_c)
+                cute.arch.sync_threads()
+                dyn_g = _smem_ld_i32(scalars_addr, Int32(16))
+                if dyn_g < Int32(0):
+                    _mq_exit_thread()
+                group = dyn_g
+                partition = _smem_ld_i32(scalars_addr, Int32(17))
+                ctas_pg = _smem_ld_i32(scalars_addr, Int32(18))
+                row_base = group * Int32(self.q_tile)
         if tx < Int32(self.q_tile):
             r = row_base + tx
             ext = Int32(0)
@@ -2171,19 +2446,55 @@ class MultiQueryFusedMXFP4:
         cute.arch.sync_threads()
 
         max_extent = Int32(0)
+        min_extent = Int32(2147483647)
         for ql in cutlass.range_constexpr(self.q_tile):
-            max_extent = cutlass.max(max_extent, Int32(q_extents[ql]))
-        total_tiles16 = (max_extent + Int32(15)) // Int32(16)
-        begin = Int32(
-            (Int64(total_tiles16) * Int64(partition) // Int64(self.ctas)) * Int64(16)
-        )
-        end = Int32(
-            cutlass.min(
-                Int64(max_extent),
-                (Int64(total_tiles16) * Int64(partition + Int32(1)) // Int64(self.ctas))
-                * Int64(16),
+            ext_v = Int32(q_extents[ql])
+            max_extent = cutlass.max(max_extent, ext_v)
+            if (row_base + Int32(ql)) < rows:
+                min_extent = cutlass.min(min_extent, ext_v)
+        tile_step = Int32(512)
+        begin = Int32(0)
+        end = Int32(0)
+        if cutlass.const_expr(self.cooperative_merge):
+            if (min_extent + Int32(512)) < max_extent:
+                begin = partition * Int32(512)
+                end = max_extent
+                tile_step = ctas_pg * Int32(512)
+            else:
+                total_tiles16 = (max_extent + Int32(15)) // Int32(16)
+                begin = Int32(
+                    (Int64(total_tiles16) * Int64(partition) // Int64(ctas_pg))
+                    * Int64(16)
+                )
+                end = Int32(
+                    cutlass.min(
+                        Int64(max_extent),
+                        (
+                            Int64(total_tiles16)
+                            * Int64(partition + Int32(1))
+                            // Int64(ctas_pg)
+                        )
+                        * Int64(16),
+                    )
+                )
+                tile_step = Int32(512)
+        else:
+            total_tiles16 = (max_extent + Int32(15)) // Int32(16)
+            begin = Int32(
+                (Int64(total_tiles16) * Int64(partition) // Int64(self.ctas))
+                * Int64(16)
             )
-        )
+            end = Int32(
+                cutlass.min(
+                    Int64(max_extent),
+                    (
+                        Int64(total_tiles16)
+                        * Int64(partition + Int32(1))
+                        // Int64(self.ctas)
+                    )
+                    * Int64(16),
+                )
+            )
 
         byte_off = Int64(lane & Int32(3)) * Int64(4)
         lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
@@ -2459,51 +2770,669 @@ class MultiQueryFusedMXFP4:
                         )
                     cute.arch.sync_threads()
             cute.arch.sync_threads()
-            tile += Int32(512)
+            if cutlass.const_expr(self.cooperative_merge):
+                tile += tile_step
+            else:
+                tile += Int32(512)
 
-        for ql in cutlass.range(self.q_tile, unroll=1):
-            r = row_base + ql
-            if r < rows:
-                cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
-                if cnt > Int32(512):
-                    cnt, _ = _trim_smem_u16_512(
-                        carry_val,
-                        carry_idx,
-                        ql * Int32(carry_cap),
-                        cnt,
-                        tx,
-                        hist,
-                        out_slots,
-                        scalars,
-                        threads=1024,
-                    )
-                if cutlass.const_expr(self.ctas > 1):
-                    pbase = (Int64(r) * Int64(self.ctas) + Int64(partition)) * Int64(
-                        512
-                    )
-                    if tx < cnt:
-                        partial_values[pbase + Int64(tx)] = Uint16(
-                            carry_val[ql * Int32(carry_cap) + tx]
+        if cutlass.const_expr(self.cooperative_merge):
+            # Final local trim of every row in the group to <= 512 entries.
+            for ql in cutlass.range(self.q_tile, unroll=1):
+                r = row_base + ql
+                if r < rows:
+                    cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
+                    if cnt > Int32(512):
+                        cnt, _ = _trim_smem_u16_512(
+                            carry_val,
+                            carry_idx,
+                            ql * Int32(carry_cap),
+                            cnt,
+                            tx,
+                            hist,
+                            out_slots,
+                            scalars,
+                            threads=1024,
                         )
-                        partial_indices[pbase + Int64(tx)] = Int32(
-                            carry_idx[ql * Int32(carry_cap) + tx]
-                        )
-                    if tx == Int32(0):
-                        partial_counts[
-                            Int64(r) * Int64(self.ctas) + Int64(partition)
-                        ] = cnt
-                else:
-                    _bitonic_sort_512_u16_to_out(
-                        out_indices,
-                        out_values,
-                        r,
-                        carry_idx,
-                        carry_val,
-                        ql * Int32(carry_cap),
-                        cnt,
-                        tx,
-                    )
+                        if tx == Int32(0):
+                            _smem_st_i32(scalars_addr, Int32(4) + ql, cnt)
+                        cute.arch.sync_threads()
+
+            if ctas_pg == Int32(1):
+                # Single-CTA group: parallel 2-row bitonic sort directly to outputs.
+                half_idx = tx >> Int32(9)
+                tx512 = tx & Int32(511)
+                for pair_base in cutlass.range_constexpr(0, self.q_tile, 2):
+                    if half_idx == Int32(0):
+                        r0 = row_base + Int32(pair_base)
+                        if r0 < rows:
+                            cnt0 = _smem_ld_i32(scalars_addr, Int32(4 + pair_base))
+                            _bitonic_sort_512_u16_to_out(
+                                out_indices,
+                                out_values,
+                                r0,
+                                carry_idx,
+                                carry_val,
+                                Int32(pair_base * carry_cap),
+                                cnt0,
+                                tx512,
+                                barrier_id=1,
+                            )
+                    else:
+                        if cutlass.const_expr(pair_base + 1 < self.q_tile):
+                            r1 = row_base + Int32(pair_base + 1)
+                            if r1 < rows:
+                                cnt1 = _smem_ld_i32(
+                                    scalars_addr, Int32(4 + pair_base + 1)
+                                )
+                                _bitonic_sort_512_u16_to_out(
+                                    out_indices,
+                                    out_values,
+                                    r1,
+                                    carry_idx,
+                                    carry_val,
+                                    Int32((pair_base + 1) * carry_cap),
+                                    cnt1,
+                                    tx512,
+                                    barrier_id=2,
+                                )
                     cute.arch.sync_threads()
+            elif cutlass.const_expr(self.pack_gather_ctas > 0) and ctas_pg <= Int32(
+                self.pack_gather_ctas
+            ):
+                # 1-Barrier In-Kernel L2-Hot SMEM Gather-Trim-Sort Fast Path (ctas_pg <= pack_gather_ctas).
+                for ql in cutlass.range_constexpr(self.q_tile):
+                    r = row_base + Int32(ql)
+                    if r < rows:
+                        cnt_q = _smem_ld_i32(scalars_addr, Int32(4 + ql))
+                        pbase = (
+                            Int64(r) * Int64(self.ctas) + Int64(partition)
+                        ) * Int64(512)
+                        if tx < cnt_q:
+                            partial_values[pbase + Int64(tx)] = Uint16(
+                                carry_val[Int32(ql * carry_cap) + tx]
+                            )
+                            partial_indices[pbase + Int64(tx)] = Int32(
+                                carry_idx[Int32(ql * carry_cap) + tx]
+                            )
+                        if tx == Int32(0):
+                            partial_counts[
+                                Int64(r) * Int64(self.ctas) + Int64(partition)
+                            ] = cnt_q
+                cute.arch.griddepcontrol_wait()
+                arrival_ptr = get_ptr_as_int64(
+                    merge_state,
+                    Int64(row_base) * Int64(_MQ_COOP_STATE_WORDS)
+                    + Int64(_MQ_STATE_ARRIVAL),
+                )
+                dep_ptr = get_ptr_as_int64(
+                    merge_state,
+                    Int64(row_base) * Int64(_MQ_COOP_STATE_WORDS)
+                    + Int64(_MQ_STATE_CLEANUP),
+                )
+                cute.arch.sync_threads()
+                if tx == Int32(0):
+                    red_add_global_release_i32(arrival_ptr, Int32(1))
+                    spin_wait_global_ge_i32(arrival_ptr, ctas_pg)
+                    dep = atomic_add_global_i32(dep_ptr, Int32(1))
+                    _smem_st_i32(scalars_addr, Int32(72), dep)
+                cute.arch.sync_threads()
+
+                if (tx == Int32(0)) & (
+                    _smem_ld_i32(scalars_addr, Int32(72)) == (ctas_pg - Int32(1))
+                ):
+                    merge_state[
+                        Int64(row_base) * Int64(_MQ_COOP_STATE_WORDS)
+                        + Int64(_MQ_STATE_ARRIVAL)
+                    ] = Int32(0)
+                    merge_state[
+                        Int64(row_base) * Int64(_MQ_COOP_STATE_WORDS)
+                        + Int64(_MQ_STATE_CLEANUP)
+                    ] = Int32(0)
+
+                ql_cur = partition
+                while ql_cur < Int32(self.q_tile):
+                    r = row_base + ql_cur
+                    if r < rows:
+                        if tx < Int32(32):
+                            c_p = Int32(0)
+                            if tx < ctas_pg:
+                                c_p = Int32(
+                                    partial_counts[
+                                        Int64(r) * Int64(self.ctas) + Int64(tx)
+                                    ]
+                                )
+                            end_p = _mq_warp_incl_scan_i32(c_p, tx)
+                            off_p = end_p - c_p
+                            if tx < ctas_pg:
+                                _smem_st_i32(scalars_addr, Int32(20) + tx, c_p)
+                                _smem_st_i32(scalars_addr, Int32(36) + tx, off_p)
+                            if tx == (ctas_pg - Int32(1)):
+                                _smem_st_i32(scalars_addr, Int32(52), end_p)
+                        cute.arch.sync_threads()
+
+                        tot_r = _smem_ld_i32(scalars_addr, Int32(52))
+                        half_id = tx >> Int32(9)
+                        lane512 = tx & Int32(511)
+                        p_pair = Int32(0)
+                        while p_pair < ctas_pg:
+                            p_idx = p_pair + half_id
+                            if p_idx < ctas_pg:
+                                c_p = _smem_ld_i32(scalars_addr, Int32(20) + p_idx)
+                                if lane512 < c_p:
+                                    off_p = _smem_ld_i32(
+                                        scalars_addr, Int32(36) + p_idx
+                                    )
+                                    pbase = (
+                                        Int64(r) * Int64(self.ctas) + Int64(p_idx)
+                                    ) * Int64(512)
+                                    carry_val[off_p + lane512] = Uint16(
+                                        partial_values[pbase + Int64(lane512)]
+                                    )
+                                    carry_idx[off_p + lane512] = Int32(
+                                        partial_indices[pbase + Int64(lane512)]
+                                    )
+                            p_pair += Int32(2)
+                        cute.arch.sync_threads()
+
+                        if tot_r > Int32(512):
+                            tot_r, _ = _trim_smem_u16_512(
+                                carry_val,
+                                carry_idx,
+                                Int32(0),
+                                tot_r,
+                                tx,
+                                hist,
+                                out_slots,
+                                scalars,
+                                threads=1024,
+                            )
+                        _bitonic_sort_512_u16_to_out(
+                            out_indices,
+                            out_values,
+                            r,
+                            carry_idx,
+                            carry_val,
+                            Int32(0),
+                            tot_r,
+                            tx,
+                            barrier_id=1,
+                            from_global=False,
+                        )
+                        cute.arch.sync_threads()
+                    ql_cur += ctas_pg
+            else:
+                # PDL wait: _FusedStateReset finishes zeroing merge_state before merge.
+                cute.arch.griddepcontrol_wait()
+                arrival_ptr = get_ptr_as_int64(
+                    merge_state,
+                    Int64(row_base) * Int64(_MQ_COOP_STATE_WORDS)
+                    + Int64(_MQ_STATE_ARRIVAL),
+                )
+                # ---- Batched Round 0: high 8 bits of ordered BF16 across all q_tile rows ----
+                hist[tx] = Int32(0)
+                cute.arch.sync_threads()
+                for ql in cutlass.range_constexpr(self.q_tile):
+                    r = row_base + Int32(ql)
+                    if r < rows:
+                        cnt_q = _smem_ld_i32(scalars_addr, Int32(4 + ql))
+                        if tx < cnt_q:
+                            ok = _bf16_bits_to_ordered(
+                                Uint32(carry_val[Int32(ql * carry_cap) + tx])
+                            )
+                            _smem_red_i32(
+                                hist_addr,
+                                Int32(ql * 256) + Int32(ok >> Uint32(8)),
+                                Int32(1),
+                            )
+                cute.arch.sync_threads()
+                scat_ql = tx >> Int32(8)
+                scat_bin = tx & Int32(255)
+                if scat_ql < Int32(self.q_tile):
+                    scat_r = row_base + scat_ql
+                    if scat_r < rows:
+                        hv = Int32(hist[tx])
+                        if hv > Int32(0):
+                            red_add_global_i32(
+                                get_ptr_as_int64(
+                                    merge_state,
+                                    Int64(scat_r) * Int64(_MQ_COOP_STATE_WORDS)
+                                    + Int64(_MQ_STATE_COARSE0)
+                                    + Int64(scat_bin),
+                                ),
+                                hv,
+                            )
+                cute.arch.sync_threads()
+                if tx == Int32(0):
+                    red_add_global_release_i32(arrival_ptr, Int32(1))
+                    spin_wait_global_ge_i32(arrival_ptr, ctas_pg)
+                cute.arch.sync_threads()
+
+                if scat_ql < Int32(self.q_tile):
+                    scat_r = row_base + scat_ql
+                    if scat_r < rows:
+                        hist[tx] = Int32(
+                            merge_state[
+                                Int64(scat_r) * Int64(_MQ_COOP_STATE_WORDS)
+                                + Int64(_MQ_STATE_COARSE0)
+                                + Int64(scat_bin)
+                            ]
+                        )
+                    else:
+                        hist[tx] = Int32(0)
+                cute.arch.sync_threads()
+
+                if warp < Int32(self.q_tile):
+                    w_sc_addr = scalars_addr + Int32((20 + warp * 4) * 4)
+                    if lane == Int32(0):
+                        _smem_st_i32(w_sc_addr, Int32(0), Int32(0))
+                        _smem_st_i32(w_sc_addr, Int32(1), Int32(0))
+                        _smem_st_i32(w_sc_addr, Int32(2), Int32(0))
+                        _smem_st_i32(w_sc_addr, Int32(3), Int32(0))
+                    _warp_suffix_pivot_256(
+                        hist_addr + warp * Int32(1024),
+                        lane,
+                        Int32(512),
+                        w_sc_addr,
+                        record_total=True,
+                    )
+                cute.arch.sync_threads()
+
+                if tx < Int32(self.q_tile):
+                    sc_base = Int32(20) + tx * Int32(4)
+                    tot_q = _smem_ld_i32(scalars_addr, sc_base + Int32(3))
+                    piv_hi = _smem_ld_i32(scalars_addr, sc_base + Int32(1))
+                    rem_hi = _smem_ld_i32(scalars_addr, sc_base + Int32(2))
+                    cnt_gt_hi = Int32(512) - rem_hi
+                    bin_cnt_hi = Int32(hist[tx * Int32(256) + piv_hi])
+                    need_r1 = Int32(0)
+                    if (tot_q > Int32(512)) & (bin_cnt_hi > rem_hi):
+                        need_r1 = Int32(1)
+                    st_base = Int32(36) + tx * Int32(4)
+                    _smem_st_i32(scalars_addr, st_base + Int32(0), tot_q)
+                    _smem_st_i32(scalars_addr, st_base + Int32(1), piv_hi)
+                    _smem_st_i32(scalars_addr, st_base + Int32(2), cnt_gt_hi)
+                    _smem_st_i32(
+                        scalars_addr,
+                        st_base + Int32(3),
+                        rem_hi if need_r1 != Int32(0) else Int32(0),
+                    )
+                cute.arch.sync_threads()
+
+                any_r1 = Int32(0)
+                for ql in cutlass.range_constexpr(self.q_tile):
+                    if _smem_ld_i32(scalars_addr, Int32(36 + ql * 4 + 3)) > Int32(0):
+                        any_r1 = Int32(1)
+
+                # ---- Batched Round 1: low 8 bits for any row needing refinement ----
+                if any_r1 != Int32(0):
+                    hist[tx] = Int32(0)
+                    cute.arch.sync_threads()
+                    for ql in cutlass.range_constexpr(self.q_tile):
+                        r = row_base + Int32(ql)
+                        if (r < rows) & (
+                            _smem_ld_i32(scalars_addr, Int32(36 + ql * 4 + 3))
+                            > Int32(0)
+                        ):
+                            cnt_q = _smem_ld_i32(scalars_addr, Int32(4 + ql))
+                            piv_hi = _smem_ld_i32(scalars_addr, Int32(36 + ql * 4 + 1))
+                            if tx < cnt_q:
+                                ok = _bf16_bits_to_ordered(
+                                    Uint32(carry_val[Int32(ql * carry_cap) + tx])
+                                )
+                                if Int32(ok >> Uint32(8)) == piv_hi:
+                                    _smem_red_i32(
+                                        hist_addr,
+                                        Int32(ql * 256) + Int32(ok & Uint32(255)),
+                                        Int32(1),
+                                    )
+                    cute.arch.sync_threads()
+                    if scat_ql < Int32(self.q_tile):
+                        scat_r = row_base + scat_ql
+                        if (scat_r < rows) & (
+                            _smem_ld_i32(
+                                scalars_addr, Int32(36) + scat_ql * Int32(4) + Int32(3)
+                            )
+                            > Int32(0)
+                        ):
+                            hv = Int32(hist[tx])
+                            if hv > Int32(0):
+                                red_add_global_i32(
+                                    get_ptr_as_int64(
+                                        merge_state,
+                                        Int64(scat_r) * Int64(_MQ_COOP_STATE_WORDS)
+                                        + Int64(_MQ_STATE_COARSE1)
+                                        + Int64(scat_bin),
+                                    ),
+                                    hv,
+                                )
+                    cute.arch.sync_threads()
+                    if tx == Int32(0):
+                        red_add_global_release_i32(arrival_ptr, Int32(1))
+                        spin_wait_global_ge_i32(arrival_ptr, Int32(2) * ctas_pg)
+                    cute.arch.sync_threads()
+
+                    if scat_ql < Int32(self.q_tile):
+                        scat_r = row_base + scat_ql
+                        if (scat_r < rows) & (
+                            _smem_ld_i32(
+                                scalars_addr, Int32(36) + scat_ql * Int32(4) + Int32(3)
+                            )
+                            > Int32(0)
+                        ):
+                            hist[tx] = Int32(
+                                merge_state[
+                                    Int64(scat_r) * Int64(_MQ_COOP_STATE_WORDS)
+                                    + Int64(_MQ_STATE_COARSE1)
+                                    + Int64(scat_bin)
+                                ]
+                            )
+                        else:
+                            hist[tx] = Int32(0)
+                    cute.arch.sync_threads()
+
+                    if warp < Int32(self.q_tile):
+                        rem_hi_w = _smem_ld_i32(
+                            scalars_addr, Int32(36) + warp * Int32(4) + Int32(3)
+                        )
+                        if rem_hi_w > Int32(0):
+                            w_sc_addr = scalars_addr + Int32((20 + warp * 4) * 4)
+                            _warp_suffix_pivot_256(
+                                hist_addr + warp * Int32(1024),
+                                lane,
+                                rem_hi_w,
+                                w_sc_addr,
+                                record_total=False,
+                            )
+                    cute.arch.sync_threads()
+
+                # ---- Batched Parallel Emit across all q_tile rows (only 2 syncs + 1 parallel atomic round-trip!) ----
+                # Zero per-row local gt/eq counters: scalars[52..52+2*q_tile)
+                if tx < Int32(2 * self.q_tile):
+                    _smem_st_i32(scalars_addr, Int32(52) + tx, Int32(0))
+                cute.arch.sync_threads()
+
+                # Save per-ql thread emit info in tiny register arrays (q_tile <= 4).
+                e_kind = cute.make_rmem_tensor(
+                    (self.q_tile,), Int32
+                )  # 0=none, 1=gt/all, 2=eq
+                e_slot = cute.make_rmem_tensor((self.q_tile,), Int32)
+                e_val = cute.make_rmem_tensor((self.q_tile,), Uint32)
+                e_idx = cute.make_rmem_tensor((self.q_tile,), Int32)
+                for ql in cutlass.range_constexpr(self.q_tile):
+                    e_kind[ql] = Int32(0)
+                    e_slot[ql] = Int32(0)
+                    e_val[ql] = Uint32(0xFF80)
+                    e_idx[ql] = Int32(-1)
+                    r = row_base + Int32(ql)
+                    if r < rows:
+                        cnt_q = _smem_ld_i32(scalars_addr, Int32(4 + ql))
+                        tot_q = _smem_ld_i32(scalars_addr, Int32(36 + ql * 4 + 0))
+                        if tot_q <= Int32(512):
+                            if tx < cnt_q:
+                                e_kind[ql] = Int32(1)
+                                e_slot[ql] = tx
+                                e_val[ql] = Uint32(
+                                    carry_val[Int32(ql * carry_cap) + tx]
+                                )
+                                e_idx[ql] = Int32(carry_idx[Int32(ql * carry_cap) + tx])
+                            if tx == Int32(0):
+                                _smem_st_i32(scalars_addr, Int32(52 + ql * 2), cnt_q)
+                        else:
+                            piv_hi = _smem_ld_i32(scalars_addr, Int32(36 + ql * 4 + 1))
+                            rem_hi = _smem_ld_i32(scalars_addr, Int32(36 + ql * 4 + 3))
+                            piv_full = Uint32(piv_hi) << Uint32(8)
+                            cmp_mask = Uint32(0xFF00)
+                            if rem_hi > Int32(0):
+                                piv_lo = _smem_ld_i32(
+                                    scalars_addr, Int32(20 + ql * 4 + 1)
+                                )
+                                piv_full = (Uint32(piv_hi) << Uint32(8)) | Uint32(
+                                    piv_lo
+                                )
+                                cmp_mask = Uint32(0xFFFF)
+                            is_gt = False
+                            is_eq = False
+                            uv = Uint32(0xFF80)
+                            iv = Int32(-1)
+                            if tx < cnt_q:
+                                uv = Uint32(carry_val[Int32(ql * carry_cap) + tx])
+                                iv = Int32(carry_idx[Int32(ql * carry_cap) + tx])
+                                ok = _bf16_bits_to_ordered(uv) & cmp_mask
+                                is_gt = ok > piv_full
+                                is_eq = ok == piv_full
+                            m_gt = cute.arch.vote_ballot_sync(is_gt)
+                            m_eq = cute.arch.vote_ballot_sync(is_eq)
+                            n_gt = Int32(cute.arch.popc(m_gt))
+                            n_eq = Int32(cute.arch.popc(m_eq))
+                            w_gt = Int32(0)
+                            w_eq = Int32(0)
+                            if (lane == Int32(0)) & (n_gt > Int32(0)):
+                                w_gt = _smem_xadd_i32(
+                                    scalars_addr, Int32(52 + ql * 2), n_gt
+                                )
+                            if (lane == Int32(0)) & (n_eq > Int32(0)):
+                                w_eq = _smem_xadd_i32(
+                                    scalars_addr, Int32(52 + ql * 2 + 1), n_eq
+                                )
+                            w_gt = cute.arch.shuffle_sync(w_gt, Int32(0))
+                            w_eq = cute.arch.shuffle_sync(w_eq, Int32(0))
+                            if is_gt:
+                                e_kind[ql] = Int32(1)
+                                e_slot[ql] = w_gt + Int32(
+                                    cute.arch.popc(m_gt & lt_mask)
+                                )
+                                e_val[ql] = uv
+                                e_idx[ql] = iv
+                            elif is_eq:
+                                e_kind[ql] = Int32(2)
+                                e_slot[ql] = w_eq + Int32(
+                                    cute.arch.popc(m_eq & lt_mask)
+                                )
+                                e_val[ql] = uv
+                                e_idx[ql] = iv
+                cute.arch.sync_threads()
+
+                # Issue ALL q_tile global atomic reservations IN PARALLEL (threads 0..q_tile-1)!
+                if tx < Int32(self.q_tile):
+                    r = row_base + tx
+                    if r < rows:
+                        tot_q = _smem_ld_i32(scalars_addr, Int32(36) + tx * Int32(4))
+                        l_gt = _smem_ld_i32(scalars_addr, Int32(52) + tx * Int32(2))
+                        l_eq = _smem_ld_i32(
+                            scalars_addr, Int32(52) + tx * Int32(2) + Int32(1)
+                        )
+                        out_ptr = get_ptr_as_int64(
+                            merge_state,
+                            Int64(r) * Int64(_MQ_COOP_STATE_WORDS)
+                            + Int64(_MQ_STATE_OUTPUT),
+                        )
+                        if tot_q <= Int32(512):
+                            eb = Int32(0)
+                            if l_gt > Int32(0):
+                                eb = atomic_add_global_i32(out_ptr, l_gt)
+                            _smem_st_i32(scalars_addr, Int32(60) + tx * Int32(2), eb)
+                            _smem_st_i32(
+                                scalars_addr,
+                                Int32(60) + tx * Int32(2) + Int32(1),
+                                Int32(512),
+                            )
+                        else:
+                            win_q = _smem_ld_i32(
+                                scalars_addr, Int32(36) + tx * Int32(4) + Int32(2)
+                            )
+                            rem_hi = _smem_ld_i32(
+                                scalars_addr, Int32(36) + tx * Int32(4) + Int32(3)
+                            )
+                            if rem_hi > Int32(0):
+                                rem_lo = _smem_ld_i32(
+                                    scalars_addr, Int32(20) + tx * Int32(4) + Int32(2)
+                                )
+                                win_q = win_q + (rem_hi - rem_lo)
+                            res64 = Int64(0)
+                            if (l_gt > Int32(0)) | (l_eq > Int32(0)):
+                                res64 = atomic_add_global_u64(
+                                    out_ptr,
+                                    Int64(l_gt) + (Int64(l_eq) << Int64(32)),
+                                )
+                            _smem_st_i32(
+                                scalars_addr,
+                                Int32(60) + tx * Int32(2),
+                                (res64 & Int64(0xFFFFFFFF)).to(Int32),
+                            )
+                            _smem_st_i32(
+                                scalars_addr,
+                                Int32(60) + tx * Int32(2) + Int32(1),
+                                win_q + (res64 >> Int64(32)).to(Int32),
+                            )
+                cute.arch.sync_threads()
+
+                # Scatter all q_tile rows' emitted winners directly (zero syncs between rows!).
+                for ql in cutlass.range_constexpr(self.q_tile):
+                    r = row_base + Int32(ql)
+                    if r < rows:
+                        kd = e_kind[ql]
+                        if kd == Int32(1):
+                            pos = (
+                                _smem_ld_i32(scalars_addr, Int32(60 + ql * 2))
+                                + e_slot[ql]
+                            )
+                            dst_off = Int64(r) * Int64(512) + Int64(pos)
+                            out_values[dst_off] = u32_as_f32(e_val[ql] << Uint32(16))
+                            out_indices[dst_off] = e_idx[ql]
+                        elif kd == Int32(2):
+                            pos = (
+                                _smem_ld_i32(scalars_addr, Int32(60 + ql * 2 + 1))
+                                + e_slot[ql]
+                            )
+                            if pos < Int32(512):
+                                dst_off = Int64(r) * Int64(512) + Int64(pos)
+                                out_values[dst_off] = u32_as_f32(
+                                    e_val[ql] << Uint32(16)
+                                )
+                                out_indices[dst_off] = e_idx[ql]
+                        tot_q = _smem_ld_i32(scalars_addr, Int32(36 + ql * 4 + 0))
+                        if (partition == Int32(0)) & (tot_q <= Int32(512)):
+                            pad_i = tot_q + tx
+                            if pad_i < Int32(512):
+                                pad_off = Int64(r) * Int64(512) + Int64(pad_i)
+                                out_values[pad_off] = Float32(-float("inf"))
+                                out_indices[pad_off] = Int32(-1)
+
+                # ---- Emit-complete group barrier -> Multi-SM parallel sort + safe cleanup ----
+                cute.arch.sync_threads()
+                final_phase = Int32(3) if any_r1 != Int32(0) else Int32(2)
+                if tx == Int32(0):
+                    red_add_global_release_i32(arrival_ptr, Int32(1))
+                    spin_wait_global_ge_i32(arrival_ptr, final_phase * ctas_pg)
+                    # Record departure after every CTA has passed the final arrival spin-wait.
+                    dep_ptr = get_ptr_as_int64(
+                        merge_state,
+                        Int64(row_base) * Int64(_MQ_COOP_STATE_WORDS)
+                        + Int64(_MQ_STATE_CLEANUP),
+                    )
+                    dep = atomic_add_global_i32(dep_ptr, Int32(1))
+                    _smem_st_i32(scalars_addr, Int32(72), dep)
+                cute.arch.sync_threads()
+
+                # Last CTA to pass barrier zeroes merge_state safely (no peer still spinning!).
+                if _smem_ld_i32(scalars_addr, Int32(72)) == (ctas_pg - Int32(1)):
+                    for ql in cutlass.range_constexpr(self.q_tile):
+                        r = row_base + Int32(ql)
+                        if r < rows:
+                            w_off = tx * Int32(4)
+                            if w_off < Int32(_MQ_COOP_STATE_WORDS):
+                                st_global_v4_u32(
+                                    get_ptr_as_int64(
+                                        merge_state,
+                                        Int64(r) * Int64(_MQ_COOP_STATE_WORDS)
+                                        + Int64(w_off),
+                                    ),
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                    Uint32(0),
+                                )
+
+                # Multi-SM parallel bitonic sort: CTAs 0..min(q_tile, ctas_pg)-1 sort all q_tile rows in ONE pass!
+                if partition < Int32(self.q_tile):
+                    half_idx = tx >> Int32(9)
+                    tx512 = tx & Int32(511)
+                    if half_idx == Int32(0):
+                        r0 = row_base + partition
+                        if r0 < rows:
+                            _bitonic_sort_512_u16_to_out(
+                                out_indices,
+                                out_values,
+                                r0,
+                                carry_idx,
+                                carry_val,
+                                Int32(0),
+                                Int32(512),
+                                tx512,
+                                barrier_id=1,
+                                from_global=True,
+                            )
+                    else:
+                        ql1 = partition + ctas_pg
+                        if ql1 < Int32(self.q_tile):
+                            r1 = row_base + ql1
+                            if r1 < rows:
+                                _bitonic_sort_512_u16_to_out(
+                                    out_indices,
+                                    out_values,
+                                    r1,
+                                    carry_idx,
+                                    carry_val,
+                                    Int32(carry_cap),
+                                    Int32(512),
+                                    tx512,
+                                    barrier_id=2,
+                                    from_global=True,
+                                )
+        else:
+            for ql in cutlass.range(self.q_tile, unroll=1):
+                r = row_base + ql
+                if r < rows:
+                    cnt = _smem_ld_i32(scalars_addr, Int32(4) + ql)
+                    if cnt > Int32(512):
+                        cnt, _ = _trim_smem_u16_512(
+                            carry_val,
+                            carry_idx,
+                            ql * Int32(carry_cap),
+                            cnt,
+                            tx,
+                            hist,
+                            out_slots,
+                            scalars,
+                            threads=1024,
+                        )
+                    if cutlass.const_expr(self.ctas > 1):
+                        pbase = (
+                            Int64(r) * Int64(self.ctas) + Int64(partition)
+                        ) * Int64(512)
+                        if tx < cnt:
+                            partial_values[pbase + Int64(tx)] = Uint16(
+                                carry_val[ql * Int32(carry_cap) + tx]
+                            )
+                            partial_indices[pbase + Int64(tx)] = Int32(
+                                carry_idx[ql * Int32(carry_cap) + tx]
+                            )
+                        if tx == Int32(0):
+                            partial_counts[
+                                Int64(r) * Int64(self.ctas) + Int64(partition)
+                            ] = cnt
+                    else:
+                        _bitonic_sort_512_u16_to_out(
+                            out_indices,
+                            out_values,
+                            r,
+                            carry_idx,
+                            carry_val,
+                            ql * Int32(carry_cap),
+                            cnt,
+                            tx,
+                        )
+                        cute.arch.sync_threads()
 
     @cute.kernel
     def merge_kernel(

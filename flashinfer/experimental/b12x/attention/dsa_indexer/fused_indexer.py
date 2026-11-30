@@ -19,7 +19,7 @@ import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 import torch
 from cutlass import Float32, Int32, Int64, Uint32, Uint64
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cutlass_dsl import T as _DSL_T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
 from b12x._lib.compiler import (
@@ -117,6 +117,142 @@ _DIRECT_K_SCORE_ENABLED = os.environ.get("B12X_INDEXER_DIRECT_K", "1").lower() n
 _THREADS_PER_CTA = 1024
 # Per-CTA K-slice cap; each CTA streams its slice through MMA sub-tiles.
 _MAX_CHUNK_ELEMENTS = 8192
+
+
+@dsl_user_op
+def _ctz_u32(val, *, loc=None, ip=None):
+    result = llvm.inline_asm(
+        _DSL_T.i32(),
+        [Uint32(val).ir_value(loc=loc, ip=ip)],
+        """{
+        .reg .b32 rev;
+        brev.b32 rev, $1;
+        clz.b32 $0, rev;
+        }""",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(result)
+
+
+@cute.jit
+def _warp_sum_i32(val: Int32) -> Int32:
+    for shift in cutlass.range_constexpr(5):
+        val = val + cute.arch.shuffle_sync_bfly(val, offset=1 << shift)
+    return val
+
+
+@cute.jit
+def _warp_max_i32(val: Int32) -> Int32:
+    for shift in cutlass.range_constexpr(5):
+        val = cutlass.max(val, cute.arch.shuffle_sync_bfly(val, offset=1 << shift))
+    return val
+
+
+@cute.jit
+def _warp_min_i32(val: Int32) -> Int32:
+    for shift in cutlass.range_constexpr(5):
+        val = cutlass.min(val, cute.arch.shuffle_sync_bfly(val, offset=1 << shift))
+    return val
+
+
+@cute.jit
+def _warp_incl_scan_i32(val: Int32, lane: Int32) -> Int32:
+    for shift in cutlass.range_constexpr(5):
+        off = 1 << shift
+        other = cute.arch.shuffle_sync_up(val, offset=off)
+        if lane >= Int32(off):
+            val = val + other
+    return val
+
+
+@cute.jit
+def _assign_dynamic_ctas_1warp(
+    work_u: Int32,
+    cap_u: Int32,
+    active_u: cutlass.Boolean,
+    num_units: Int32,
+    total_ctas: Int32,
+    flat_bid: Int32,
+    lane: Int32,
+) -> tuple[Int32, Int32, Int32]:
+    """Deterministic 1-warp minimax-optimal CTA-to-unit assignment (num_units <= 32)."""
+    w = work_u if active_u else Int32(0)
+    cap = cap_u if active_u else Int32(0)
+    max_w = _warp_max_i32(w)
+    min_w = _warp_min_i32(work_u if active_u else Int32(2147483647))
+    max_cap = _warp_max_i32(cap)
+    min_cap = _warp_min_i32(cap_u if active_u else Int32(2147483647))
+    sum_cap = _warp_sum_i32(cap)
+
+    unit_id = Int32(-1)
+    cta_in_unit = Int32(0)
+    ctas_for_unit = Int32(0)
+    if (min_w == max_w) & (min_cap == max_cap):
+        eq_c = cutlass.min(max_cap, cutlass.max(Int32(1), total_ctas // num_units))
+        u_id = flat_bid // eq_c
+        if u_id < num_units:
+            unit_id = u_id
+            cta_in_unit = flat_bid - u_id * eq_c
+            ctas_for_unit = eq_c
+    else:
+        c_u = Int32(0)
+        if sum_cap <= total_ctas:
+            c_u = cap
+        else:
+            lo = Int32(1)
+            hi = cutlass.max(Int32(1), max_w)
+            while lo < hi:
+                mid = lo + ((hi - lo) >> Int32(1))
+                need = Int32(0)
+                if active_u:
+                    need = cutlass.min(
+                        cap_u, cutlass.max(Int32(1), (work_u + mid - Int32(1)) // mid)
+                    )
+                if _warp_sum_i32(need) <= total_ctas:
+                    hi = mid
+                else:
+                    lo = mid + Int32(1)
+            if active_u:
+                c_u = cutlass.min(
+                    cap_u, cutlass.max(Int32(1), (work_u + lo - Int32(1)) // lo)
+                )
+            spare = total_ctas - _warp_sum_i32(c_u)
+            headroom = (cap_u - c_u) if active_u else Int32(0)
+            sum_head = _warp_sum_i32(headroom)
+            if (spare > Int32(0)) & (sum_head > Int32(0)):
+                bonus = Int32(0)
+                if active_u & (headroom > Int32(0)):
+                    bonus = cutlass.min(
+                        headroom,
+                        Int32((Int64(spare) * Int64(headroom)) // Int64(sum_head)),
+                    )
+                c_u = c_u + bonus
+                rem = spare - _warp_sum_i32(bonus)
+                if rem > Int32(0):
+                    elig = active_u & (c_u < cap_u)
+                    elig_mask = cute.arch.vote_ballot_sync(elig)
+                    lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
+                    rank = Int32(cute.arch.popc(elig_mask & lt_mask))
+                    if elig & (rank < rem):
+                        c_u = c_u + Int32(1)
+
+        end_u = _warp_incl_scan_i32(c_u, lane)
+        start_u = end_u - c_u
+        hit = active_u & (flat_bid >= start_u) & (flat_bid < end_u)
+        hit_mask = cute.arch.vote_ballot_sync(hit)
+        if hit_mask != Uint32(0):
+            winner = _ctz_u32(hit_mask)
+            unit_id = winner
+            win_start = cute.arch.shuffle_sync(start_u, winner)
+            win_c = cute.arch.shuffle_sync(c_u, winner)
+            cta_in_unit = flat_bid - win_start
+            ctas_for_unit = win_c
+    return unit_id, cta_in_unit, ctas_for_unit
 
 
 @dsl_user_op
@@ -2625,18 +2761,34 @@ def _check_mxfp4_cooperative_residency(
     from b12x._lib.compile_plan import DeferredCuTeKernel
     from b12x.preparation.types import CandidateResourceIneligibleError
 
-    if not kernel.mxfp4 or num_rows < 1 or num_sms < 1:
-        raise ValueError("MXFP4 residency requires positive row and SM counts")
+    if hasattr(kernel, "_residency_spec"):
+        (
+            launch_threads,
+            shared_bytes,
+            cooperative,
+            coop_resident_blocks,
+            ctas_per_group,
+        ) = kernel._residency_spec()
+        if num_rows < 1 or num_sms < 1:
+            raise ValueError("MXFP4 residency requires positive row and SM counts")
+    else:
+        if not kernel.mxfp4 or num_rows < 1 or num_sms < 1:
+            raise ValueError("MXFP4 residency requires positive row and SM counts")
+        shared_bytes = kernel._get_shared_storage_cls().__sizeof__()
+        launch_threads = kernel.radix_threads
+        if kernel.mxfp4_small_output:
+            launch_threads = 512 if kernel.score_width == kernel.topk else 1024
+            shared_bytes = 512 * 8
+        cooperative = (
+            kernel.merge_in_kernel and kernel.max_seq_capacity > kernel.merge_threshold
+        )
+        coop_resident_blocks = kernel.coop_resident_blocks
+        ctas_per_group = kernel.ctas_per_group
     if isinstance(launcher, DeferredCuTeKernel):
         raise RuntimeError("MXFP4 residency requires a resolved executable")
     executable = getattr(launcher, "_executable", None)
     if executable is None or not executable.kernel_info:
         raise RuntimeError("MXFP4 compiled kernel metadata is unavailable")
-    shared_bytes = kernel._get_shared_storage_cls().__sizeof__()
-    launch_threads = kernel.radix_threads
-    if kernel.mxfp4_small_output:
-        launch_threads = 512 if kernel.score_width == kernel.topk else 1024
-        shared_bytes = 512 * 8
     library = cuda.CUlibrary(int(executable.library))
     capacity = None
     for name in executable.kernel_info:
@@ -2656,12 +2808,9 @@ def _check_mxfp4_cooperative_residency(
         raise CandidateResourceIneligibleError(
             "MXFP4 kernel has no resident CUDA blocks"
         )
-    cooperative = (
-        kernel.merge_in_kernel and kernel.max_seq_capacity > kernel.merge_threshold
-    )
     if cooperative:
-        budget = min(capacity, kernel.coop_resident_blocks)
-        if num_rows * kernel.ctas_per_group > num_sms * budget:
+        budget = min(capacity, coop_resident_blocks)
+        if num_rows * ctas_per_group > num_sms * budget:
             raise CandidateResourceIneligibleError(
                 "cooperative MXFP4 grid exceeds compiled kernel residency"
             )
@@ -2794,6 +2943,7 @@ class DSAFusedIndexerKernel:
         mxfp4_score_passes: int = 1,
         mxfp4_coop_residency: int = 1,
         mxfp4_compact_shared: bool = False,
+        mxfp4_dynamic_cta_balance: bool = False,
     ):
         self.constructor_config = tuple(
             (name, value) for name, value in locals().items() if name != "self"
@@ -2826,6 +2976,7 @@ class DSAFusedIndexerKernel:
         self.mxfp4_score_passes = int(mxfp4_score_passes) if self.mxfp4 else 1
         self.coop_resident_blocks = int(mxfp4_coop_residency) if self.mxfp4 else 1
         self.mxfp4_compact_shared = self.mxfp4 and bool(mxfp4_compact_shared)
+        self.mxfp4_dynamic_cta_balance = self.mxfp4 and bool(mxfp4_dynamic_cta_balance)
         if self.mxfp4:
             if self.radix_threads not in (512, 1024):
                 raise ValueError("MXFP4 block size must be 512 or 1024 threads")
@@ -2840,6 +2991,10 @@ class DSAFusedIndexerKernel:
         self.candidates = bool(candidates)
         self.page_size = int(page_size)
         self.score_width = int(score_width)
+        if self.mxfp4_dynamic_cta_balance and self.score_width > (1 << 30):
+            raise ValueError(
+                "dynamic MXFP4 CTA balancing requires score_width <= 2**30"
+            )
         self.ordered_output = bool(ordered_output)
         self.output_position_capacity = int(output_position_capacity)
         self.state_reset_pdl = bool(state_reset_pdl)
@@ -3476,6 +3631,68 @@ class DSAFusedIndexerKernel:
         s_coop_scalars = storage.coop_scalars.get_tensor(
             cute.make_layout((8,), stride=(1,))
         )
+        if cutlass.const_expr(
+            self.mxfp4
+            and self.mxfp4_dynamic_cta_balance
+            and self.coop_merge_possible
+            and self.selection_groups == 1
+        ):
+            dyn_rows = Int32(q_bytes.shape[0])
+            if (dyn_rows >= Int32(1)) & (dyn_rows <= Int32(32)):
+                if cutlass.const_expr(self.grid_layout == "row_major"):
+                    flat_bid = Int32(bid_y) * Int32(self.ctas_per_group) + bid
+                elif cutlass.const_expr(self.grid_layout == "slice_major"):
+                    flat_bid = bid * Int32(self.ctas_per_group) + Int32(bid_y)
+                else:
+                    flat_bid = bid
+                if tx < Int32(32):
+                    dyn_act = Int32(mxfp4_operands[1][0])
+                    dyn_sw = Int32(mxfp4_operands[4])
+                    r_act = tx < dyn_rows
+                    r_len = Int32(0)
+                    if r_act:
+                        r_len = cutlass.min(Int32(seqlens_per_query[tx]), dyn_act)
+                        if cutlass.const_expr(self.candidates):
+                            r_len = cutlass.min(dyn_sw, Int32(mxfp4_operands[3][tx]))
+                            if (Int32(seqlens_per_query[tx]) <= Int32(0)) | (
+                                dyn_act <= Int32(0)
+                            ):
+                                r_len = Int32(0)
+                        else:
+                            r_len = cutlass.min(r_len, dyn_sw)
+                        if r_len < Int32(0):
+                            r_len = Int32(0)
+                    r_tiles = Int32(
+                        (Int64(r_len) + Int64(self.mxfp4_score_group - 1))
+                        // Int64(self.mxfp4_score_group)
+                    )
+                    r_cap = cutlass.max(Int32(1), r_tiles)
+                    u_id, u_cta, u_cnt = _assign_dynamic_ctas_1warp(
+                        r_tiles,
+                        r_cap,
+                        r_act,
+                        dyn_rows,
+                        dyn_rows * Int32(self.ctas_per_group),
+                        flat_bid,
+                        tx,
+                    )
+                    if tx == Int32(0):
+                        s_coop_scalars[4] = Uint32(u_id)
+                        s_coop_scalars[5] = Uint32(u_cta)
+                        s_coop_scalars[6] = Uint32(u_cnt)
+                cute.arch.sync_threads()
+                dyn_gid = Int32(s_coop_scalars[4])
+                if dyn_gid < Int32(0):
+                    _exit_thread()
+                group_id = dyn_gid
+                q_idx = dyn_gid
+                cta_in_group = Int32(s_coop_scalars[5])
+                ctas_pg = Int32(s_coop_scalars[6])
+            else:
+                if tx == Int32(0):
+                    s_coop_scalars[6] = Uint32(self.ctas_per_group)
+                cute.arch.sync_threads()
+
         s_coop_counters = storage.coop_counters.get_tensor(
             cute.make_layout((2,), stride=(1,))
         )
@@ -3525,7 +3742,9 @@ class DSAFusedIndexerKernel:
                         Int32(_INDEX_HEAD_DIM // 16),
                     ),
                 )
-        if cutlass.const_expr(not self.mxfp4_compact_shared):
+        if cutlass.const_expr(
+            not self.mxfp4_compact_shared and not self.mxfp4_dynamic_cta_balance
+        ):
             w_val = Float32(0.0)
             if tx < Int32(self.padded_q_heads):
                 if tx < num_heads:
@@ -3636,7 +3855,9 @@ class DSAFusedIndexerKernel:
                     q_byte = q_bytes[q_idx, head_idx, col_idx]
                 st_shared_u8(dst_addr, q_byte)
                 q_linear += Int32(self.radix_threads)
-        if cutlass.const_expr(not self.mxfp4_compact_shared):
+        if cutlass.const_expr(
+            not self.mxfp4_compact_shared and not self.mxfp4_dynamic_cta_balance
+        ):
             if tx < Int32(self.padded_q_heads):
                 s_w[tx] = w_val
             cute.arch.sync_threads()
@@ -4323,8 +4544,11 @@ class DSAFusedIndexerKernel:
                 cutlass.min(Int64(page_end) * Int64(_PAGE_SIZE), Int64(seq_len))
             )
             tile_start = span_first
+            mxfp4_cyclic_stride = Int32(self.ctas_per_group * self.mxfp4_score_group)
             if cutlass.const_expr(self.tile_schedule == "cyclic"):
                 span_end = seq_len
+                if cutlass.const_expr(self.mxfp4_dynamic_cta_balance):
+                    mxfp4_cyclic_stride = ctas_pg * Int32(self.mxfp4_score_group)
                 tile_start = Int32(
                     cutlass.min(
                         Int64(cta_in_group) * Int64(self.mxfp4_score_group),
@@ -4463,12 +4687,16 @@ class DSAFusedIndexerKernel:
                     )
                 carry_count += count
                 if cutlass.const_expr(self.tile_schedule == "cyclic"):
-                    tile_start += Int32(
-                        cutlass.min(
-                            Int64(self.ctas_per_group) * Int64(self.mxfp4_score_group),
-                            Int64(span_end) - Int64(tile_start),
+                    if cutlass.const_expr(self.mxfp4_dynamic_cta_balance):
+                        tile_start += mxfp4_cyclic_stride
+                    else:
+                        tile_start += Int32(
+                            cutlass.min(
+                                Int64(self.ctas_per_group)
+                                * Int64(self.mxfp4_score_group),
+                                Int64(span_end) - Int64(tile_start),
+                            )
                         )
-                    )
                 else:
                     tile_start += count
             cute.arch.sync_threads()
@@ -5084,6 +5312,44 @@ class DSAFusedIndexerKernel:
                     )
                     i += Int32(self.radix_threads)
         else:
+            if cutlass.const_expr(
+                self.mxfp4
+                and self.mxfp4_dynamic_cta_balance
+                and self.coop_merge_possible
+                and self.selection_groups == 1
+            ):
+                ctas_pg = Int32(s_coop_scalars[6])
+                if ctas_pg == Int32(1):
+                    if cutlass.const_expr(self.ordered_output):
+                        _mxfp4_order_output(
+                            out_indices,
+                            out_values,
+                            group_id,
+                            s_c0_gindex,
+                            s_c0_values,
+                            tx,
+                            carry_count,
+                            True,
+                            merge_state,
+                            0,
+                            self.output_position_capacity,
+                            self.vector_output_pairs,
+                            threads=self.radix_threads,
+                        )
+                    else:
+                        i = Int32(tx)
+                        while i < topk_static:
+                            is_valid = i < carry_count
+                            out_values[group_id, i] = (
+                                Float32(s_c0_values[i])
+                                if is_valid
+                                else Float32(float("-inf"))
+                            )
+                            out_indices[group_id, i] = (
+                                Int32(s_c0_gindex[i]) if is_valid else Int32(-1)
+                            )
+                            i += Int32(self.radix_threads)
+                    _exit_thread()
             if cutlass.const_expr(self.state_reset_pdl):
                 cute.arch.griddepcontrol_wait()
             # ---- in-kernel cross-CTA merge: runtime-selected strategy ----
@@ -5095,7 +5361,14 @@ class DSAFusedIndexerKernel:
             #     packed slab (no grid barriers; cheaper for few-row/short-K).
             # Both arms index the per-group _COOP_STATE_WORDS state block via
             # _fused_state_offset, so groups taking different arms never collide.
-            if cutlass.const_expr(self.mxfp4):
+            if cutlass.const_expr(
+                self.mxfp4
+                and not (
+                    self.mxfp4_dynamic_cta_balance
+                    and self.coop_merge_possible
+                    and self.selection_groups == 1
+                )
+            ):
                 ctas_pg = Int32(self.ctas_per_group)
             barrier_phase = Int32(0)
             cap = Int32(self.pack_cap)

@@ -612,3 +612,234 @@ def test_m2048_prefill_tuning_bounds_scratch_at_256k_and_1m_context(
     else:
         # HierarchicalFused M=2048 at 1M: 36 MiB fixed + 80 MiB partial (ctas=2) <= 120 MiB.
         assert max_scratch <= 120 * 1024 * 1024
+
+
+def test_sm120_dynamic_cta_and_multiquery_coop_preserve_sm121_invariance():
+    """SM120 enables dynamic CTA balancing and cooperative MQ merge while SM121 stays invariant."""
+    from types import SimpleNamespace
+
+    from b12x.attention import dsa_indexer
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_coop,
+        _multiquery_dense_spec,
+        resolve_fused_mxfp4_kwargs,
+        workspace_layout,
+    )
+    from b12x.attention.dsa_indexer._mxfp4_tuning import default_fused_config
+    from b12x.attention.dsa_indexer._tuning import DsaIndexerConfig
+    from b12x.preparation import DeviceIdentity
+
+    sm120 = SimpleNamespace(
+        identity=DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+    )
+    sm121 = SimpleNamespace(
+        identity=DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    )
+    sm121_wide = SimpleNamespace(
+        identity=DeviceIdentity("nvidia", (12, 1), 170, "NVIDIA GB10")
+    )
+    sm100 = SimpleNamespace(
+        identity=DeviceIdentity("nvidia", (10, 0), 148, "NVIDIA B200")
+    )
+
+    for rows in (1, 4, 8, 16, 32):
+        for width in (16384, 65536, 262144):
+            caps = dsa_indexer.Caps(
+                device="cpu",
+                num_q_heads=32,
+                max_q_rows=rows,
+                max_page_table_width=width // 64,
+                topk=512,
+                page_size=64,
+                cache_format="mxfp4",
+                mode="decode",
+            )
+            query = dsa_indexer.plan(caps).query
+            for non120 in (sm121, sm121_wide, sm100):
+                cfg = DsaIndexerConfig(
+                    backend="native",
+                    mxfp4=default_fused_config(query, non120.identity),
+                )
+                kw = resolve_fused_mxfp4_kwargs(query, cfg, non120)
+                assert kw["mxfp4_dynamic_cta_balance"] is False
+                mq = _multiquery_dense_spec(query, cfg, non120)
+                assert _multiquery_dense_coop(query, non120, mq) is False
+                if mq is not None:
+                    layout = workspace_layout(caps, query, cfg, non120)
+                    views = {name: shape for name, shape, *_ in layout.views}
+                    assert views["merge_state"] == (2,)
+
+            cfg120 = DsaIndexerConfig(
+                backend="native",
+                mxfp4=default_fused_config(query, sm120.identity),
+            )
+            kw120 = resolve_fused_mxfp4_kwargs(query, cfg120, sm120)
+            mq120 = _multiquery_dense_spec(query, cfg120, sm120)
+            coop120 = _multiquery_dense_coop(query, sm120, mq120)
+            if rows == 1:
+                assert kw120["mxfp4_dynamic_cta_balance"] is False
+                assert mq120 is None and coop120 is False
+            elif rows in (4, 8):
+                expected_dyn = (width + 511) // 512 > 2 * cfg120.mxfp4.ctas_per_row
+                assert kw120["mxfp4_dynamic_cta_balance"] is expected_dyn
+                assert mq120 is None
+            else:
+                assert mq120 is not None and coop120 is True
+                layout120 = workspace_layout(caps, query, cfg120, sm120)
+                views120 = {name: shape for name, shape, *_ in layout120.views}
+                assert views120["merge_state"] == (rows * 520,)
+                assert views120["partial_indices"] == (1,)
+
+
+def test_dynamic_cta_balance_validation_and_multiquery_residency_check(monkeypatch):
+    """Validate score_width bound, s_coop_scalars[6] guard parity, and MQ coop residency."""
+    import inspect
+    from types import SimpleNamespace
+
+    from b12x.attention.dsa_indexer import fused_indexer
+    from b12x.attention.dsa_indexer.mxfp4 import MultiQueryFusedMXFP4
+    from b12x.preparation.types import CandidateResourceIneligibleError
+
+    with pytest.raises(ValueError, match=r"score_width <= 2\*\*30"):
+        fused_indexer.DSAFusedIndexerKernel(
+            num_heads_static=32,
+            topk=512,
+            mxfp4=True,
+            ctas_per_group=4,
+            max_seq_capacity=32768,
+            score_width=(1 << 30) + 1,
+            mxfp4_dynamic_cta_balance=True,
+        )
+
+    valid_kernel = fused_indexer.DSAFusedIndexerKernel(
+        num_heads_static=32,
+        topk=512,
+        mxfp4=True,
+        ctas_per_group=4,
+        max_seq_capacity=32768,
+        score_width=1 << 30,
+        mxfp4_dynamic_cta_balance=True,
+    )
+    assert valid_kernel.mxfp4_dynamic_cta_balance is True
+
+    # Prologue must cover runtime_rows == 1 and fall back to ctas_per_group, and merge
+    # must match the exact coop_merge_possible + selection_groups == 1 const_expr guard.
+    kernel_src = inspect.getsource(fused_indexer.DSAFusedIndexerKernel.kernel)
+    assert "(dyn_rows >= Int32(1)) & (dyn_rows <= Int32(32))" in kernel_src
+    assert "s_coop_scalars[6] = Uint32(self.ctas_per_group)" in kernel_src
+    expected_guard = (
+        "self.mxfp4",
+        "self.mxfp4_dynamic_cta_balance",
+        "self.coop_merge_possible",
+        "self.selection_groups == 1",
+    )
+    merge_idx = kernel_src.index("ctas_pg = Int32(s_coop_scalars[6])")
+    # Locate the second occurrence (merge site, after prologue).
+    merge_idx = kernel_src.index("ctas_pg = Int32(s_coop_scalars[6])", merge_idx + 1)
+    merge_window = kernel_src[merge_idx - 220 : merge_idx]
+    for token in expected_guard:
+        assert token in merge_window, f"missing {token} in merge guard"
+
+    mq = MultiQueryFusedMXFP4(
+        heads=64, page_size=64, ctas=8, q_tile=4, cooperative_merge=True
+    )
+    threads, shared_bytes, coop, resident_blocks, ctas = mq._residency_spec()
+    assert (threads, coop, resident_blocks, ctas) == (1024, True, 1, 8)
+    assert shared_bytes > 0
+
+    fake_launcher = SimpleNamespace(
+        _executable=SimpleNamespace(library=1, kernel_info={"mq_local": {}})
+    )
+    ok = fused_indexer.cuda.CUresult.CUDA_SUCCESS
+    monkeypatch.setattr(fused_indexer.cuda, "CUlibrary", lambda lib: lib)
+    monkeypatch.setattr(
+        fused_indexer.cuda, "cuLibraryGetKernel", lambda lib, name: (ok, 1)
+    )
+    monkeypatch.setattr(fused_indexer.cuda, "cuKernelGetFunction", lambda k: (ok, 1))
+    monkeypatch.setattr(
+        fused_indexer.cuda,
+        "cuOccupancyMaxActiveBlocksPerMultiprocessor",
+        lambda fn, blk, smem: (ok, 1),
+    )
+    assert (
+        fused_indexer._check_mxfp4_cooperative_residency(
+            mq, fake_launcher, num_rows=4, num_sms=32
+        )
+        == 1
+    )
+    with pytest.raises(
+        CandidateResourceIneligibleError, match="exceeds compiled kernel residency"
+    ):
+        fused_indexer._check_mxfp4_cooperative_residency(
+            mq, fake_launcher, num_rows=4, num_sms=31
+        )
+
+
+def test_sm120_m128_pack_gather_scratch_and_m_gt_128_fallback_preserve_sm121():
+    """SM120 enables 1-barrier pack-gather scratch for ctas<=10 (M=64..128) and falls back cleanly for M>128."""
+    from types import SimpleNamespace
+
+    from b12x.attention import dsa_indexer
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_coop,
+        _multiquery_dense_spec,
+        workspace_layout,
+    )
+    from b12x.attention.dsa_indexer._mxfp4_tuning import default_fused_config
+    from b12x.attention.dsa_indexer._tuning import DsaIndexerConfig
+    from b12x.preparation import DeviceIdentity
+
+    sm120 = SimpleNamespace(
+        identity=DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+    )
+    sm121 = SimpleNamespace(
+        identity=DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    )
+    for rows in (48, 64, 96, 128, 160):
+        caps = dsa_indexer.Caps(
+            device="cpu",
+            num_q_heads=32,
+            max_q_rows=rows,
+            max_page_table_width=1024,
+            topk=512,
+            page_size=64,
+            cache_format="mxfp4",
+            mode="decode",
+        )
+        query = dsa_indexer.plan(caps).query
+        # SM121 stays 100% invariant
+        cfg121 = DsaIndexerConfig(
+            backend="native", mxfp4=default_fused_config(query, sm121.identity)
+        )
+        mq121 = _multiquery_dense_spec(query, cfg121, sm121)
+        assert _multiquery_dense_coop(query, sm121, mq121) is False
+        ws121 = {
+            n: s for n, s, *_ in workspace_layout(caps, query, cfg121, sm121).views
+        }
+        assert ws121["merge_state"] == (2,)
+
+        # SM120: M=48 uses pure coop radix (partial_indices=(1,)),
+        # M=64..128 (ctas<=10) allocates L2-hot pack-gather partials + coop merge_state,
+        # M=160 (num_groups=40 > 32) safely disables 1-warp coop mode.
+        cfg120 = DsaIndexerConfig(
+            backend="native", mxfp4=default_fused_config(query, sm120.identity)
+        )
+        mq120 = _multiquery_dense_spec(query, cfg120, sm120)
+        coop120 = _multiquery_dense_coop(query, sm120, mq120)
+        ws120 = {
+            n: s for n, s, *_ in workspace_layout(caps, query, cfg120, sm120).views
+        }
+        if rows == 48:
+            assert coop120 is True
+            assert ws120["partial_indices"] == (1,)
+            assert ws120["merge_state"] == (rows * 520,)
+        elif rows in (64, 96, 128):
+            _, ctas = mq120
+            assert coop120 is True and ctas <= 10
+            assert ws120["partial_indices"] == (rows, ctas, 512)
+            assert ws120["partial_values"] == (rows, ctas, 512)
+            assert ws120["partial_counts"] == (rows, ctas)
+            assert ws120["merge_state"] == (rows * 520,)
+        else:
+            assert coop120 is False
+            assert ws120["merge_state"] == (2,)
