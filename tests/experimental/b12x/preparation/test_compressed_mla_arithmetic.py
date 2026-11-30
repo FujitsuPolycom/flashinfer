@@ -20,6 +20,7 @@ from b12x.preparation.session import PreparationJob, _declaration_key
 
 
 DEVICE = DeviceIdentity("nvidia", (12, 0), 188, "SM120")
+DEVICE_SM121 = DeviceIdentity("nvidia", (12, 1), 48, "SM121")
 
 
 def declaration(*, heads=16, mode="decode", indexed=False, arithmetic=None):
@@ -115,8 +116,15 @@ def test_auto_retains_default_candidates_and_query_cache_identity(heads, mode):
         for plan in (implicit, explicit)
     ]
     assert defaults[0] == defaults[1]
-    assert defaults[0].v41_compute_mode == "fp8"
-    assert defaults[0].v41_heads_per_block == (
+    assert defaults[0].v41_compute_mode == "bf16"
+    assert defaults[0].v41_heads_per_block == 16
+    sm121_defaults = [
+        plan.contract.configure(plan.query, device=DEVICE_SM121).default
+        for plan in (implicit, explicit)
+    ]
+    assert sm121_defaults[0] == sm121_defaults[1]
+    assert sm121_defaults[0].v41_compute_mode == "fp8"
+    assert sm121_defaults[0].v41_heads_per_block == (
         8 if mode == "decode" and heads % 16 else 16
     )
     configs = [
@@ -136,7 +144,11 @@ def test_auto_retains_default_candidates_and_query_cache_identity(heads, mode):
 def test_bf16_rejects_direct_or_cached_fp8_configuration(mode):
     auto = declaration(mode=mode)
     constrained = declaration(mode=mode, arithmetic="bf16")
-    fp8 = auto.contract.configure(auto.query, device=DEVICE).default
+    fp8 = next(
+        config
+        for _, config in auto.contract.eligible_plan(auto.query, DEVICE).candidates
+        if config.v41_compute_mode == "fp8"
+    )
     assignment = FrozenMapping(asdict(fp8))
     contract = constrained.contract
     configuration = contract.configure(constrained.query, device=DEVICE)
@@ -158,7 +170,11 @@ def test_compile_payload_rejects_fp8_before_lowering(monkeypatch):
 
     auto = declaration()
     constrained = declaration(arithmetic="bf16")
-    fp8 = auto.contract.configure(auto.query, device=DEVICE).default
+    fp8 = next(
+        config
+        for _, config in auto.contract.eligible_plan(auto.query, DEVICE).candidates
+        if config.v41_compute_mode == "fp8"
+    )
     monkeypatch.setattr(
         _preparation,
         "_lower_launch",
