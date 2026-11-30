@@ -137,3 +137,170 @@ def test_layout_places_variable_length_area_after_two_shot():
     for bad in (1000, (1 << 32) + 4096):
         with pytest.raises(ValueError):
             Layout(4, 2 << 20, 0, bad)
+
+
+def test_ring_bidir_opcodes_credits_bounds_and_fault_guards(tmp_path):
+    """Real C proxy checks: ABI 14 lockstep, opcodes 5..9, credits, half_cap, and guards."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from b12x.comm.roce import _ring_scatter_gather_cute as rsg
+    from b12x.comm.roce._proxy import ABI_VERSION
+
+    assert ABI_VERSION == 14
+    assert rsg.KIND_RING_RS == 7
+    assert rsg.KIND_RING_AG == 8
+    assert rsg.KIND_RING_RSAG == 9
+
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    if compiler is None:
+        pytest.skip("RoCE proxy C checks require a C compiler")
+    proxy_src = Path(rsg.__file__).with_name("_roce_proxy.c")
+    harness = tmp_path / "check_ring_bidir.c"
+    binary = tmp_path / "check_ring_bidir"
+    harness.write_text(
+        r"""
+#include ROCE_PROXY_SOURCE
+#include <assert.h>
+
+static void check_unknown_kind(uint32_t kind) {
+  uint32_t control[ROCE_CTRL_BYTES / sizeof(uint32_t)] = {0};
+  roce_ctx_t ctx = {0};
+  ctx.world = 4;
+  ctx.rank = 0;
+  ctx.region = (uint8_t*)control;
+  ctx.last_seq = 0;
+  control[CTRL_SEQ] = 1;
+  control[CTRL_SLOT_KIND + 1] = kind;
+  atomic_init(&ctx.running, 1);
+  atomic_init(&ctx.failed, 0);
+  proxy_main(&ctx);
+  assert(roce_failed(&ctx));
+  assert(strstr(roce_error(&ctx), "unknown op kind") != NULL);
+}
+
+int main(void) {
+  assert(ROCE_ABI_VERSION == 14);
+  assert(RING_WINDOW == 8);
+  assert(KIND_ONESHOT == 0);
+  assert(KIND_TWOSHOT == 1);
+  assert(KIND_VARLEN == 2);
+  assert(KIND_REDUCE_SCATTER == 3);
+  assert(KIND_GATHER_SHARDS == 4);
+  assert(KIND_RING_RS == 7);
+  assert(KIND_RING_AG == 8);
+  assert(KIND_RING_RSAG == 9);
+
+  assert(KIND_RING2_STEP1 == 5u);
+  assert(KIND_RING2_STEP2 == 6u);
+  // Unknown opcodes above KIND_RING_RSAG must fail loudly.
+  check_unknown_kind(10u);
+
+  // Same-family and cross-family credit_phases checks.
+  assert(credit_phases(KIND_ONESHOT, KIND_RING_RS) == 0u);
+  assert(credit_phases(KIND_ONESHOT, KIND_RING_AG) == 0u);
+  assert(credit_phases(KIND_RING2_STEP1, KIND_RING_RS) == 0u);
+  assert(credit_phases(KIND_RING2_STEP2, KIND_RING_AG) == 0u);
+  assert(credit_phases(KIND_RING_RS, KIND_RING_RS) == CREDIT_RS);
+  assert(credit_phases(KIND_RING_RS, KIND_RING_RSAG) == CREDIT_RS);
+  assert(credit_phases(KIND_RING_RS, KIND_RING_AG) == 0u);
+  assert(credit_phases(KIND_RING_AG, KIND_RING_AG) == CREDIT_AG);
+  assert(credit_phases(KIND_RING_RSAG, KIND_RING_AG) == CREDIT_AG);
+  assert(credit_phases(KIND_RING_AG, KIND_RING_RS) == 0u);
+  assert(credit_phases(KIND_REDUCE_SCATTER, KIND_RING_RS) == CREDIT_RS);
+  assert(credit_phases(KIND_REDUCE_SCATTER, KIND_RING_AG) == CREDIT_AG);
+  assert(credit_phases(KIND_TWOSHOT, KIND_RING_RSAG) == CREDIT_RS);
+  assert(credit_phases(KIND_RING_RS, KIND_REDUCE_SCATTER) == CREDIT_RS);
+  assert(credit_phases(KIND_RING_AG, KIND_GATHER_SHARDS) == CREDIT_AG);
+  assert(credit_phases(KIND_RING_RSAG, KIND_TWOSHOT) == CREDIT_RS);
+
+  // ring_dir_shard_bounds contiguous coverage across closed-ring world sizes.
+  int worlds[] = {3, 4, 5, 8};
+  for (int wi = 0; wi < 4; wi++) {
+    roce_ctx_t ctx = {0};
+    ctx.world = worlds[wi];
+    uint32_t total = (uint32_t)(2 * ctx.world * 17);
+    for (int dir = 0; dir < 2; dir++) {
+      uint32_t expect = dir == 0 ? 0u : total / 2u;
+      for (int sh = 0; sh < ctx.world; sh++) {
+        uint32_t first = 0, end = 0;
+        ring_dir_shard_bounds(&ctx, dir, sh, total, &first, &end);
+        assert(first == expect);
+        assert(end > first);
+        expect = end;
+      }
+      assert(expect == (dir == 0 ? total / 2u : total));
+    }
+  }
+
+  // run_ring_bidir_op fault guards fail cleanly before any NIC post.
+  uint32_t control[ROCE_CTRL_BYTES / sizeof(uint32_t)] = {0};
+  uint8_t dummy_ring = 1;
+  roce_ctx_t ctx = {0};
+  ctx.region = (uint8_t*)control;
+  ctx.world = 4;
+  ctx.rank = 0;
+  ctx.pipe_bytes = 64u << 20;
+  ctx.shard_cap = 16u << 20;
+
+  // ring == NULL rejected.
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "invalid ring_bidir") != NULL);
+
+  // ring_open rejected.
+  ctx.ring = &dummy_ring;
+  ctx.ring_open = 1;
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  ctx.ring_open = 0;
+
+  // world < 3 rejected.
+  ctx.world = 2;
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  ctx.world = 4;
+
+  // (W - 1) * chunks > ROCE_MAX_CHUNKS rejected.
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 22, PIPE_PHASE_RS, 0) == -1);
+
+  // Insufficient chunk coverage rejected.
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 4, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "chunk coverage") != NULL);
+
+  // Half-shard capacity overflow rejected before entering polling loop.
+  ctx.shard_cap = 256;
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 1, PIPE_PHASE_RS, 0) == -1);
+  assert(strstr(ctx.err, "half_cap") != NULL);
+  ctx.shard_cap = 16u << 20;
+
+  // Zero phases rejected.
+  assert(run_ring_bidir_op(&ctx, 1, 4096, 32, 1, 0, 0) == -1);
+
+  printf("OK\n");
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            compiler,
+            "-std=gnu11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            f'-DROCE_PROXY_SOURCE="{proxy_src}"',
+            str(harness),
+            "-libverbs",
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 and "infiniband/verbs.h" in proc.stderr:
+        pytest.skip("libibverbs headers not available")
+    assert proc.returncode == 0, proc.stderr
+    run = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+    assert run.stdout.strip() == "OK"
