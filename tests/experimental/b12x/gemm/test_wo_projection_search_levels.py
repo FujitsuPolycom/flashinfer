@@ -262,3 +262,89 @@ def test_a16_split_k_flags_zeroed_on_current_stream_when_stream_none(
     assert calls[0][0] == "a" and calls[0][2] is None
     assert torch.equal(calls[0][1], torch.zeros_like(flags))
     assert calls[1] == ("b", None)
+
+
+@pytest.mark.parametrize(
+    "groups,group_width,rank,hidden,max_tokens,expected_backend,expected_woa,expected_wob",
+    [
+        # M <= 8 unchanged (8, 8)
+        (2, 4096, 1024, 5120, 1, "a16_tc_gemv", 8, 8),
+        (2, 4096, 1024, 5120, 8, "a16_tc_gemv", 8, 8),
+        # DSV4.1 TP4 (K_b=2048): decoupled (8, 4) across M=9..23, mxfp8 from M=24
+        (2, 4096, 1024, 5120, 9, "a16_tc_gemv", 8, 4),
+        (2, 4096, 1024, 5120, 16, "a16_tc_gemv", 8, 4),
+        (2, 4096, 1024, 5120, 23, "a16_tc_gemv", 8, 4),
+        (2, 4096, 1024, 5120, 24, "mxfp8", 4, 4),
+        (2, 4096, 1024, 5120, 32, "mxfp8", 4, 4),
+        # DSV4.1 TP8 (K_b=1024): decoupled (8, 4) across M=9..24
+        (1, 4096, 1024, 5120, 10, "a16_tc_gemv", 8, 4),
+        (1, 4096, 1024, 5120, 24, "a16_tc_gemv", 8, 4),
+        # DSV4.1 TP2 (K_b=4096, wob_ctas=320 <= 2*SM): both (8, 8) across M=9..15, mxfp8 from M=16
+        (4, 4096, 1024, 5120, 12, "a16_tc_gemv", 8, 8),
+        (4, 4096, 1024, 5120, 15, "a16_tc_gemv", 8, 8),
+        (4, 4096, 1024, 5120, 24, "mxfp8", 4, 4),
+        # TP2 wide hidden (h=6144, wob_ctas=384 > 2*170): wo_a=8, wo_b=4 for M=9..15, mxfp8 from M=16
+        (4, 4096, 1024, 6144, 15, "a16_tc_gemv", 8, 4),
+        (4, 4096, 1024, 6144, 16, "mxfp8", 4, 4),
+        # DSV4.1 TP1 (woa_ctas=512 > 2*170, K_b=8192): stays (4, 4) for M=9..15, mxfp8 from M=16
+        (8, 4096, 1024, 5120, 15, "a16_tc_gemv", 4, 4),
+        (8, 4096, 1024, 5120, 16, "mxfp8", 4, 4),
+        # Narrow gw=2048 (64 CTAs <= 0.6*SM): wo_a=8 for M<=16, reverts to 4 at M=20
+        (2, 2048, 512, 4096, 16, "a16_tc_gemv", 8, 4),
+        (2, 2048, 512, 4096, 20, "a16_tc_gemv", 4, 4),
+        # Wider gw=2048 (128 CTAs > 0.6*SM): stays (4, 4)
+        (4, 2048, 512, 5120, 12, "a16_tc_gemv", 4, 4),
+        # Non-8-divisible chunk count (gw=1280 -> 20 chunks): stays (4, 4)
+        (2, 1280, 512, 4096, 12, "a16_tc_gemv", 4, 4),
+    ],
+)
+def test_sm120_a16_wo_default_decoupled_warps_and_sm121_invariance(
+    groups,
+    group_width,
+    rank,
+    hidden,
+    max_tokens,
+    expected_backend,
+    expected_woa,
+    expected_wob,
+):
+    from b12x.preparation import DeviceIdentity
+
+    sm120 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    hpg = group_width // 512 if group_width % 512 == 0 else group_width // 256
+    nope = (group_width // hpg) - 64
+    q = WoProjectionQuery(
+        dtype="bfloat16",
+        max_tokens=max_tokens,
+        groups=groups,
+        group_width=group_width,
+        rank=rank,
+        hidden=hidden,
+        operation="inv_rope",
+        heads_per_group=hpg,
+        nope_dim=nope,
+        rope_dim=64,
+        cos_sin_dtype="float32",
+    )
+    cfg_120 = TUNING.default_config(q, sm120)
+    assert cfg_120.backend == expected_backend
+    assert cfg_120.wo_a_split_k == 1
+    assert cfg_120.wo_a_warps == expected_woa
+    assert cfg_120.wo_b_warps == expected_wob
+    if expected_backend == "a16_tc_gemv":
+        assert cfg_120.decode_tile_n == 16
+    else:
+        assert cfg_120 == WoProjectionConfig(backend="mxfp8")
+    TUNING.validate_config(q, cfg_120, sm120)
+    TUNING.parameter_space(q, sm120).validate(TUNING.config_payload(cfg_120))
+
+    # SM121 (GB10) must remain 100% invariant (8, 8 for M<=8; 4, 4 for M>8)
+    cfg_121 = TUNING.default_config(q, sm121)
+    expected_121 = 8 if max_tokens <= 8 else 4
+    assert cfg_121.backend == "a16_tc_gemv"
+    assert cfg_121.decode_tile_n == (32 if max_tokens >= 25 else 16)
+    assert cfg_121.wo_a_split_k == 1
+    assert cfg_121.wo_a_warps == expected_121
+    assert cfg_121.wo_b_warps == expected_121
+    TUNING.validate_config(q, cfg_121, sm121)
