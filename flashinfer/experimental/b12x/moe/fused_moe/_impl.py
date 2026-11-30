@@ -2485,6 +2485,8 @@ _MICRO_DYNAMIC_CUTOVER_PAIRS_DEFAULT = 64
 # ceiling. Micro is correct for any 1<=m<=8 (not just powers of two).
 _MICRO_MAX_TOKENS = 8
 _COMPACT_W4A8_MAX_TOKENS = 64
+_COMPACT_W4A8_SPARSE_MAX_TOKENS = 170
+_COMPACT_W4A8_SPARSE_MAX_ROWS_PER_EXPERT = 4
 _COMPACT_W4A8_MAX_TOKENS_SM121 = 16
 # Prepared MXFP4 decode keeps the shared-input producer through M=8, while
 # pair-direct routing wins through M=4 for the common top-k=8 regime.
@@ -2896,16 +2898,29 @@ def _w4a8_mx_micro_preferred(
         else _COMPACT_W4A8_MAX_TOKENS
     )
     if query.source_format == "fp4_e8m0_k32" and query.intermediate_size % 128 == 64:
-        from b12x.moe._shared.kernels.w4a8_compact_micro import _COALESCED_MAX_PAIRS
+        from b12x.moe._shared.kernels.w4a8_compact_micro import (
+            _COALESCED_MAX_PAIRS,
+            _COALESCED_MAX_TOKENS,
+        )
 
-        if (
-            query.num_tokens > compact_max_tokens
-            or query.routed_rows > _COALESCED_MAX_PAIRS
-        ):
-            # No-tune heuristic: coalesced compact decode stays on the micro
-            # kernel through 64 tokens (at most 1024 routed pairs) on SM120 and
-            # 16 tokens on SM121.
+        if query.routed_rows > _COALESCED_MAX_PAIRS:
             return False
+        if query.num_tokens > compact_max_tokens:
+            # No-tune heuristic: SM120 extends coalesced 8-column compact micro
+            # through the 170-token / 1024-pair coalesced ceiling when average
+            # expert density stays sparse (<= 4 routed rows per expert), while
+            # denser small-E shapes stay on grouped M16 dynamic to avoid
+            # 8-column group splitting. Non-SM120 devices (including GB10 SM121
+            # at 16 tokens) remain unchanged.
+            sparse_sm120_coalesced = (
+                capability == (12, 0)
+                and query.num_tokens
+                <= min(_COMPACT_W4A8_SPARSE_MAX_TOKENS, _COALESCED_MAX_TOKENS)
+                and query.routed_rows
+                <= _COMPACT_W4A8_SPARSE_MAX_ROWS_PER_EXPERT * query.num_experts
+            )
+            if not sparse_sm120_coalesced:
+                return False
     return not (
         capability == (12, 1)
         and query.num_tokens >= 3
