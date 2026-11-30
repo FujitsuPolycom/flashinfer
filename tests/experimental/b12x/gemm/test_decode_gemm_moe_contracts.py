@@ -474,15 +474,19 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
     from b12x.moe.fused_moe._impl import (
         _COMPACT_W4A8_MAX_TOKENS,
         _COMPACT_W4A8_MAX_TOKENS_SM121,
+        _COMPACT_W4A8_SPARSE_MAX_ROWS_PER_EXPERT,
+        _COMPACT_W4A8_SPARSE_MAX_TOKENS,
     )
     from b12x.moe.fused_moe._tuning import TUNING as MOE_TUNING
     from tests.experimental.b12x.moe.test_compact_w4a8_backend_race import _query
 
     assert 8 <= _COMPACT_W4A8_MAX_TOKENS <= 64
+    assert _COMPACT_W4A8_SPARSE_MAX_TOKENS == 170
+    assert _COMPACT_W4A8_SPARSE_MAX_ROWS_PER_EXPERT == 4
     assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 16
 
-    # SM120: micro through _COMPACT_W4A8_MAX_TOKENS, dynamic M16 above the
-    # threshold; inline CSF enabled by default.
+    # SM120: sparse E=384 k=6 stays on coalesced micro through 170 tokens
+    # (1020 pairs, <= 4 rows/expert), then switches to grouped M16 dynamic.
     sm120_tokens = (
         1,
         4,
@@ -492,12 +496,14 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
         16,
         _COMPACT_W4A8_MAX_TOKENS,
         _COMPACT_W4A8_MAX_TOKENS + 1,
-        64,
+        96,
         128,
+        _COMPACT_W4A8_SPARSE_MAX_TOKENS,
+        _COMPACT_W4A8_SPARSE_MAX_TOKENS + 1,
     )
     for tokens in sm120_tokens:
         cfg = MOE_TUNING.default_config(_query(tokens), RTX)
-        if tokens <= _COMPACT_W4A8_MAX_TOKENS:
+        if tokens <= _COMPACT_W4A8_SPARSE_MAX_TOKENS:
             assert cfg.backend == "micro"
         else:
             assert cfg.backend == "dynamic"
@@ -505,14 +511,22 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
             assert cfg.dynamic_route_mode == "grouped"
         assert cfg.csf_inline_scales is True
 
+    # Dense small-E shapes (routed_rows > 4 * num_experts) stay capped at 64
+    # tokens on SM120 to avoid 8-column group splitting vs grouped M16 dynamic.
+    for tokens in (64, 65, 128):
+        cfg = MOE_TUNING.default_config(
+            _query(tokens, num_experts=32, route_num_experts=32), RTX
+        )
+        expected = "micro" if tokens <= _COMPACT_W4A8_MAX_TOKENS else "dynamic"
+        assert cfg.backend == expected
+
     # High-density prefill amortizes expansion (routed_rows > 16 * 384).
     cfg_prefill = MOE_TUNING.default_config(_query(2048), RTX)
     assert cfg_prefill.backend == "dynamic"
     assert cfg_prefill.csf_inline_scales is False
 
-    # SM121 (GB10 Spark): coalesced micro through _COMPACT_W4A8_MAX_TOKENS_SM121,
-    # dynamic M16 above the threshold.
-    for tokens in (4, 7, 8, 16, 17):
+    # SM121 (GB10 Spark): coalesced micro remains capped at 16 tokens.
+    for tokens in (4, 7, 8, 16, 17, 64, 128):
         cfg = MOE_TUNING.default_config(_query(tokens), GB10)
         expected = "micro" if tokens <= _COMPACT_W4A8_MAX_TOKENS_SM121 else "dynamic"
         assert cfg.backend == expected
