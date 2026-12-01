@@ -14,12 +14,21 @@ class DetectedDevice:
     uuid: str | None = None
     max_shared_memory_per_block: int | None = None
     max_shared_memory_per_multiprocessor: int | None = None
+    l2_cache_size: int | None = None
 
 
 _DEVICE_CACHE: dict[int, DeviceIdentity] = {}
 _DEVICE_UUID_CACHE: dict[int, str] = {}
 _DEVICE_SHARED_MEMORY_CACHE: dict[int, int] = {}
 _DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE: dict[int, int] = {}
+_DEVICE_L2_CACHE_SIZE_CACHE: dict[int, int] = {}
+
+
+def _read_l2_cache_bytes(properties: object) -> int:
+    raw_l2 = getattr(properties, "L2_cache_size", None)
+    if isinstance(raw_l2, bool) or not isinstance(raw_l2, int) or raw_l2 <= 0:
+        raise RuntimeError("CUDA L2 cache size is unavailable")
+    return int(raw_l2)
 
 
 def detect_device(device: object | None = None) -> DetectedDevice:
@@ -43,11 +52,13 @@ def detect_device(device: object | None = None) -> DetectedDevice:
     max_multiprocessor_shared_memory = _DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE.get(
         ordinal
     )
+    l2_cache_size = _DEVICE_L2_CACHE_SIZE_CACHE.get(ordinal)
     if (
         identity is None
         or uuid is None
         or max_shared_memory is None
         or max_multiprocessor_shared_memory is None
+        or l2_cache_size is None
     ):
         properties = torch.cuda.get_device_properties(ordinal)
         if identity is None:
@@ -82,12 +93,16 @@ def detect_device(device: object | None = None) -> DetectedDevice:
             _DEVICE_MULTIPROCESSOR_SHARED_MEMORY_CACHE[ordinal] = (
                 max_multiprocessor_shared_memory
             )
+        if l2_cache_size is None:
+            l2_cache_size = _read_l2_cache_bytes(properties)
+            _DEVICE_L2_CACHE_SIZE_CACHE[ordinal] = l2_cache_size
     return DetectedDevice(
         ordinal=ordinal,
         identity=identity,
         uuid=uuid,
         max_shared_memory_per_block=max_shared_memory,
         max_shared_memory_per_multiprocessor=max_multiprocessor_shared_memory,
+        l2_cache_size=l2_cache_size,
     )
 
 

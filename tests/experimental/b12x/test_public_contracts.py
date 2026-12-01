@@ -229,7 +229,7 @@ def test_worker_initializer_hook_and_preparation_public_api(tmp_path):
     cache = SelectionCache(
         tmp_path,
         {
-            "schema_version": 23,
+            "schema_version": 24,
             "tuning_cache_version": 1,
         },
     )

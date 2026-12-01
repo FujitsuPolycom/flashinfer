@@ -11,6 +11,7 @@ from pathlib import Path
 
 import _flashinfer_filelock as filelock
 
+from .device import _read_l2_cache_bytes
 from .types import FrozenMapping
 
 
@@ -53,15 +54,17 @@ def cache_identity(
         # memory is excluded for the same reason: those two labels report it
         # several MiB apart. The name is still read above so an unusable device
         # fails closed.
+        l2_cache_size = _read_l2_cache_bytes(properties)
         return {
-            "schema_version": 23,
+            "schema_version": 24,
             "tuning_cache_version": version,
-            "measurement": "stream_gated_events_v3"
+            "measurement": "stream_gated_events_v4"
             if cache_policy == "cold"
-            else "stream_gated_events_v3_warm",
+            else "stream_gated_events_v4_warm",
             "namespace": dict(namespace),
             "compute_capability": [int(properties.major), int(properties.minor)],
             "sm_count": int(properties.multi_processor_count),
+            "l2_cache_size": l2_cache_size,
         }
 
 
@@ -70,8 +73,8 @@ class SelectionCache:
 
     def __init__(self, root: str | Path, identity: Mapping[str, object]):
         self.identity = json.loads(_json(identity))
-        if self.identity.get("schema_version") != 23:
-            raise ValueError("preparation selection cache requires schema 23")
+        if self.identity.get("schema_version") != 24:
+            raise ValueError("preparation selection cache requires schema 24")
         version = self.identity.get("tuning_cache_version")
         if type(version) is not int or version <= 0:
             raise ValueError("selection cache requires a positive tuning_cache_version")

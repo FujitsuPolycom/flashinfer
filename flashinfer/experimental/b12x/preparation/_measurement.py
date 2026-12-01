@@ -16,6 +16,7 @@ from b12x._lib.compile_plan import (
     observe_programs,
     record_program,
 )
+from .device import _read_l2_cache_bytes
 from .types import _prime, _close_all, call_scope
 
 # Surviving candidates complete three scored rounds within the leader margin.
@@ -23,6 +24,13 @@ SURVIVOR_ROUNDS = 3
 ELIMINATION_MARGIN = 1.10
 DEFAULT_SAMPLES = 2
 ROUND_BUDGET_US = 256.0
+# Clean read-evict and rotating-layer Cold-L2 constants (derived strictly from L2 size).
+MIN_L2_EVICT_MULTIPLIER = 2
+ROTATING_MIN_CALLS = 8
+TIER2_SHORT_KERNEL_US = 32.0
+TIER2_MIN_SAMPLES = 4
+TIER2_MAX_SAMPLES = 6
+MAX_COLD_SPLIT_REPETITIONS = 4
 # Two-sided 99% Student-t critical values, rounded upward, at five planned looks.
 COLLECTIVE_MAX_ROUNDS = 15
 _COLLECTIVE_T_CRITICAL = {3: 9.925, 6: 4.033, 9: 3.356, 12: 3.106, 15: 2.977}
@@ -40,26 +48,94 @@ def _collective_pair_separated(values):
     return abs(mean) > radius and mean * median_difference > 0
 
 
-def capture_benchmark_call(call, *, repetitions=1):
+def _device_l2_cache_bytes(device: object) -> int:
+    import torch
+
+    properties = torch.cuda.get_device_properties(device)
+    return _read_l2_cache_bytes(properties)
+
+
+def _cold_flush_bytes(l2_bytes: int) -> int:
+    return ((max(MIN_L2_EVICT_MULTIPLIER * l2_bytes, 64 << 20) + 3) // 4) * 4
+
+
+def rotating_repetition_count(call, *, l2_cache_bytes: int) -> tuple[int, bool]:
+    """Choose deterministic Tier-1 rotating call count and zero-flush eligibility."""
+    rotating = getattr(call, "rotating_calls", ())
+    count_available = len(rotating)
+    if count_available < 2:
+        return 1, False
+    if type(l2_cache_bytes) is not int or l2_cache_bytes <= 0:
+        raise ValueError("l2_cache_bytes must be a positive integer")
+    working_set_bytes = int(getattr(call, "working_set_bytes", 0))
+    if working_set_bytes <= 0:
+        return min(count_available, ROTATING_MIN_CALLS), False
+    min_evict_span = MIN_L2_EVICT_MULTIPLIER * l2_cache_bytes
+    zero_flush_needed = max(
+        ROTATING_MIN_CALLS,
+        1 + math.ceil(min_evict_span / working_set_bytes),
+    )
+    if count_available >= zero_flush_needed:
+        return zero_flush_needed, True
+    # Hybrid Tier-1b runs an explicit >= 2x L2 clean read-evict before each pass,
+    # so ROTATING_MIN_CALLS disjoint layers already provide full Cold-L2 isolation
+    # and sub-quantum timer resolution without paying 40-layer bind/dispatch cost.
+    return min(count_available, ROTATING_MIN_CALLS), False
+
+
+def capture_benchmark_call(call, *, repetitions=1, cache_policy="warm", prime_passes=2):
     """Explicitly capture the timed operation, retaining live sample producers."""
     import torch
 
     if type(repetitions) is not int or repetitions <= 0:
         raise ValueError("benchmark repetitions must be a positive integer")
+    if cache_policy not in ("cold", "warm"):
+        raise ValueError("cache_policy must be cold or warm")
+    rotating = call.rotating_calls
+    if rotating:
+        if cache_policy == "cold" and repetitions > len(rotating):
+            raise ValueError(
+                "cold-L2 capture forbids repetitions exceeding len(rotating_calls)"
+            )
+        graph_repetitions = repetitions
+        cold_repetitions = 1
+    elif cache_policy == "cold" and repetitions > 1:
+        # Never capture identical back-to-back calls inside one un-evicted graph
+        # under cache_policy="cold"; split into per-invocation evicted samples.
+        graph_repetitions = 1
+        cold_repetitions = repetitions
+    else:
+        graph_repetitions = repetitions
+        cold_repetitions = 1
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     try:
         with torch.cuda.stream(stream):
-            for _ in range(2):
-                _prime(call)
+            if rotating:
+                prime_slice = rotating[: min(graph_repetitions, len(rotating))]
+                for _ in range(prime_passes):
+                    with call_scope():
+                        if call.reset is not None:
+                            call.reset()
+                        if call.produce is not None:
+                            call.produce()
+                        for fn in prime_slice:
+                            fn()
+            else:
+                for _ in range(2):
+                    _prime(call)
         stream.synchronize()
         context = (
             nullcontext() if call.capture_context is None else call.capture_context()
         )
         with context, call_scope(), torch.cuda.graph(graph, stream=stream):
-            for _ in range(repetitions):
-                call.invoke()
+            if rotating:
+                for idx in range(graph_repetitions):
+                    rotating[idx % len(rotating)]()
+            else:
+                for _ in range(graph_repetitions):
+                    call.invoke()
     except BaseException:
         try:
             graph.reset()
@@ -78,13 +154,18 @@ def capture_benchmark_call(call, *, repetitions=1):
             if call.close is not None:
                 call.close()
 
+    captured_rotating = (
+        rotating[:graph_repetitions] if (rotating and graph_repetitions >= 2) else ()
+    )
     return replace(
         call,
         run=graph.replay,
         owners=(call, graph, stream),
         close=close,
         capture_safe=True,
-        benchmark_repetitions=repetitions,
+        benchmark_repetitions=graph_repetitions,
+        cold_repetitions=cold_repetitions,
+        rotating_calls=captured_rotating,
     )
 
 
@@ -242,12 +323,16 @@ class _TimedCall:
         gate,
         *,
         repetitions=1,
+        rotating_slice=(),
+        zero_flush=False,
     ):
         import torch
 
         self.repetitions = repetitions
         self.call, self.eviction = call, eviction
         self.gate = gate
+        self.rotating_slice = tuple(rotating_slice)
+        self.zero_flush = bool(zero_flush)
         self.producers = call.benchmark_producers or (call.produce,)
         self.events = tuple(
             (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
@@ -256,6 +341,13 @@ class _TimedCall:
         for pair in self.events:
             for event in pair:
                 event.record()
+
+    def _invoke_body(self):
+        if self.rotating_slice:
+            for fn in self.rotating_slice:
+                fn()
+        else:
+            self.call.invoke()
 
     def prepare_sample(self, index):
         from .types import call_scope
@@ -272,11 +364,11 @@ class _TimedCall:
 
         with call_scope():
             if index is None:
-                self.call.invoke()
+                self._invoke_body()
             else:
                 start, end = self.events[index]
                 start.record(stream)
-                self.call.invoke()
+                self._invoke_body()
                 end.record(stream)
 
     def replay(self, *, align=False):
@@ -301,6 +393,7 @@ class _TimedCall:
         self.call = self.eviction = self.gate = None
         self.events = ()
         self.producers = ()
+        self.rotating_slice = ()
 
 
 @dataclass
@@ -314,12 +407,14 @@ class PreparedRace:
     latest_round_us: tuple[float, ...] = ()
     gate: object = None
     collective_gate: object = None
+    cache_policy: str = "cold"
     _closed: bool = field(default=False, init=False)
 
     def close(self):
         if self._closed:
             return
         self._closed = True
+        self.eviction = None
         closers = [] if self.collective_gate is None else [self.collective_gate.close]
         if self.gate is not None:
             closers.append(self.gate.close)
@@ -334,29 +429,153 @@ class RaceMeasurements:
     scoring_start_round: int = 0
 
 
-def _l2_flush_fn(device: object, *, enabled: bool):
+def _borrowed_read_evict_fn(
+    device: object,
+    flush_bytes: int,
+    eviction_sources,
+    *,
+    exclude_storages=frozenset(),
+    l2_bytes: int = 0,
+):
+    import torch
+
+    if not eviction_sources:
+        return None
+    resolved = torch.device(device)
+    target_ordinal = (
+        int(torch.cuda.current_device()) if resolved.index is None else resolved.index
+    )
+    excluded = frozenset(exclude_storages)
+    best_by_ptr: dict[int, tuple[int, int, int, object]] = {}
+    for tensor in eviction_sources:
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or not tensor.is_cuda
+            or tensor.device.index != target_ordinal
+            or not tensor.is_contiguous()
+        ):
+            continue
+        elem_size = int(tensor.element_size())
+        tensor_nbytes = int(tensor.numel()) * elem_size
+        if tensor_nbytes < 4:
+            continue
+        storage = tensor.untyped_storage()
+        storage_ptr = int(storage.data_ptr())
+        if storage_ptr == 0 or storage_ptr in excluded or (storage_ptr % 4) != 0:
+            continue
+        byte_offset = int(tensor.storage_offset()) * elem_size
+        if (
+            byte_offset < 0
+            or (byte_offset % 4) != 0
+            or byte_offset + tensor_nbytes > int(storage.nbytes())
+        ):
+            continue
+        prev = best_by_ptr.get(storage_ptr)
+        if prev is None or tensor_nbytes > prev[0]:
+            best_by_ptr[storage_ptr] = (
+                tensor_nbytes,
+                storage_ptr,
+                byte_offset,
+                storage,
+            )
+    # Prefer the largest contiguous resident tensors to minimize reduction launches.
+    candidates = sorted(best_by_ptr.values(), key=lambda item: item[0], reverse=True)
+    views = []
+    chosen_ptrs = []
+    covered = 0
+    for tensor_nbytes, storage_ptr, byte_offset, storage in candidates:
+        remaining = flush_bytes - covered
+        usable = min(tensor_nbytes, ((remaining + 3) // 4) * 4)
+        count = usable // 4
+        if count <= 0:
+            continue
+        view = torch.empty(0, dtype=torch.int32, device=resolved).set_(
+            storage, byte_offset // 4, (count,)
+        )
+        views.append(view)
+        chosen_ptrs.append(storage_ptr)
+        covered += count * 4
+        if covered >= flush_bytes:
+            break
+    if covered < flush_bytes:
+        return None
+    reduction = torch.empty((), dtype=torch.int32, device=resolved)
+    tuple_views = tuple(views)
+
+    def flush() -> None:
+        for view in tuple_views:
+            torch.sum(view, dim=0, dtype=torch.int32, out=reduction)
+
+    flush.eviction_bytes = covered
+    flush.l2_cache_bytes = l2_bytes
+    flush.borrowed = True
+    flush.eviction_kind = "borrowed_read"
+    flush.view_count = len(tuple_views)
+    flush.source_storage_ptrs = frozenset(chosen_ptrs)
+    return flush
+
+
+def _l2_flush_fn(
+    device: object,
+    *,
+    enabled: bool,
+    eviction_sources=(),
+    exclude_storages=frozenset(),
+):
     if not enabled:
         return None
     import torch
 
-    properties = torch.cuda.get_device_properties(device)
-    flush_bytes = max(2 * int(properties.L2_cache_size), 64 << 20)
-    try:
-        free_bytes, _ = torch.cuda.mem_get_info(device)
-    except Exception:
-        free_bytes = None
-    if free_bytes is not None and free_bytes < flush_bytes + (64 << 20):
-        flush_bytes = max(32 << 20, min(flush_bytes, int(free_bytes) - (64 << 20)))
-    buffer = torch.ones(
-        (flush_bytes + 3) // 4,
-        dtype=torch.float32,
-        device=device,
+    l2_bytes = _device_l2_cache_bytes(device)
+    flush_bytes = _cold_flush_bytes(l2_bytes)
+    borrowed = _borrowed_read_evict_fn(
+        device,
+        flush_bytes,
+        eviction_sources,
+        exclude_storages=exclude_storages,
+        l2_bytes=l2_bytes,
     )
-    reduction = torch.empty((), dtype=torch.float32, device=device)
+    if borrowed is not None:
+        return borrowed
+
+    def _allocate():
+        buf = torch.ones(
+            flush_bytes // 4,
+            dtype=torch.float32,
+            device=device,
+        )
+        red = torch.empty((), dtype=torch.float32, device=device)
+        return buf, red
+
+    try:
+        buffer, reduction = _allocate()
+    except (RuntimeError, MemoryError) as first_error:
+        # Driver mem_get_info can be low while PyTorch's caching allocator holds
+        # free blocks; release cached blocks and retry once before failing closed.
+        try:
+            torch.cuda.empty_cache()
+            buffer, reduction = _allocate()
+        except (RuntimeError, MemoryError) as error:
+            try:
+                free_bytes, _ = torch.cuda.mem_get_info(device)
+                free_detail = f", driver free={int(free_bytes)} bytes"
+            except Exception:
+                free_detail = ""
+            raise MemoryError(
+                f"cold-L2 clean read eviction requires {flush_bytes} bytes "
+                f"(>= {MIN_L2_EVICT_MULTIPLIER}x L2={l2_bytes}{free_detail}) "
+                f"and no sufficient borrowed read-only eviction source is registered: {error}"
+            ) from first_error
 
     def flush() -> None:
         torch.sum(buffer, dim=0, out=reduction)
 
+    flush.eviction_bytes = flush_bytes
+    flush.l2_cache_bytes = l2_bytes
+    flush.borrowed = False
+    flush.eviction_kind = "allocated_read"
+    flush.view_count = 1
+    flush.source_storage_ptrs = frozenset()
     return flush
 
 
@@ -369,6 +588,9 @@ def prepare_race_steps(
     eviction=None,
     cache_policy="cold",
     repetitions=1,
+    eviction_sources=(),
+    exclude_storages=frozenset(),
+    l2_cache_bytes=None,
 ):
     """Prepare event pairs for asynchronous calls on the current CUDA stream."""
     import torch
@@ -381,45 +603,142 @@ def prepare_race_steps(
         raise ValueError("candidate races require an activation-producing context")
     if type(repetitions) is not int or repetitions <= 0:
         raise ValueError("benchmark repetitions must be a positive integer")
+    all_rotating = all(bool(call.rotating_calls) for call in calls)
+    if (
+        cache_policy == "cold"
+        and not all_rotating
+        and (repetitions > 1 or any(call.benchmark_repetitions > 1 for call in calls))
+    ):
+        raise ValueError(
+            "cold-L2 measurement forbids repetitions > 1 without disjoint rotating_calls"
+        )
     workload_counts = {len(call.benchmark_producers) or 1 for call in calls}
     if len(workload_counts) != 1:
         raise ValueError(
             "candidate races require the same workload count for every candidate"
         )
-    sample_count = samples * workload_counts.pop()
+    effective_samples = samples
+    if cache_policy == "cold" and not all_rotating:
+        max_cold_reps = max(call.cold_repetitions for call in calls)
+        if max_cold_reps > 1:
+            effective_samples = max(
+                samples, min(max_cold_reps, MAX_COLD_SPLIT_REPETITIONS)
+            )
+    sample_count = effective_samples * workload_counts.pop()
     timers = []
     gate = None
     completed = False
     try:
         with torch.cuda.device(device_ordinal), no_compilation():
-            if eviction is None:
-                eviction = _l2_flush_fn(
-                    torch.device("cuda", device_ordinal), enabled=cache_policy == "cold"
+            device = torch.device("cuda", device_ordinal)
+            call_plans = []
+            if cache_policy == "cold" and all_rotating:
+                resolved_l2 = (
+                    _device_l2_cache_bytes(device)
+                    if l2_cache_bytes is None
+                    else l2_cache_bytes
+                )
+                for call in calls:
+                    rot_count, zero_flush = rotating_repetition_count(
+                        call, l2_cache_bytes=resolved_l2
+                    )
+                    if call.benchmark_repetitions > 1:
+                        call_plans.append((call.benchmark_repetitions, (), zero_flush))
+                    else:
+                        call_plans.append(
+                            (rot_count, call.rotating_calls[:rot_count], zero_flush)
+                        )
+            else:
+                for _ in calls:
+                    call_plans.append((repetitions, (), False))
+            needs_eviction = cache_policy == "cold" and any(
+                not zero_flush for _, _, zero_flush in call_plans
+            )
+            if eviction is None and needs_eviction:
+                if eviction_sources:
+                    eviction = _l2_flush_fn(
+                        device,
+                        enabled=True,
+                        eviction_sources=eviction_sources,
+                        exclude_storages=exclude_storages,
+                    )
+                else:
+                    eviction = _l2_flush_fn(device, enabled=True)
+            elif eviction is None and not all_rotating:
+                eviction = _l2_flush_fn(device, enabled=False)
+            if (
+                cache_policy == "cold"
+                and all_rotating
+                and all(
+                    call_reps >= ROTATING_MIN_CALLS for call_reps, _, _ in call_plans
+                )
+            ):
+                effective_samples = 1
+                sample_count = effective_samples * (
+                    len(calls[0].benchmark_producers) or 1
                 )
             try:
-                if eviction is not None:
+                if eviction is not None and needs_eviction:
                     eviction()
                 if not primed:
-                    for call in calls:
-                        _prime(call)
+                    for call, (_, rot_slice, _) in zip(calls, call_plans, strict=True):
+                        if rot_slice:
+                            with call_scope():
+                                if call.reset is not None:
+                                    call.reset()
+                                if call.produce is not None:
+                                    call.produce()
+                                for fn in rot_slice:
+                                    fn()
+                        else:
+                            _prime(call)
+                elif (
+                    cache_policy == "cold"
+                    and all_rotating
+                    and any(zf for _, _, zf in call_plans)
+                ):
+                    # One untimed K-layer pass evicts L2 cleanly before candidate 0;
+                    # each subsequent K-layer pass keeps L2 cold for the next candidate.
+                    first_call = calls[0]
+                    _, first_rot, _ = call_plans[0]
+                    with call_scope():
+                        if first_call.reset is not None:
+                            first_call.reset()
+                        if first_call.produce is not None:
+                            first_call.produce()
+                        if first_rot:
+                            for fn in first_rot:
+                                fn()
+                        else:
+                            first_call.invoke()
             finally:
                 torch.cuda.current_stream(device_ordinal).synchronize()
             gate = _StreamGate()
         yield
-        for call in calls:
+        for call, (call_reps, rot_slice, zero_flush) in zip(
+            calls, call_plans, strict=True
+        ):
             with torch.cuda.device(device_ordinal), no_compilation():
                 timers.append(
                     _TimedCall(
                         call,
-                        eviction,
-                        samples,
+                        None if zero_flush else eviction,
+                        effective_samples,
                         gate,
-                        repetitions=repetitions,
+                        repetitions=call_reps,
+                        rotating_slice=rot_slice,
+                        zero_flush=zero_flush,
                     )
                 )
             yield
         completed = True
-        return PreparedRace(tuple(timers), eviction, sample_count, gate=gate)
+        return PreparedRace(
+            tuple(timers),
+            eviction if needs_eviction else None,
+            sample_count,
+            gate=gate,
+            cache_policy=cache_policy,
+        )
     finally:
         if not completed:
             PreparedRace(tuple(timers), None, sample_count, gate=gate).close()
@@ -557,17 +876,41 @@ def measure_race_steps(
                     totals[index] += latency
                     if adaptive_repeats and phase_turn == 0 and repetition == 0:
                         # The first scored replay also sizes the remaining work.
-                        repeats[index] = max(
+                        timer = prepared.timers[index]
+                        repeat_count = max(
                             1,
                             math.ceil(
                                 ROUND_BUDGET_US
-                                / (
-                                    prepared.sample_count
-                                    * latency
-                                    * prepared.timers[index].repetitions
-                                )
+                                / (prepared.sample_count * latency * timer.repetitions)
                             ),
                         )
+                        if (
+                            getattr(timer, "rotating_slice", ())
+                            or getattr(timer, "zero_flush", False)
+                        ) and timer.repetitions >= ROTATING_MIN_CALLS:
+                            # A single K-layer rotating pass already averages >= 8
+                            # disjoint Cold-L2 layers (<= 0.128 us resolution); never
+                            # multiply K-layer passes or Tier-1b flushes per round.
+                            repeat_count = 1
+                        elif getattr(timer, "eviction", None) is not None:
+                            if latency * timer.repetitions >= TIER2_SHORT_KERNEL_US:
+                                repeat_count = 1
+                            else:
+                                samples_per_replay = (
+                                    prepared.sample_count * timer.repetitions
+                                )
+                                min_tier2 = max(
+                                    1,
+                                    math.ceil(TIER2_MIN_SAMPLES / samples_per_replay),
+                                )
+                                max_tier2 = max(
+                                    min_tier2,
+                                    TIER2_MAX_SAMPLES // samples_per_replay,
+                                )
+                                repeat_count = max(
+                                    min_tier2, min(repeat_count, max_tier2)
+                                )
+                        repeats[index] = repeat_count
             repetition += 1
             yield
         for index in order:
@@ -626,7 +969,15 @@ def _consume(steps):
 
 
 def _prepare_race(
-    calls, *, device_ordinal, samples=DEFAULT_SAMPLES, primed=False, cache_policy="cold"
+    calls,
+    *,
+    device_ordinal,
+    samples=DEFAULT_SAMPLES,
+    primed=False,
+    cache_policy="cold",
+    eviction_sources=(),
+    exclude_storages=frozenset(),
+    l2_cache_bytes=None,
 ):
     return _consume(
         prepare_race_steps(
@@ -635,6 +986,9 @@ def _prepare_race(
             samples=samples,
             primed=primed,
             cache_policy=cache_policy,
+            eviction_sources=eviction_sources,
+            exclude_storages=exclude_storages,
+            l2_cache_bytes=l2_cache_bytes,
         )
     )
 

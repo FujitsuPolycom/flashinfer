@@ -32,6 +32,7 @@ _TEST_GPU_A = SimpleNamespace(
     minor=0,
     multi_processor_count=170,
     total_memory=32 * 1024**3,
+    L2_cache_size=96 * 1024**2,
 )
 _TEST_GPUS = {
     0: _TEST_GPU_A,
@@ -42,6 +43,7 @@ _TEST_GPUS = {
         minor=0,
         multi_processor_count=170,
         total_memory=32 * 1024**3 - 10 * 1024**2,
+        L2_cache_size=96 * 1024**2,
     ),
     3: SimpleNamespace(
         name="Test GPU C",
@@ -49,6 +51,15 @@ _TEST_GPUS = {
         minor=1,
         multi_processor_count=148,
         total_memory=120 * 1024**3,
+        L2_cache_size=24 * 1024**2,
+    ),
+    4: SimpleNamespace(
+        name="Test GPU A-Small-L2",
+        major=12,
+        minor=0,
+        multi_processor_count=170,
+        total_memory=32 * 1024**3,
+        L2_cache_size=48 * 1024**2,
     ),
 }
 
@@ -104,9 +115,9 @@ def test_schema_23_retunes_without_deleting_schema_22_choices(
     if manual_version is not None:
         monkeypatch.setenv("B12X_TUNING_CACHE_VERSION", manual_version)
     identity = cache_identity({}, 0)
-    assert identity["schema_version"] == 23
+    assert identity["schema_version"] == 24
     assert identity["tuning_cache_version"] == int(manual_version or "1")
-    previous_identity = {**identity, "schema_version": 22}
+    previous_identity = {**identity, "schema_version": 23}
     previous_path = tmp_path / f"{digest(previous_identity)}.json"
     previous_payload = json.dumps(
         {
@@ -136,7 +147,7 @@ def test_schema_23_retunes_without_deleting_schema_22_choices(
     assert reused.path == cold.path
     assert reused.get("shape") == cold.get("shape")
     assert previous_path.read_text() == previous_payload
-    with pytest.raises(ValueError, match="requires schema 23"):
+    with pytest.raises(ValueError, match="requires schema 24"):
         SelectionCache(tmp_path, previous_identity)
 
 
@@ -219,7 +230,13 @@ def test_decisions_track_silicon_rather_than_product_label(cache_device):
 
 @pytest.mark.parametrize("cache_policy", ("cold", "warm"))
 @pytest.mark.parametrize(
-    "previous_method", (None, "stream_gated_events_v1", "stream_gated_events_v2")
+    "previous_method",
+    (
+        None,
+        "stream_gated_events_v1",
+        "stream_gated_events_v2",
+        "stream_gated_events_v3",
+    ),
 )
 def test_stream_gated_measurement_keeps_prior_choices_in_a_separate_cache(
     cache_device, tmp_path, previous_method, cache_policy
@@ -228,7 +245,7 @@ def test_stream_gated_measurement_keeps_prior_choices_in_a_separate_cache(
 
     identity = cache_identity({}, 0, cache_policy=cache_policy)
     suffix = "_warm" if cache_policy == "warm" else ""
-    assert identity["measurement"] == "stream_gated_events_v3" + suffix
+    assert identity["measurement"] == "stream_gated_events_v4" + suffix
     previous = {key: value for key, value in identity.items() if key != "measurement"}
     if previous_method is not None:
         previous["measurement"] = previous_method + suffix
@@ -442,3 +459,19 @@ def test_changed_losing_candidate_retunes_and_reuses_unchanged_programs(
     built.clear()
     assert prepare() == ("tuned", 3)
     assert built == []
+
+
+def test_l2_cache_size_separates_selection_caches_and_rejects_mismatched_reconcile(
+    cache_device, tmp_path
+):
+    large_l2 = cache_identity({"model": "a"}, 0)
+    small_l2 = cache_identity({"model": "a"}, 4)
+    assert large_l2["l2_cache_size"] == 96 * 1024**2
+    assert small_l2["l2_cache_size"] == 48 * 1024**2
+    assert large_l2 != small_l2
+    cache = SelectionCache(tmp_path, large_l2)
+    _save_choice(cache)
+    peer = SelectionCache(tmp_path, small_l2)
+    assert peer.path != cache.path
+    with pytest.raises(ValueError, match="identities differ"):
+        cache.reconcile((TuningCacheRequirement((0, 4), peer.identity, peer.records),))
