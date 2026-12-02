@@ -873,6 +873,7 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         prepared_w4a8
         and caps.weight_plan.source_format == "fp4_e8m0_k32"
         and int(n) % 128 == 64
+        and _impl.is_gated_moe_activation(plan.activation)
     )
     if prepared_w4a8 and int(n) % 128 != 0 and not n64_repacked:
         n = _impl._dynamic_kernel_intermediate_size(n, quant_mode)
