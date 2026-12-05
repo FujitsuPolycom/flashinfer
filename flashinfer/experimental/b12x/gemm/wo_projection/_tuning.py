@@ -79,6 +79,27 @@ def _a16_tc_gemv_eligible(query, device):
     )
 
 
+def _sm120_prefer_mxfp8(query, device) -> bool:
+    """Return True when SM120 prefers MXFP8 DenseGemm over A16 TC-GEMV by default.
+
+    On SM120 (compute_capability == (12, 0)), grouped A16 TC-GEMV enters the
+    4-M-tile regime at M >= 25 and degrades across all group widths; wider
+    WO-B reduction widths (groups * rank >= 2048 at M >= 24, >= 4096 at
+    M >= 16) cross over earlier with zero Warm-L2 regression. Non-SM120
+    devices (including SM121 GB10) remain strictly invariant.
+    """
+    if device is None or device.compute_capability != (12, 0):
+        return False
+    if query.max_tokens >= 25:
+        return True
+    wo_b_k = query.groups * query.rank
+    if query.max_tokens >= 24 and wo_b_k >= 2048:
+        return True
+    if query.max_tokens >= 16 and wo_b_k >= 4096:
+        return True
+    return False
+
+
 def _decode_domain(query):
     return (
         not query.dynamic_tokens
@@ -182,21 +203,66 @@ def _validate(query, config, device):
         raise ValueError("WO decode tile conflicts with the captured tile control")
 
 
+def _sm120_a16_warps(query, device, wo_b_tn: int) -> tuple[int, int]:
+    if query.max_tokens <= 8:
+        return 8, 8
+    if device is None or device.compute_capability != (12, 0):
+        return 4, 4
+    sm_count = device.sm_count
+    wo_a_ctas = query.groups * ((query.rank + 15) // 16)
+    wo_a_chunks = query.group_width // 64
+    wo_a_warps = (
+        8
+        if (
+            wo_a_chunks % 8 == 0
+            and (
+                (
+                    query.max_tokens <= 24
+                    and query.group_width >= 4096
+                    and wo_a_ctas <= 2 * sm_count
+                )
+                or (
+                    query.max_tokens <= 16
+                    and query.group_width >= 2048
+                    and wo_a_ctas <= (sm_count * 3) // 5
+                )
+            )
+        )
+        else 4
+    )
+    wo_b_k = query.groups * query.rank
+    wo_b_ctas = (query.hidden + wo_b_tn - 1) // wo_b_tn
+    wo_b_chunks = wo_b_k // 64
+    wo_b_warps = (
+        8
+        if (
+            wo_b_tn == 16
+            and query.max_tokens <= 24
+            and wo_b_chunks % 8 == 0
+            and 4096 <= wo_b_k <= 6144
+            and wo_b_ctas <= 2 * sm_count
+        )
+        else 4
+    )
+    return wo_a_warps, wo_b_warps
+
+
 def _default(query, device):
     if (
         _a16_tc_gemv_eligible(query, device)
         and not query.dynamic_tokens
+        and not _sm120_prefer_mxfp8(query, device)
         and query.operation == "inv_rope"
         and query.cos_sin_dtype == "float32"
     ):
         wo_b_tn = 32 if query.max_tokens >= 25 else 16
-        warps = 8 if query.max_tokens <= 8 else 4
+        wo_a_warps, wo_b_warps = _sm120_a16_warps(query, device, wo_b_tn)
         return WoProjectionConfig(
             backend="a16_tc_gemv",
             decode_tile_n=wo_b_tn,
             wo_a_split_k=1,
-            wo_a_warps=warps,
-            wo_b_warps=warps,
+            wo_a_warps=wo_a_warps,
+            wo_b_warps=wo_b_warps,
         )
     if not _decode_tuning_geometry(query):
         return WoProjectionConfig()
@@ -248,9 +314,14 @@ def _parameters(query, device):
 
     def prefer_a16(choice):
         # Single-launch grouped A16 TC-GEMV streams WO-A and WO-B once from DRAM
-        # without activation quantization, consistently beating MXFP8 DenseGemm
-        # in cold DRAM for M <= 32 even when hot-L2 single-layer tuning prefers MXFP8.
-        return not a16_ok or query.dynamic_tokens or choice["backend"] == "a16_tc_gemv"
+        # without activation quantization, beating MXFP8 DenseGemm in cold DRAM
+        # below the SM120 crossover even when hot-L2 single-layer tuning prefers MXFP8.
+        return (
+            not a16_ok
+            or query.dynamic_tokens
+            or _sm120_prefer_mxfp8(query, device)
+            or choice["backend"] == "a16_tc_gemv"
+        )
 
     return ParameterSpace.create(
         TUNING.knobs,
@@ -292,7 +363,7 @@ TUNING = TuningContract(
         Knob(name="wo_a_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
         Knob(name="wo_b_warps", values=(4, 8), binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=8,
+    candidate_contract_version=9,
     parameters=_parameters,
     materialize=lambda query, device, choice: WoProjectionConfig(**dict(choice)),
 )
