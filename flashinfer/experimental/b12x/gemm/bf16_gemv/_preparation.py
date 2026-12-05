@@ -10,6 +10,11 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.dsmem import sm120_dsmem_context_key
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x.gemm._shared.tc_flags import (
+    SplitKFlagsPool,
+    flags_persistent_memory,
+    materialize_flags_pool,
+)
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 
@@ -133,6 +138,7 @@ class _GemvExecutionState:
     launcher: object
     tc_split_k: int = 1
     required_workspace: int = 0
+    tc_flags: SplitKFlagsPool | None = None
 
     def run(self, x, weight, *, out=None, bias=None, workspace=None):
         from ._kernel import _validate
@@ -204,7 +210,9 @@ class _GemvExecutionState:
                         device=self.device,
                     )
                 )
-                self.launcher(x, weight, out, bias, scratch=scratch, flags=None)
+                self.launcher(
+                    x, weight, out, bias, scratch=scratch, flags=self.tc_flags
+                )
             else:
                 self.launcher(x, weight, out, bias)
         return out
@@ -217,6 +225,7 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
     if invocation:
         raise ValueError("projection invocation semantics belong in GemvQuery")
     compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))
+    flags_owner = object()
 
     def compile_jobs(config, device):
         if config.backend == "torch":
@@ -234,7 +243,11 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         TUNING.validate_config(query, config, device)
         if config.backend == "tc" and config.split_k > 1:
             from b12x._lib.scratch import scratch_buffer_spec
-            from ._tensor_core import tc_gemv_auto_dsmem, tc_splitk_workspace_bytes
+            from ._tensor_core import (
+                tc_gemv_auto_dsmem,
+                tc_splitk_flags_bytes,
+                tc_splitk_workspace_bytes,
+            )
 
             if tc_gemv_auto_dsmem(
                 device.ordinal,
@@ -247,12 +260,21 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
             total = tc_splitk_workspace_bytes(
                 query.max_rows, query.out_features, config.split_k
             )
+            flags_bytes = tc_splitk_flags_bytes(query.out_features, config.split_k)
             return MemoryRequirements(
                 scratch=(
                     scratch_buffer_spec(
                         "bf16_gemv.tc_splitk",
                         nbytes=total,
                         device=torch.device("cuda", device.ordinal),
+                    ),
+                ),
+                persistent=(
+                    flags_persistent_memory(
+                        "bf16_gemv.tc_splitk_flags",
+                        flags_owner,
+                        flags_bytes,
+                        "tc_flags",
                     ),
                 ),
             )
@@ -272,17 +294,20 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
         resolved = torch.device("cuda", device.ordinal)
         tc_split_k = 1
         required_workspace = 0
+        tc_flags = None
         if (
             selection.config.backend == "tc"
             and selection.config.split_k > 1
             and not getattr(programs["gemv"], "use_dsmem", False)
         ):
-            from ._tensor_core import tc_splitk_workspace_bytes
+            from ._tensor_core import tc_splitk_flags_bytes, tc_splitk_workspace_bytes
 
             tc_split_k = int(selection.config.split_k)
             required_workspace = tc_splitk_workspace_bytes(
                 query.max_rows, query.out_features, tc_split_k
             )
+            flags_bytes = tc_splitk_flags_bytes(query.out_features, tc_split_k)
+            tc_flags = materialize_flags_pool(flags_bytes, resolved)
         return attach_programs(
             _GemvExecutionState(
                 query,
@@ -290,6 +315,7 @@ def plan(query: GemvQuery, *, invocation=FrozenMapping(), override=None) -> Plan
                 programs["gemv"],
                 tc_split_k=tc_split_k,
                 required_workspace=required_workspace,
+                tc_flags=tc_flags,
             ),
             programs,
         )

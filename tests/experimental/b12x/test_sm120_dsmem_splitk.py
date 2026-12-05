@@ -1146,9 +1146,7 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
         stream=gstream,
     )
     assert (
-        pot_primary >= 4
-        and act_primary >= total_sms // 4
-        and act_primary > act_green
+        pot_primary >= 4 and act_primary >= total_sms // 4 and act_primary > act_green
     )
     assert pot_green >= 4 and act_green <= 4
 
@@ -1196,7 +1194,8 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
     out_ds = state_ds.run(x_bf, w_bf)
     torch.cuda.synchronize(device)
 
-    assert mem_l2.scratch_nbytes > 0 and len(mem_l2.persistent) == 0
+    assert mem_l2.scratch_nbytes > 0 and len(mem_l2.persistent) == 1
+    assert mem_l2.persistent[0].required_nbytes > 0
     assert len(mem_ds.persistent) == 0 and mem_ds.scratch_nbytes == 0
     assert state_l2.required_workspace > 0
     assert state_ds.required_workspace == 0
@@ -1251,7 +1250,7 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
     with _plan_scope(bs_plan):
         bs_state_ds = bs_plan._materialize(bs_sel, detected)
 
-    assert bs_state_l2.workspace is not None and bs_state_l2.tc_flags is None
+    assert bs_state_l2.workspace is not None and bs_state_l2.tc_flags is not None
     assert bs_state_ds.workspace is None and bs_state_ds.tc_flags is None
     assert getattr(bs_state_ds.programs["gemm"], "use_dsmem", False) is True
     assert sum(p.required_nbytes for p in bs_mem_ds.persistent) < sum(
@@ -1294,7 +1293,8 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
     assert wo_mem_l2.scratch_nbytes == wo_a16_tc_gemv_scratch_bytes(8, 2, 512, 4)
     assert wo_mem_ds.scratch_nbytes == wo_a16_tc_gemv_tmp_bytes(8, 2, 512)
     assert wo_mem_ds.scratch_nbytes < wo_mem_l2.scratch_nbytes
-    assert len(wo_mem_l2.persistent) == 0 and len(wo_mem_ds.persistent) == 0
+    assert len(wo_mem_l2.persistent) == 1 and len(wo_mem_ds.persistent) == 0
+    assert wo_state_l2.a16_woa_flags is not None and wo_state_ds.a16_woa_flags is None
     assert (
         wo_state_l2._scratch_state.use_dsmem is False
         and wo_state_ds._scratch_state.use_dsmem is True
@@ -1528,12 +1528,8 @@ def test_sm121_multiwave_dsmem_0ulp_parity(monkeypatch: pytest.MonkeyPatch) -> N
     pos = torch.arange(m, dtype=torch.int64, device=device)
     cs = torch.randn((32, 64), generator=gen, dtype=torch.float32).to(device)
     w_wo, s_wo = _make_mxfp8_weight(groups * rank, width, device, seed=1212)
-    out_wo_auto = torch.empty(
-        (m, groups * rank), dtype=torch.bfloat16, device=device
-    )
-    out_wo_l2 = torch.empty(
-        (m, groups * rank), dtype=torch.bfloat16, device=device
-    )
+    out_wo_auto = torch.empty((m, groups * rank), dtype=torch.bfloat16, device=device)
+    out_wo_l2 = torch.empty((m, groups * rank), dtype=torch.bfloat16, device=device)
     ws_wo = torch.empty(
         wo_a16_tc_gemv_splitk_bytes(m, groups, rank, sk_wo) // 4,
         dtype=torch.float32,

@@ -42,6 +42,7 @@ from b12x._lib.utils.dsmem import (
     validate_launcher_dsmem_cluster,
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x.gemm._shared.tc_flags import SplitKFlagsPool
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _atomic_add_gpu_u32,
@@ -810,6 +811,8 @@ def _compile_grouped_woa_tc_gemv_cached(
                     "split_k > 1 without DSMEM requires scratch and flags buffers "
                     "(or a combined workspace)"
                 )
+            if isinstance(flags, SplitKFlagsPool):
+                flags = flags.for_stream(cu_stream)
             if flags is None:
                 scratch_u8 = scratch.view(-1).view(torch.uint8)
                 if scratch_u8.numel() < required_splitk:
@@ -821,6 +824,8 @@ def _compile_grouped_woa_tc_gemv_cached(
                     torch.uint32
                 )
                 zero_u32_async(flags, cu_stream)
+        else:
+            flags = None
         pos_ptr = (
             make_ptr(
                 pos_ct,

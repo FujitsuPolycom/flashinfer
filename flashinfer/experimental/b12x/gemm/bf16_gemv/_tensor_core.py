@@ -43,6 +43,7 @@ from b12x._lib.utils.dsmem import (
     validate_launcher_dsmem_cluster,
 )
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x.gemm._shared.tc_flags import SplitKFlagsPool
 from b12x._lib.utils.pointers import make_ptr
 
 TC_MAX_ROWS = 32
@@ -654,6 +655,8 @@ def _compile_tc_projection_cached(
                         "split_k > 1 without DSMEM requires scratch and flags buffers "
                         "(or a combined workspace)"
                     )
+                if isinstance(flags, SplitKFlagsPool):
+                    flags = flags.for_stream(cu_stream)
                 if flags is None:
                     scratch_u8 = scratch.view(-1).view(torch.uint8)
                     if scratch_u8.numel() < required_workspace:
@@ -665,6 +668,8 @@ def _compile_tc_projection_cached(
                         partials_bytes : partials_bytes + flags_bytes
                     ].view(torch.uint32)
                     zero_u32_async(flags, cu_stream)
+            else:
+                flags = None
             sc_ptr = (
                 make_ptr(
                     Float32,
