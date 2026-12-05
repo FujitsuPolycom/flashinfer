@@ -519,7 +519,7 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
     from tests.experimental.b12x.moe.test_compact_w4a8_backend_race import _query
 
     assert 8 <= _COMPACT_W4A8_MAX_TOKENS <= 64
-    assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 16
+    assert _COMPACT_W4A8_MAX_TOKENS_SM121 == 64
 
     # SM120: micro through _COMPACT_W4A8_MAX_TOKENS, dynamic M16 above the
     # threshold; inline CSF enabled by default.
@@ -552,7 +552,7 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
 
     # SM121 (GB10 Spark): coalesced micro through _COMPACT_W4A8_MAX_TOKENS_SM121,
     # dynamic M16 above the threshold; inline CSF enabled by default.
-    for tokens in (4, 7, 8, 16, 17):
+    for tokens in (4, 7, 8, 16, 24, 32, 64, 65):
         cfg = MOE_TUNING.default_config(_query(tokens), GB10)
         expected = "micro" if tokens <= _COMPACT_W4A8_MAX_TOKENS_SM121 else "dynamic"
         assert cfg.backend == expected
@@ -562,6 +562,9 @@ def test_compact_w4a8_defaults_enable_inline_csf_and_bound_micro_tokens():
                 12 if tokens < 12 else (16 if tokens <= 48 else 24)
             )
             assert cfg.micro_fc1_tile_n == (64 if tokens >= 4 else 128)
+        else:
+            assert cfg.dynamic_tile_m == 16
+            assert cfg.dynamic_route_mode == "grouped"
     assert 12 in {
         cfg.max_active_clusters
         for _, cfg in MOE_TUNING.eligible_plan(_query(16), GB10).candidates
