@@ -245,23 +245,81 @@ def _automatic_a16(query, device):
     )
 
 
+def _sm120_n32_split8_eligible(query, device, active_k: int) -> bool:
+    """Return True when SM120 benefits from tile_n=32 split_k=8 on MXFP8 TC-GEMV.
+
+    Shapes whose N32 grid already exceeds one SM wave at split_k=4 (so split_k=4
+    cannot use single-wave DSMEM) fill 2-3 waves cleanly at split_k=8 across
+    M=17..24 without warm-L2 regression; very deep K (active_k >= 12288) wins
+    across M=12..32. Always gated on split_k=8 fitting the caller workspace.
+    """
+    if (
+        device is None
+        or device.compute_capability != (12, 0)
+        or active_k < 4096
+        or not (512 <= query.out_features <= 1792)
+    ):
+        return False
+    if active_k >= 12288:
+        if not (12 <= query.num_tokens <= 32):
+            return False
+    else:
+        n32_blocks = (query.out_features + 31) // 32
+        if n32_blocks * 4 <= device.sm_count or not (17 <= query.num_tokens <= 24):
+            return False
+    return 8 in mxfp8_a16_tc_gemv_splits(query, 32)
+
+
+def _sm120_mxfp8_prefer_quantized(query, device) -> bool:
+    """Return True when SM120 prefers quantized MXFP8 DenseGemm over A16 TC-GEMV.
+
+    Leaves M <= 16 on single-tile 8-warp A16 TC-GEMV and switches wide
+    projections (N >= 8192) to quantized dense GEMM across M = 17..28 when the
+    weight and caller workspace satisfy quantized dense GEMM contracts.
+    """
+    if (
+        device is None
+        or device.compute_capability != (12, 0)
+        or query.recipe != "mxfp8"
+        or query.activation_mode != "auto"
+        or not query.source_contiguous
+        or not query.source_aligned
+        or query.padded_in_features % 128 != 0
+        or query.out_features % 8 != 0
+        or query.activation_scale_available
+        or query.out_features < 8192
+        or not (17 <= query.num_tokens <= 28)
+    ):
+        return False
+    if query.workspace_nbytes is not None:
+        from ._preparation import _workspace_bytes
+
+        needed = _workspace_bytes(query, BlockscaledConfig(mode="quantized"), device)
+        if query.workspace_nbytes < needed:
+            return False
+    return True
+
+
 def _tc_gemv_default_config(query, device=None):
     from ._mxfp8_tc_gemv import mxfp8_tc_gemv_active_k
 
     active_k = mxfp8_tc_gemv_active_k(query.in_features, query.padded_in_features)
     sm12x = device is not None and device.compute_capability in ((12, 0), (12, 1))
+    sm120_n32_sk8 = _sm120_n32_split8_eligible(query, device, active_k)
     n_per_cta = (
         32
         if (
             sm12x
-            and query.num_tokens >= 17
             and active_k >= 2048
             and 512 <= query.out_features <= 2560
+            and (query.num_tokens >= 17 or sm120_n32_sk8)
         )
         else 16
     )
     splits = mxfp8_a16_tc_gemv_splits(query, n_per_cta)
-    if n_per_cta == 32 and 4 in splits:
+    if n_per_cta == 32 and sm120_n32_sk8 and 8 in splits:
+        sk = 8
+    elif n_per_cta == 32 and 4 in splits:
         sk = 4
     elif n_per_cta == 32 and 2 in splits:
         sk = 2
@@ -331,7 +389,11 @@ def _nvfp4_tc_gemv_default_config(query):
 
 
 def _default_config(query, device):
-    if query.activation_mode == "quantized" or query.recipe == "mxfp4":
+    if (
+        query.activation_mode == "quantized"
+        or query.recipe == "mxfp4"
+        or _sm120_mxfp8_prefer_quantized(query, device)
+    ):
         return BlockscaledConfig(mode="quantized")
     sm120 = device is not None and device.compute_capability == (12, 0)
     if mxfp8_a16_tc_gemv_eligible(query, device) and (
@@ -961,6 +1023,10 @@ def _tuning_parameters(query, device):
             if (
                 query.num_tokens > 28
                 or query.activation_mode == "quantized"
+                or (
+                    parameters["mode"] == "quantized"
+                    and _sm120_mxfp8_prefer_quantized(query, device)
+                )
                 or (
                     parameters["mode"] == "a16"
                     and parameters["a16_backend"] == "tc_gemv"
