@@ -417,6 +417,30 @@ def test_ring_rs_ag_fallbacks_gating_and_partial_tail_geometry(monkeypatch):
     )
     assert calls[-1] == (ring_rs_sentinel, 4 << 20, {"ring_bidir": True})
 
+    # Closed-ring reduce_scatter with addend keeps ring_rs via pre-addition, matching ring_rsag.
+    rs_inputs = []
+
+    def record_rs_with_inp(launcher, inp, out, nbytes, capturing, **kwargs):
+        calls.append((launcher, nbytes, kwargs))
+        rs_inputs.append(inp)
+
+    rt._launch_pipelined = record_rs_with_inp
+    gathered_ones = torch.full((512, 256), 2.0, dtype=torch.bfloat16)
+    gathered_add = torch.full((512, 256), 3.0, dtype=torch.bfloat16)
+    rt._run_prepared_sharded(
+        "reduce_scatter",
+        gathered_ones,
+        (128, 256),
+        4 << 20,
+        prepared=sharded_prepared,
+        out=shard,
+        addend=gathered_add,
+        stream=None,
+    )
+    assert calls[-1] == (ring_rs_sentinel, 4 << 20, {"ring_bidir": True})
+    assert torch.equal(rs_inputs[-1], gathered_ones + gathered_add)
+    rt._launch_pipelined = record_launch
+
     # 3. query_from_runtime / _ring_scatter_gather_operations / compile_roce / _prepare_resources gating.
     assert prep._ring_scatter_gather_operations() == ("ring_rs", "ring_ag")
     assert prep._ring_scatter_gather_operations(include_rsag=True) == (

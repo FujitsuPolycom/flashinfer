@@ -63,6 +63,16 @@ class _FakeCudaTensor:
     def is_sparse(self) -> bool:
         return False
 
+    def __getitem__(self, idx):
+        return _FakeCudaTensor(
+            self.shape[1:],
+            self.dtype,
+            self._ptr,
+            device=self.device,
+            is_cuda=self.is_cuda,
+            contiguous=self._contiguous,
+        )
+
 
 def _make_runtime(
     *, pipe_bytes: int = 1 << 20, pipe_threshold: int = 1 << 16
@@ -329,3 +339,70 @@ def test_roce_ring2_fused_addend_forwarding(fake_cuda_ctx):
     assert ring2_calls[0][0][1] == 0x10002100
     assert ring2_calls[0][0][2] == 0x10004100
     assert ring2_calls[0][0][3] == 1
+
+
+def test_roce_reduce_scatter_fused_addend_and_validation(fake_cuda_ctx):
+    rt = _make_runtime()
+    sg_calls = []
+    prepared = _PreparedRoce(
+        runtime=rt,
+        reduce_launchers={},
+        gather_launcher=lambda *args, **kwargs: None,
+        twoshot_launchers={},
+        scatter_gather_launchers={
+            ("reduce_scatter", torch.bfloat16): lambda *args, **kwargs: sg_calls.append(
+                (args, kwargs)
+            ),
+            ("gather_shards", torch.bfloat16): lambda *args, **kwargs: sg_calls.append(
+                (args, kwargs)
+            ),
+        },
+    )
+
+    inp = _FakeCudaTensor((64, 1024), torch.bfloat16, 0x10010000)
+    addend = _FakeCudaTensor((64, 1024), torch.bfloat16, 0x10030000)
+    out = _FakeCudaTensor((16, 1024), torch.bfloat16, 0x10050000)
+
+    # Without addend, scatter-gather launcher receives no addend_address kwarg.
+    res_plain = prepared.reduce_scatter(inp, out=out)
+    assert res_plain is out
+    assert len(sg_calls) == 1
+    assert sg_calls[-1][0][-1] == 0
+    assert sg_calls[-1][1] == {}
+
+    # Aligned addend forwards addend_address directly to scatter-gather launcher.
+    res_fused = prepared.reduce_scatter(inp, out=out, addend=addend)
+    assert res_fused is out
+    assert len(sg_calls) == 2
+    assert sg_calls[-1][0][-1] == 0
+    assert sg_calls[-1][1] == {"addend_address": 0x10030000}
+
+    # Unaligned addend rejects explicitly.
+    bad_align = _FakeCudaTensor((64, 1024), torch.bfloat16, 0x10030002)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        prepared.reduce_scatter(inp, out=out, addend=bad_align)
+
+    # Mismatched shape/dtype/device/contiguity raises ValueError.
+    for bad in (
+        _FakeCudaTensor((64, 512), torch.bfloat16, 0x10030000),
+        _FakeCudaTensor((64, 1024), torch.float16, 0x10030000),
+        _FakeCudaTensor(
+            (64, 1024), torch.bfloat16, 0x10030000, device=torch.device("cuda", 1)
+        ),
+        _FakeCudaTensor((64, 1024), torch.bfloat16, 0x10030000, contiguous=False),
+    ):
+        with pytest.raises(ValueError, match="addend must be"):
+            prepared.reduce_scatter(inp, out=out, addend=bad)
+
+    # Addend is rejected on gather_shards.
+    with pytest.raises(ValueError, match="only for reduce_scatter"):
+        rt._run_prepared_sharded(
+            "gather_shards",
+            out,
+            (64, 1024),
+            inp.numel() * inp.element_size(),
+            prepared=prepared,
+            out=inp,
+            addend=out,
+            stream=None,
+        )

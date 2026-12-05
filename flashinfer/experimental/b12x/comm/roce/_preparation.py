@@ -162,8 +162,16 @@ class _PreparedRoce:
             inp, prepared=self, out=out, addend=addend
         )
 
-    def reduce_scatter(self, inp: torch.Tensor, *, out: torch.Tensor | None = None):
-        return self.runtime._run_prepared_reduce_scatter(inp, prepared=self, out=out)
+    def reduce_scatter(
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        addend: torch.Tensor | None = None,
+    ):
+        return self.runtime._run_prepared_reduce_scatter(
+            inp, prepared=self, out=out, addend=addend
+        )
 
     def gather_shards(self, inp: torch.Tensor, *, out: torch.Tensor | None = None):
         return self.runtime._run_prepared_gather_shards(inp, prepared=self, out=out)
@@ -216,12 +224,18 @@ def prepared_gather_call(state: object, *, inp: torch.Tensor) -> PreparedCall:
 
 
 def prepared_reduce_scatter_call(
-    state: object, *, inp: torch.Tensor, out: torch.Tensor | None = None
+    state: object,
+    *,
+    inp: torch.Tensor,
+    out: torch.Tensor | None = None,
+    addend: torch.Tensor | None = None,
 ) -> PreparedCall:
     """Prime the actual pipelined reduce-scatter launcher before publication."""
     if not isinstance(state, _PreparedRoce):
         raise TypeError("RoCE preparation callback requires materialized runtime state")
-    return PreparedCall(run=lambda: state.reduce_scatter(inp, out=out), output=out)
+    return PreparedCall(
+        run=lambda: state.reduce_scatter(inp, out=out, addend=addend), output=out
+    )
 
 
 def prepared_gather_shards_call(

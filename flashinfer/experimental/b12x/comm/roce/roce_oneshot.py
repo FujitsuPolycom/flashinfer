@@ -1163,7 +1163,10 @@ class RoceOneshotAllReduce:
             self._pipe_blocks,
         )
         if col_row_packs is not None:
-            launcher(*args, col_row_packs)
+            if addend is not None:
+                launcher(*args, col_row_packs, addend_address=addend.data_ptr())
+            else:
+                launcher(*args, col_row_packs)
         elif addend is not None:
             launcher(*args, addend_address=addend.data_ptr())
         else:
@@ -1207,6 +1210,7 @@ class RoceOneshotAllReduce:
         inp: torch.Tensor,
         *,
         out: Optional[torch.Tensor] = None,
+        addend: Optional[torch.Tensor] = None,
         stream: object = None,
         plan,
     ) -> torch.Tensor:
@@ -1232,7 +1236,7 @@ class RoceOneshotAllReduce:
         if prepared.runtime is not self:
             raise ValueError("RoCE plan belongs to another runtime")
         return self._run_prepared_reduce_scatter(
-            inp, prepared=prepared, out=out, stream=stream
+            inp, prepared=prepared, out=out, addend=addend, stream=stream
         )
 
     def gather_shards(
@@ -1269,10 +1273,23 @@ class RoceOneshotAllReduce:
         *,
         prepared: object,
         out: Optional[torch.Tensor],
+        addend: Optional[torch.Tensor] = None,
         stream: object,
         col_row_bytes: int = 0,
     ) -> torch.Tensor:
         """Run a materialized reduce-scatter or shard-gather launcher over an ``nbytes`` message."""
+        if addend is not None:
+            if operation != "reduce_scatter":
+                raise ValueError("addend is supported only for reduce_scatter")
+            if (
+                addend.shape != inp.shape
+                or addend.dtype != inp.dtype
+                or addend.device != inp.device
+                or not addend.is_contiguous()
+            ):
+                raise ValueError(
+                    "addend must be a contiguous tensor on the input's device matching the input"
+                )
         col_row_packs = 0
         if col_row_bytes:
             if operation != "gather_shards":
@@ -1323,9 +1340,10 @@ class RoceOneshotAllReduce:
                     else None
                 )
                 if ring_launcher is not None:
+                    src = inp if addend is None else inp + addend
                     self._launch_pipelined(
                         ring_launcher,
-                        inp,
+                        src,
                         out,
                         nbytes,
                         capturing,
@@ -1339,13 +1357,16 @@ class RoceOneshotAllReduce:
                         raise ValueError(
                             f"RoCE {operation} of {inp.dtype} was not prepared"
                         )
+                    launch_kwargs = {"col_row_packs": col_row_packs}
+                    if addend is not None:
+                        launch_kwargs["addend"] = addend
                     self._launch_pipelined(
                         launcher,
                         inp,
                         out,
                         nbytes,
                         capturing,
-                        col_row_packs=col_row_packs,
+                        **launch_kwargs,
                     )
                 self._mark_stream(capturing)
         if not capturing:
@@ -1358,6 +1379,7 @@ class RoceOneshotAllReduce:
         *,
         prepared: object,
         out: Optional[torch.Tensor] = None,
+        addend: Optional[torch.Tensor] = None,
         stream: object = None,
     ) -> torch.Tensor:
         if not self.should_reduce_scatter(inp):
@@ -1370,6 +1392,7 @@ class RoceOneshotAllReduce:
             inp.numel() * inp.element_size(),
             prepared=prepared,
             out=out,
+            addend=addend,
             stream=stream,
         )
 

@@ -163,6 +163,51 @@ def test_reduce_scatter_then_gather_matches_two_shot_all_reduce(runtime, dtype, 
 
 
 @_REQUIRE_TORCHRUN
+@pytest.mark.parametrize("dtype", [getattr(torch, d) for d in DTYPES])
+@pytest.mark.parametrize("rows", [128, 2048, 8192])
+def test_reduce_scatter_fused_addend_matches_separate_add(runtime, dtype, rows):
+    """Fused reduce_scatter(inp, addend=addend) matches reduce_scatter(inp + addend) and NCCL."""
+    world, rank = dist.get_world_size(), dist.get_rank()
+    rt = runtime.runtime
+    if rows * HIDDEN * dtype.itemsize > PIPE_BYTES:
+        pytest.skip("message exceeds the pipelined capacity")
+    torch.manual_seed(2026 + rank)
+    inp = torch.randn((rows, HIDDEN), dtype=dtype, device=rt.device)
+    addend = torch.randn((rows, HIDDEN), dtype=dtype, device=rt.device)
+    expected = inp + addend
+    dist.all_reduce(expected)
+    unfused = runtime.reduce_scatter(inp + addend)
+    fused = runtime.reduce_scatter(inp, addend=addend)
+    torch.cuda.synchronize()
+    rtol, atol = _tolerance(dtype, world)
+    torch.testing.assert_close(
+        fused, _shard(expected, rank, world), rtol=rtol, atol=atol
+    )
+    assert torch.equal(fused, unfused)
+
+    # Verify fused reduce-scatter replays identically inside a captured CUDA graph.
+    if dtype == torch.bfloat16 and rows == 2048:
+        out = torch.empty_like(fused)
+        stream = torch.cuda.Stream(device=rt.device)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            runtime.reduce_scatter(inp, addend=addend, out=out)
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream), rt.capture(stream=stream):
+            runtime.reduce_scatter(inp, addend=addend, out=out)
+        for _ in range(3):
+            out.zero_()
+            dist.barrier()
+            graph.replay()
+            torch.cuda.synchronize()
+            rt.check_health()
+            assert torch.equal(out, unfused)
+    dist.barrier()
+
+
+@_REQUIRE_TORCHRUN
 def test_gather_shards_matches_torch_cat(runtime):
     """A shard gather of distinct per-rank rows equals the rank-ordered concatenation."""
     world, rank = dist.get_world_size(), dist.get_rank()
