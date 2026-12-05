@@ -205,7 +205,9 @@ def test_low_sm_mxfp8_large_prefill_bk64_avoids_cliff(expected_m, n, k):
 # ---------------------------------------------------------------------------
 
 
-def test_wo_a16_splitk_flags_live_in_caller_scratch_and_zero_per_launch(monkeypatch):
+def test_wo_a16_splitk_flags_use_persistent_pool_and_fallback_to_caller_scratch(
+    monkeypatch,
+):
     from b12x._lib.scratch_layout import align_up
     from b12x.gemm._shared.wo_mxfp8 import WOProjectionScratchCaps
     from b12x.gemm.wo_projection._preparation import (
@@ -257,8 +259,18 @@ def test_wo_a16_splitk_flags_live_in_caller_scratch_and_zero_per_launch(monkeypa
         wo_a_warps=4,
         wo_b_warps=4,
     )
+    from b12x.gemm._shared.tc_flags import (
+        SPLITK_FLAG_STREAM_SLOTS,
+        SplitKFlagsPool,
+        splitk_flags_pool_bytes,
+    )
+
     mem_sk2 = declaration._memory_requirements(cfg_sk2, dev)
-    assert mem_sk2.persistent == ()
+    assert len(mem_sk2.persistent) == 1
+    assert mem_sk2.persistent[0].key[0] == "wo_projection.a16_splitk_flags"
+    assert mem_sk2.persistent[0].required_nbytes == splitk_flags_pool_bytes(
+        wo_a16_tc_gemv_flags_bytes(2, 1024, 2)
+    )
     assert mem_sk2.scratch[0].nbytes == wo_a16_tc_gemv_scratch_bytes(8, 2, 1024, 2)
 
     cfg_sk1 = replace(cfg_sk2, wo_a_split_k=1)
@@ -330,6 +342,27 @@ def test_wo_a16_splitk_flags_live_in_caller_scratch_and_zero_per_launch(monkeypa
     assert captured["wo_a"][7] is splitk_flags
     assert zeroed[-1] == (splitk_flags, 5678)
 
+    # With a plan-owned SplitKFlagsPool, run/run_inv_rope reuse stream-disjoint
+    # persistent flags and skip zero_u32_async completely.
+    zeroed.clear()
+    pool = SplitKFlagsPool(128, torch.device("cpu"))
+    prepared_persistent = replace(prepared, a16_woa_flags=pool)
+    prepared_persistent.run_inv_rope(binding, stream=1234)
+    s1_flags = captured["wo_a"][7]
+    prepared_persistent.run(binding, stream=5678)
+    s2_flags = captured["wo_a"][7]
+    assert zeroed == []
+    assert s1_flags.data_ptr() != s2_flags.data_ptr()
+    assert s1_flags.data_ptr() == pool.for_stream(1234).data_ptr()
+
+    # Exhausting all persistent stream slots falls back to caller scratch + zero_u32_async.
+    for extra_sid in range(2000, 2000 + SPLITK_FLAG_STREAM_SLOTS - 2):
+        prepared_persistent.run(binding, stream=extra_sid)
+    assert zeroed == []
+    prepared_persistent.run(binding, stream=9999)
+    assert captured["wo_a"][7] is splitk_flags
+    assert zeroed == [(splitk_flags, 9999)]
+
 
 def test_all_tc_gemv_families_drop_process_global_flag_caches():
     from b12x.gemm.bf16_gemv import _preparation as bf16_prep, _tensor_core as bf16_tc
@@ -346,7 +379,9 @@ def test_all_tc_gemv_families_drop_process_global_flag_caches():
     assert not hasattr(wo_tc, "_WOA_FLAGS_CACHE")
     assert not hasattr(wo_tc, "cached_wo_a16_tc_gemv_flags")
 
-    # bf16_gemv split-K declares scratch memory (not persistent memory).
+    # bf16_gemv split-K declares scratch partials plus plan-owned persistent flags.
+    from b12x.gemm._shared.tc_flags import splitk_flags_pool_bytes
+
     query = GemvQuery(
         source_dtype="bfloat16",
         weight_dtype="bfloat16",
@@ -366,7 +401,11 @@ def test_all_tc_gemv_families_drop_process_global_flag_caches():
     dev = SimpleNamespace(ordinal=0, identity=RTX)
     cfg = GemvConfig(backend="tc", split_k=4)
     mem = decl._memory_requirements(cfg, dev)
-    assert mem.persistent == ()
+    assert len(mem.persistent) == 1
+    assert mem.persistent[0].key[0] == "bf16_gemv.tc_splitk_flags"
+    assert mem.persistent[0].required_nbytes == splitk_flags_pool_bytes(
+        bf16_tc.tc_splitk_flags_bytes(128, 4)
+    )
     assert len(mem.scratch) == 1
     assert mem.scratch[0].name == "bf16_gemv.tc_splitk"
     assert mem.scratch[0].nbytes == bf16_tc.tc_splitk_workspace_bytes(16, 128, 4)

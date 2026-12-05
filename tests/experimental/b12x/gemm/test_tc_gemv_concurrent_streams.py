@@ -67,8 +67,14 @@ def test_bf16_tc_gemv_dual_stream_cuda_graph_glm53_kda_shape(
     plan_b, res_b, sess_b = _prepare_bf16_plan(x, w_b, out=out_b, split_k=split_k)
     try:
         mem_a = plan_a.memory_requirements()
-        assert mem_a.persistent == ()
         assert mem_a.scratch_nbytes > 0
+        assert len(mem_a.persistent) == 1
+        assert mem_a.persistent[0].key == ("bf16_gemv.tc_splitk_flags", plan_a)
+        assert (
+            mem_a.persistent[0].resident_nbytes
+            == mem_a.persistent[0].required_nbytes
+            > 0
+        )
         ws_a = (
             torch.full((mem_a.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
             if pass_workspace
@@ -169,11 +175,21 @@ def test_blockscaled_tc_gemv_dual_stream_cuda_graph_poisoned_workspace(
     res = sess.prepare((plan_a.request(name=f"{recipe}-a", prepare_call=_prep_a),))
     try:
         mem = plan_a.memory_requirements()
-        assert not any(
-            "flag" in str(item.key) or "tc_gemv" in str(item.key)
+        flag_entries = [
+            item
             for item in mem.persistent
-        ), f"unexpected TC-GEMV persistent state: {mem.persistent}"
-        assert mem.scratch_nbytes > 0
+            if isinstance(item.key, tuple)
+            and item.key[0] == "blockscaled.tc_splitk_flags"
+        ]
+        if getattr(plan_a.prepared.state.programs["gemm"], "use_dsmem", False):
+            assert flag_entries == []
+        else:
+            assert len(flag_entries) == 1
+            assert flag_entries[0].key == ("blockscaled.tc_splitk_flags", plan_a)
+            assert (
+                flag_entries[0].resident_nbytes == flag_entries[0].required_nbytes > 0
+            )
+            assert mem.scratch_nbytes > 0
         ws_a = torch.full((mem.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
         ws_b = torch.full((mem.scratch_nbytes,), 0xFF, dtype=torch.uint8, device=dev)
 
@@ -373,7 +389,16 @@ def test_wo_a16_tc_gemv_dual_stream_cuda_graph_poisoned_scratch() -> None:
     res = sess.prepare((decl.request(name="wo-a16-sk2", prepare_call=_prep),))
     try:
         mem = decl.memory_requirements()
-        assert mem.persistent == ()
+        if getattr(decl.prepared.state.a16_wo_a, "use_dsmem", False):
+            assert mem.persistent == ()
+        else:
+            assert len(mem.persistent) == 1
+            assert mem.persistent[0].key == ("wo_projection.a16_splitk_flags", decl)
+            assert (
+                mem.persistent[0].resident_nbytes
+                == mem.persistent[0].required_nbytes
+                > 0
+            )
         (spec,) = mem.scratch
         sc_a = torch.full(spec.shape, 0xFF, dtype=spec.dtype, device=spec.device)
         sc_b = torch.full(spec.shape, 0xFF, dtype=spec.dtype, device=spec.device)

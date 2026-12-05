@@ -40,6 +40,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
+from b12x.gemm._shared.tc_flags import SplitKFlagsPool
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
@@ -1615,6 +1616,8 @@ def _compile_nvfp4_tc_gemv_cached(
                     "split_k > 1 requires scratch and flags buffers "
                     "(or a combined workspace)"
                 )
+            if isinstance(flags, SplitKFlagsPool):
+                flags = flags.for_stream(cu_stream)
             if flags is None:
                 scratch_u8 = scratch.view(-1).view(torch.uint8)
                 if scratch_u8.numel() < required_workspace:
@@ -1626,6 +1629,8 @@ def _compile_nvfp4_tc_gemv_cached(
                     torch.uint32
                 )
                 zero_u32_async(flags, cu_stream)
+        else:
+            flags = None
         sc_ptr = (
             make_ptr(
                 Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16

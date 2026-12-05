@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
 
 from b12x._lib.compile_pool import CompileJob
+from b12x.gemm._shared.tc_flags import (
+    SplitKFlagsPool,
+    flags_persistent_memory,
+    materialize_flags_pool,
+)
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 
 from .._shared.wo_mxfp8 import (
@@ -304,11 +310,14 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             )
         return ordinary[key]
 
+    flags_owner = object()
+
     def memory(config, device):
         if config.backend == "a16_tc_gemv":
             from b12x._lib.scratch import scratch_buffer_spec
             from ._tc_gemv import (
                 grouped_woa_auto_dsmem,
+                wo_a16_tc_gemv_flags_bytes,
                 wo_a16_tc_gemv_scratch_bytes,
                 wo_a16_tc_gemv_tmp_bytes,
             )
@@ -336,7 +345,20 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                     device=torch.device("cuda", device.ordinal),
                 ),
             )
-            return MemoryRequirements(scratch=scratch, persistent=())
+            persistent = ()
+            if config.wo_a_split_k > 1 and not woa_uses_dsmem:
+                flags_bytes = wo_a16_tc_gemv_flags_bytes(
+                    caps.groups, caps.rank, config.wo_a_split_k
+                )
+                persistent = (
+                    flags_persistent_memory(
+                        "wo_projection.a16_splitk_flags",
+                        flags_owner,
+                        flags_bytes,
+                        "a16_woa_flags",
+                    ),
+                )
+            return MemoryRequirements(scratch=scratch, persistent=persistent)
         scratch = _materialize_wo_projection_scratch(
             caps, config=config
         ).scratch_specs()
@@ -448,12 +470,25 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         config = selection.config
         if config.backend == "a16_tc_gemv":
             from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
-            from ._tc_gemv import compile_grouped_woa_tc_gemv
+            from ._tc_gemv import (
+                compile_grouped_woa_tc_gemv,
+                wo_a16_tc_gemv_flags_bytes,
+            )
 
             a_fn = compile_grouped_woa_tc_gemv(device.ordinal, *_a16_woa_args(config))
             b_fn = compile_mxfp8_tc_gemv(device.ordinal, *_a16_wob_args(config, device))
             woa_uses_dsmem = bool(
                 config.wo_a_split_k > 1 and getattr(a_fn, "use_dsmem", False)
+            )
+            a16_woa_flags = (
+                materialize_flags_pool(
+                    wo_a16_tc_gemv_flags_bytes(
+                        caps.groups, caps.rank, config.wo_a_split_k
+                    ),
+                    torch.device("cuda", device.ordinal),
+                )
+                if config.wo_a_split_k > 1 and not woa_uses_dsmem
+                else None
             )
             return _PreparedWO(
                 _A16WOScratchState(caps, config, use_dsmem=woa_uses_dsmem),
@@ -465,6 +500,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
                 a16_wo_a=a_fn,
                 a16_wo_b=b_fn,
                 a16_split_k=config.wo_a_split_k,
+                a16_woa_flags=a16_woa_flags,
             )
         from b12x._lib.dense_gemm.preparation import (
             _materialize_dense,
@@ -716,6 +752,7 @@ class _PreparedWO:
     a16_wo_a: object = None
     a16_wo_b: object = None
     a16_split_k: int = 1
+    a16_woa_flags: SplitKFlagsPool | None = None
 
     def scratch_specs(self):
         return self._scratch_state.scratch_specs()
@@ -851,18 +888,33 @@ class _PreparedWO:
         self._get_quantizers(tmp_trg.device).quantize_b(tmp_trg, out)
         return out
 
-    def run(self, binding, *, stream=None):
-        if self.a16_wo_a is not None:
-            from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
+    def _run_a16(self, binding, source, positions, cos_sin_cache, stream):
+        from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
 
+        tmp_device = getattr(binding.tmp, "device", None)
+        use_cuda_ctx = (
+            stream is None
+            and isinstance(tmp_device, torch.device)
+            and tmp_device.type == "cuda"
+        )
+        ctx = torch.cuda.device(tmp_device) if use_cuda_ctx else nullcontext()
+        with ctx:
             stream_int = cuda_stream_to_int(stream)
-            flags = binding.tmp_q if self.a16_split_k > 1 else None
-            if flags is not None:
-                zero_u32_async(flags, stream_int)
+            if stream_int is None and use_cuda_ctx:
+                stream_int = int(torch.cuda.current_stream(tmp_device).cuda_stream)
+            flags = (
+                self.a16_woa_flags.for_stream(stream_int)
+                if self.a16_woa_flags is not None
+                else None
+            )
+            if flags is None and self.a16_split_k > 1:
+                flags = binding.tmp_q
+                if flags is not None:
+                    zero_u32_async(flags, stream_int)
             self.a16_wo_a(
-                binding.source_tgd,
-                None,
-                None,
+                source,
+                positions,
+                cos_sin_cache,
                 binding.weights.wo_a.values,
                 binding.weights.wo_a.scale_mma,
                 binding.tmp,
@@ -879,7 +931,11 @@ class _PreparedWO:
                 None,
                 stream_int,
             )
-            return binding.output if binding.return_3d else binding.output[:, :, 0]
+        return binding.output if binding.return_3d else binding.output[:, :, 0]
+
+    def run(self, binding, *, stream=None):
+        if self.a16_wo_a is not None:
+            return self._run_a16(binding, binding.source_tgd, None, None, stream)
         tokens = binding.source_tgd.shape[0]
         self.quantizers.quantize_a(binding.source_tgd, binding.x_q)
         a_values = binding.weights.wo_a.values
@@ -946,33 +1002,13 @@ class _PreparedWO:
 
     def run_inv_rope(self, binding, *, stream=None):
         if self.a16_wo_a is not None:
-            from b12x._lib.utils.device import cuda_stream_to_int, zero_u32_async
-
-            stream_int = cuda_stream_to_int(stream)
-            flags = binding.tmp_q if self.a16_split_k > 1 else None
-            if flags is not None:
-                zero_u32_async(flags, stream_int)
-            self.a16_wo_a(
+            return self._run_a16(
+                binding,
                 binding.o,
                 binding.positions,
                 binding.cos_sin_cache,
-                binding.weights.wo_a.values,
-                binding.weights.wo_a.scale_mma,
-                binding.tmp,
-                binding.x_q if self.a16_split_k > 1 else None,
-                flags,
-                stream_int,
+                stream,
             )
-            self.a16_wo_b(
-                binding.tmp,
-                binding.weights.wo_b.values,
-                binding.weights.wo_b.scale_mma,
-                binding.output[:, :, 0],
-                None,
-                None,
-                stream_int,
-            )
-            return binding.output if binding.return_3d else binding.output[:, :, 0]
         tokens = binding.o.shape[0]
         self.quantizers.quantize_a_inv_rope(
             binding.o,
