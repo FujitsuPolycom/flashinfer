@@ -48,6 +48,7 @@ from ._measurement import DEFAULT_SAMPLES, COLLECTIVE_MAX_ROUNDS
 from ._ledger import RaceLedger
 from ._race_cache import RaceCache, RaceCheckpoint
 from ._timing import PreparationTiming
+from .tuning import TuningContract
 from .device import DetectedDevice, detect_device
 from .types import (
     CandidateResourceIneligibleError,
@@ -412,6 +413,231 @@ def _default_compile_workers(device):
     return int(os.environ.get("B12X_COMPILE_WORKERS", "4" if spark else "8"))
 
 
+_MIN_SIBLING_EVICTION_TENSOR_BYTES = 1 << 20
+
+
+def _iter_bfs_children(obj, *, include_bound_self: bool):
+    import dataclasses
+    import functools
+
+    if isinstance(obj, (tuple, list, set, frozenset)):
+        yield from obj
+        return
+    if isinstance(obj, dict):
+        yield from obj.values()
+        return
+    if isinstance(obj, functools.partial):
+        yield obj.func
+        yield from obj.args
+        if obj.keywords:
+            yield from obj.keywords.values()
+        return
+    closure = getattr(obj, "__closure__", None)
+    if closure:
+        for cell in closure:
+            try:
+                yield cell.cell_contents
+            except ValueError:
+                pass
+    defaults = getattr(obj, "__defaults__", None)
+    if defaults:
+        yield from defaults
+    kwdefaults = getattr(obj, "__kwdefaults__", None)
+    if isinstance(kwdefaults, dict):
+        yield from kwdefaults.values()
+    if include_bound_self:
+        bound_self = getattr(obj, "__self__", None)
+        if bound_self is not None:
+            yield bound_self
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        for field_item in dataclasses.fields(obj):
+            try:
+                yield getattr(obj, field_item.name)
+            except AttributeError:
+                pass
+    obj_dict = getattr(obj, "__dict__", None)
+    if isinstance(obj_dict, dict):
+        yield from obj_dict.values()
+
+
+def _bfs_skip_types(*, skip_modules_and_plans: bool = False):
+    import types as _pytypes
+    import torch
+
+    base = (
+        int,
+        float,
+        str,
+        bytes,
+        bool,
+        type,
+        range,
+        slice,
+        _pytypes.ModuleType,
+        torch.device,
+        torch.dtype,
+        PreparationSession,
+        TuningContract,
+        FrozenMapping,
+        MemoryRequirements,
+        FixedMemoryRequirements,
+        DetectedDevice,
+    )
+    if skip_modules_and_plans:
+        return (*base, torch.nn.Module, Plan)
+    return base
+
+
+def _collect_race_storage_ptrs(trials_or_calls, *, max_nodes=None) -> frozenset[int]:
+    """Collect CUDA storage pointers referenced by a race's trials to exclude from eviction."""
+    from collections import deque
+    import torch
+
+    items = tuple(trials_or_calls)
+    budget = max(512, 64 * len(items)) if max_nodes is None else max_nodes
+    skip_types = _bfs_skip_types()
+    ptrs: set[int] = set()
+    visited: set[int] = set()
+    primary: deque = deque()
+    owners: deque = deque()
+    secondary: deque = deque()
+    for item in items:
+        call = getattr(item, "call", item)
+        if call is not None:
+            primary.append(getattr(call, "run", None))
+            primary.append(getattr(call, "rotating_calls", ()))
+            primary.append(getattr(call, "output", None))
+            primary.append(getattr(call, "produce", None))
+            primary.append(getattr(call, "benchmark_producers", ()))
+            owners.append(getattr(call, "owners", ()))
+        state = getattr(item, "state", None)
+        if state is not None:
+            secondary.append(state)
+
+    def _walk(queue: deque) -> None:
+        steps = 0
+        while queue and steps < budget:
+            obj = queue.popleft()
+            if obj is None or isinstance(obj, skip_types):
+                continue
+            obj_id = id(obj)
+            if obj_id in visited:
+                continue
+            visited.add(obj_id)
+            steps += 1
+            if isinstance(obj, torch.Tensor):
+                if obj.is_cuda:
+                    ptr = int(obj.untyped_storage().data_ptr())
+                    if ptr:
+                        ptrs.add(ptr)
+                continue
+            queue.extend(_iter_bfs_children(obj, include_bound_self=True))
+
+    # Walk direct executables/producers, then owners (captured graphs), then trial state.
+    _walk(primary)
+    _walk(owners)
+    _walk(secondary)
+    return frozenset(ptrs)
+
+
+def _tensor_eviction_slice(tensor, *, device_ordinal, exclude_storages):
+    if not getattr(tensor, "is_cuda", False):
+        return None
+    if tensor.device.type == "cuda" and tensor.device.index != device_ordinal:
+        return None
+    if not tensor.is_contiguous():
+        return None
+    elem_size = int(tensor.element_size())
+    nbytes = int(tensor.numel()) * elem_size
+    if nbytes < 4:
+        return None
+    storage = tensor.untyped_storage()
+    ptr = int(storage.data_ptr())
+    if not ptr or ptr in exclude_storages or (ptr % 4) != 0:
+        return None
+    byte_offset = int(tensor.storage_offset()) * elem_size
+    if (
+        byte_offset < 0
+        or (byte_offset % 4) != 0
+        or byte_offset + nbytes > int(storage.nbytes())
+    ):
+        return None
+    return ptr, nbytes
+
+
+def _disjoint_eviction_bytes(sources, *, device_ordinal, exclude_storages) -> int:
+    by_ptr: dict[int, int] = {}
+    for tensor in sources:
+        info = _tensor_eviction_slice(
+            tensor, device_ordinal=device_ordinal, exclude_storages=exclude_storages
+        )
+        if info is None:
+            continue
+        ptr, nbytes = info
+        if nbytes > by_ptr.get(ptr, 0):
+            by_ptr[ptr] = nbytes
+    return sum(by_ptr.values())
+
+
+def _collect_sibling_eviction_tensors(
+    siblings,
+    *,
+    device_ordinal,
+    exclude_storages,
+    target_bytes: int,
+    max_nodes_per_sibling: int = 256,
+):
+    """Harvest disjoint resident CUDA tensors from unbound sibling requests."""
+    from collections import deque
+    import torch
+
+    if target_bytes <= 0:
+        return (), 0
+    skip_types = _bfs_skip_types(skip_modules_and_plans=True)
+    best_by_ptr: dict[int, tuple[int, object]] = {}
+    total_bytes = 0
+    visited: set[int] = set()
+    for sibling in siblings:
+        queue: deque = deque()
+        bc = getattr(sibling, "benchmark_call", None)
+        pc = getattr(sibling, "prepare_call", None)
+        if bc is not None:
+            queue.append(bc)
+        if pc is not None and pc is not bc:
+            queue.append(pc)
+        steps = 0
+        while queue and steps < max_nodes_per_sibling:
+            obj = queue.popleft()
+            if obj is None or isinstance(obj, skip_types):
+                continue
+            obj_id = id(obj)
+            if obj_id in visited:
+                continue
+            visited.add(obj_id)
+            steps += 1
+            if isinstance(obj, torch.Tensor):
+                info = _tensor_eviction_slice(
+                    obj,
+                    device_ordinal=device_ordinal,
+                    exclude_storages=exclude_storages,
+                )
+                if info is not None:
+                    ptr, nbytes = info
+                    if nbytes >= _MIN_SIBLING_EVICTION_TENSOR_BYTES:
+                        prev = best_by_ptr.get(ptr)
+                        if prev is None or nbytes > prev[0]:
+                            total_bytes += nbytes - (0 if prev is None else prev[0])
+                            best_by_ptr[ptr] = (nbytes, obj)
+                            if total_bytes >= target_bytes:
+                                return (
+                                    tuple(item[1] for item in best_by_ptr.values()),
+                                    total_bytes,
+                                )
+                continue
+            queue.extend(_iter_bfs_children(obj, include_bound_self=False))
+    return tuple(item[1] for item in best_by_ptr.values()), total_bytes
+
+
 class PreparationSession:
     def __init__(
         self,
@@ -501,6 +727,7 @@ class PreparationSession:
         self._scratch_limit = None
         self._scratch_limit_locked = False
         self._shared = {}
+        self._eviction_sources = []
         self._guard = None
         self._tuning_rank = 0
         self._tuning_ranks = (0,)
@@ -608,6 +835,35 @@ class PreparationSession:
     def check_thread(self) -> None:
         """Reject use from another thread or after the session closes."""
         self._check_thread()
+
+    @property
+    def eviction_sources(self) -> tuple[object, ...]:
+        """Resident read-only CUDA tensors registered for clean L2 eviction."""
+        return tuple(self._eviction_sources)
+
+    def register_eviction_source(self, tensors) -> int:
+        """Register resident read-only CUDA tensors for zero-VRAM clean L2 eviction."""
+        self._check_thread()
+        if self._job is not None:
+            raise RuntimeError("eviction sources cannot change during preparation")
+        import torch
+
+        added = 0
+        for tensor in tensors:
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError("eviction sources must be torch.Tensor instances")
+            if not tensor.is_cuda:
+                continue
+            self._eviction_sources.append(tensor)
+            added += 1
+        return added
+
+    def clear_eviction_sources(self) -> None:
+        """Release borrowed read-only eviction tensor references."""
+        self._check_thread()
+        if self._job is not None:
+            raise RuntimeError("eviction sources cannot change during preparation")
+        self._eviction_sources.clear()
 
     def _check_thread(self):
         """Reject use from another thread or after the session closes."""
@@ -1016,6 +1272,7 @@ class PreparationSession:
         finally:
             self._plans.clear()
             self._shared.clear()
+            self._eviction_sources.clear()
             _close_all((self._reclaim_programs,))
 
     def __enter__(self):
@@ -1079,6 +1336,9 @@ class PreparationJob:
         self._completed_rounds = self._total_rounds = self._active_count = 0
         self._latest_round_us = ()
         self._race_eviction = None
+        self._allocated_race_eviction = None
+        self._obligation_eviction_checked = None
+        self._obligation_eviction_sources = ()
         self._compilations = 0
         self._stack_limit = None
         self._direct_ready = False
@@ -2328,6 +2588,51 @@ class PreparationJob:
             synchronize=False,
             reject_unlaunchable=True,
         )
+        if (
+            getattr(self.session, "cache_policy", "cold") == "cold"
+            and getattr(obligation.request, "collective", None) is None
+            and not getattr(call, "rotating_calls", ())
+            and call.reset is None
+            and len(obligation.requests) >= 2
+            and self.session.device.l2_cache_size
+            and self._obligation_eviction_checked is not obligation
+        ):
+            from ._measurement import _cold_flush_bytes
+
+            distinct_siblings = []
+            seen_plans = {request.plan}
+            for item in obligation.requests[1:]:
+                if item.benchmark_call is None or item.plan in seen_plans:
+                    continue
+                seen_plans.add(item.plan)
+                distinct_siblings.append(item)
+            if distinct_siblings:
+                flush_bytes = _cold_flush_bytes(self.session.device.l2_cache_size)
+                base_ptrs = _collect_race_storage_ptrs((call,))
+                session_sources = tuple(getattr(self.session, "eviction_sources", ()))
+                session_bytes = _disjoint_eviction_bytes(
+                    session_sources,
+                    device_ordinal=self.session.device.ordinal,
+                    exclude_storages=base_ptrs,
+                )
+                if session_bytes >= flush_bytes:
+                    self._obligation_eviction_sources = ()
+                else:
+                    session_ptrs = {
+                        int(t.untyped_storage().data_ptr())
+                        for t in session_sources
+                        if getattr(t, "is_cuda", False)
+                    }
+                    sib_tensors, sib_bytes = _collect_sibling_eviction_tensors(
+                        distinct_siblings,
+                        device_ordinal=self.session.device.ordinal,
+                        exclude_storages=base_ptrs | session_ptrs,
+                        target_bytes=flush_bytes - session_bytes,
+                    )
+                    self._obligation_eviction_sources = (
+                        sib_tensors if session_bytes + sib_bytes >= flush_bytes else ()
+                    )
+            self._obligation_eviction_checked = obligation
         self._candidates_prepared += 1
         yield "gpu"
         self._temporaries.remove(guard.finish)
@@ -2341,6 +2646,9 @@ class PreparationJob:
 
     def _release_race_resources(self):
         self._race_eviction = None
+        self._allocated_race_eviction = None
+        self._obligation_eviction_checked = None
+        self._obligation_eviction_sources = ()
 
     def _measure(
         self,
@@ -2354,30 +2662,114 @@ class PreparationJob:
         adaptive_repeats=True,
         adaptive_collective_pair=False,
         repetitions=1,
+        cache_policy=None,
     ):
-        from ._measurement import _l2_flush_fn, prepare_race_steps, measure_race_steps
+        from ._measurement import (
+            _borrowed_read_evict_fn,
+            _cold_flush_bytes,
+            _device_l2_cache_bytes,
+            _l2_flush_fn,
+            measure_race_steps,
+            prepare_race_steps,
+            rotating_repetition_count,
+        )
 
+        resolved_policy = (
+            self.session.cache_policy if cache_policy is None else cache_policy
+        )
+        if resolved_policy not in ("cold", "warm"):
+            raise ValueError("cache_policy must be cold or warm")
         calls = [trial.call for trial in trials]
         race = None
         steps = measuring = None
         try:
             self._phase = "calibrating"
-            if self._race_eviction is None and self.session.device.ordinal is not None:
-                import torch
+            eviction_sources = tuple(
+                getattr(self.session, "eviction_sources", ())
+            ) + tuple(getattr(self, "_obligation_eviction_sources", ()))
+            l2_bytes = getattr(self.session.device, "l2_cache_size", None)
+            all_rotating = bool(calls) and all(
+                bool(getattr(call, "rotating_calls", ())) for call in calls
+            )
+            zero_flush_race = (
+                resolved_policy == "cold"
+                and all_rotating
+                and l2_bytes is not None
+                and all(
+                    rotating_repetition_count(call, l2_cache_bytes=l2_bytes)[1]
+                    for call in calls
+                )
+            )
+            race_eviction = None
+            exclude_storages = frozenset()
+            if (
+                resolved_policy == "cold"
+                and not zero_flush_race
+                and self.session.device.ordinal is not None
+            ):
+                if eviction_sources:
+                    exclude_storages = _collect_race_storage_ptrs(trials)
+                    cached = self._race_eviction
+                    if (
+                        cached is not None
+                        and getattr(cached, "borrowed", False)
+                        and getattr(
+                            cached, "source_storage_ptrs", frozenset()
+                        ).isdisjoint(exclude_storages)
+                    ):
+                        race_eviction = cached
+                    else:
+                        import torch
 
-                with self.session._gpu_scope():
-                    self._race_eviction = _l2_flush_fn(
-                        torch.device("cuda", self.session.device.ordinal),
-                        enabled=self.session.cache_policy == "cold",
-                    )
+                        with self.session._gpu_scope():
+                            device = torch.device("cuda", self.session.device.ordinal)
+                            resolved_l2 = (
+                                _device_l2_cache_bytes(device)
+                                if l2_bytes is None
+                                else l2_bytes
+                            )
+                            flush_bytes = _cold_flush_bytes(resolved_l2)
+                            race_eviction = _borrowed_read_evict_fn(
+                                device,
+                                flush_bytes,
+                                eviction_sources,
+                                exclude_storages=exclude_storages,
+                                l2_bytes=resolved_l2,
+                            )
+                            if race_eviction is not None:
+                                self._race_eviction = race_eviction
+                if race_eviction is None:
+                    allocated = getattr(self, "_allocated_race_eviction", None)
+                    if (
+                        allocated is None
+                        and self._race_eviction is not None
+                        and not getattr(self._race_eviction, "borrowed", False)
+                    ):
+                        allocated = self._race_eviction
+                    if allocated is None:
+                        import torch
+
+                        with self.session._gpu_scope():
+                            device = torch.device("cuda", self.session.device.ordinal)
+                            allocated = _l2_flush_fn(device, enabled=True)
+                            self._allocated_race_eviction = allocated
+                    race_eviction = allocated
+            race_kwargs = {}
+            if eviction_sources and resolved_policy == "cold":
+                race_kwargs["eviction_sources"] = eviction_sources
+                if exclude_storages:
+                    race_kwargs["exclude_storages"] = exclude_storages
+            if l2_bytes is not None:
+                race_kwargs["l2_cache_bytes"] = l2_bytes
             steps = prepare_race_steps(
                 calls,
                 device_ordinal=self.session.device.ordinal,
                 samples=self.session.samples,
                 primed=True,
-                eviction=self._race_eviction,
-                cache_policy=self.session.cache_policy,
+                eviction=race_eviction,
+                cache_policy=resolved_policy,
                 repetitions=repetitions,
+                **race_kwargs,
             )
             while sample_exchange is not None or not self.session._stop.is_set():
                 try:
@@ -2689,6 +3081,10 @@ class PreparationJob:
             obligation.cache_pending = rejected_count == 0
             return selection
         finally:
+            if self._obligation_eviction_sources:
+                self._race_eviction = None
+            self._obligation_eviction_sources = ()
+            self._obligation_eviction_checked = None
             closers = [self.session._synchronize, discard_prefetched_cute_objects]
             closers.extend(trial.close for trial in live)
             _close_all(closers)

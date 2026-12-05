@@ -494,6 +494,7 @@ def _prepare_trial(
             captured = capture_benchmark_call(
                 replace(call, restore=guard.restore, close=guard.close, validate=None),
                 repetitions=repetitions,
+                cache_policy="warm",
             )
             trial.call = captured
             trial.guard = _CallGuard(captured)
@@ -621,6 +622,7 @@ def race(job, obligation, *, bucket=None):
                 champion=len(trials) == 2,
                 adaptive_collective_pair=len(trials) == 2,
                 repetitions=repetitions,
+                cache_policy="warm",
                 sample_exchange=sample_exchange,
                 launch_exchange=launch_exchange,
                 sample_observer=ledger.observer(trials),

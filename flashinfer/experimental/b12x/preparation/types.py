@@ -468,6 +468,21 @@ class PreparedCall:
     validate: Callable[[], None] | None = None
     capture_context: Callable[[], object] | None = None
     benchmark_repetitions: int = 1
+    rotating_calls: tuple[Callable[[], object], ...] = ()
+    working_set_bytes: int = 0
+    cold_repetitions: int = 1
+
+    def __post_init__(self):
+        rotating = tuple(self.rotating_calls)
+        if len(rotating) == 1:
+            raise ValueError("rotating_calls requires at least two disjoint callables")
+        if any(not callable(item) for item in rotating):
+            raise TypeError("rotating_calls entries must be callable")
+        self.rotating_calls = rotating
+        if type(self.working_set_bytes) is not int or self.working_set_bytes < 0:
+            raise ValueError("working_set_bytes must be a nonnegative integer")
+        if type(self.cold_repetitions) is not int or self.cold_repetitions <= 0:
+            raise ValueError("cold_repetitions must be a positive integer")
 
     def invoke(self):
         result = self.run()
