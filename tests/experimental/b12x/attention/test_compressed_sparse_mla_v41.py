@@ -218,6 +218,7 @@ def test_v41_heterogeneous_attention_replay_and_live_rows(
         lse_scale="natural",
     )
     binding, storage = _prepare_binding(mla_session, plan, bind_args, run_args, output)
+    uses_fp8 = plan.selection.config.v41_compute_mode == "fp8"
     cache_snapshot = None
     if arithmetic == "bf16":
         assert plan.override is None
@@ -277,7 +278,7 @@ def test_v41_heterogeneous_attention_replay_and_live_rows(
             return_lse=True,
             cache_format="deepseek_v41",
         )
-        if fp8 and live:
+        if uses_fp8 and live:
             from b12x.testing.reference.v41_fp8 import (
                 canonical_fp8_rows,
                 split64_fp8_attention,
@@ -310,10 +311,13 @@ def test_v41_heterogeneous_attention_replay_and_live_rows(
                 qk_fp8=mode == "decode",
                 round_split_outputs=mode == "decode",
             )
-        tolerance = 0.008 if fp8 else 0.035
+        tolerance = 0.008 if uses_fp8 else 0.035
         torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
         torch.testing.assert_close(
-            lse, expected_lse, atol=0.005 if fp8 else 0.025, rtol=0.005 if fp8 else 0.01
+            lse,
+            expected_lse,
+            atol=0.005 if uses_fp8 else 0.025,
+            rtol=0.005 if uses_fp8 else 0.01,
         )
         if live:
             assert torch.equal(actual[0], torch.zeros_like(actual[0]))
@@ -323,7 +327,7 @@ def test_v41_heterogeneous_attention_replay_and_live_rows(
     check(warm_output, warm_lse, rows)
     # Runtime environment mutations must not change an already-selected plan.
     if arithmetic == "auto":
-        monkeypatch.setenv("B12X_MLA_SM120_DSV41_NATIVE", "0" if fp8 else "h8")
+        monkeypatch.setenv("B12X_MLA_SM120_DSV41_NATIVE", "0" if uses_fp8 else "h8")
 
     mla_session.freeze()
     graph = torch.cuda.CUDAGraph()
@@ -1761,3 +1765,84 @@ def test_v41_bf16_extend_3buf_wraparound_and_partial_validity(mla_session) -> No
     torch.testing.assert_close(actual_lse, expected_lse, atol=0.025, rtol=0.01)
     assert torch.equal(actual[0], torch.zeros_like(actual[0]))
     assert torch.isneginf(actual_lse[0]).all()
+
+
+@pytest.mark.parametrize("mode", ("decode", "verify", "extend", "draft_extend"))
+@pytest.mark.parametrize("num_q_heads", (8, 16, 32, 64))
+def test_v41_default_config_selects_bf16_on_sm120_and_preserves_sm121(
+    mode: str, num_q_heads: int
+) -> None:
+    """SM120 defaults DSV4.1 auto compute_mode to bf16 while keeping SM121 and v4 invariant."""
+    from b12x.attention.compressed_sparse_mla._tuning import (
+        SparseMlaQuery,
+        _default_config,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    query = SparseMlaQuery(
+        cache_format="deepseek_v41",
+        layout="compressed_dsv4",
+        mode=mode,
+        q_dtype="bfloat16",
+        kv_dtype="uint8",
+        num_q_heads=num_q_heads,
+        qk_head_dim=512,
+        v_head_dim=512,
+        swa_width=2048,
+        swa_page_size=64,
+        indexed_width=2048,
+        indexed_page_size=64,
+        query_rows=8,
+        max_batch=8,
+        max_kv_rows=4096,
+        max_page_table_width=64,
+        max_q_chunks=None,
+        decode_row_capacity=None,
+        use_cuda_graph=True,
+        q_shape=(8, num_q_heads, 512),
+        q_stride=(num_q_heads * 512, 512, 1),
+        q_alignment=16,
+        swa_cache_shape=(64, 33792),
+        swa_cache_stride=(33792, 1),
+        swa_cache_alignment=16,
+        indexed_cache_present=True,
+        indexed_cache_shape=(64, 18432),
+        indexed_cache_stride=(18432, 1),
+        indexed_cache_alignment=16,
+        attn_sink_present=True,
+        return_lse=False,
+        lse_scale="base2",
+        output_mode="provided",
+    )
+    sm120 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GeForce RTX 5090",
+        compute_capability=(12, 0),
+        sm_count=170,
+    )
+    sm121 = DeviceIdentity(
+        vendor="nvidia",
+        product_name="NVIDIA GB10",
+        compute_capability=(12, 1),
+        sm_count=48,
+    )
+
+    cfg_120 = _default_config(query, sm120)
+    assert cfg_120.v41_compute_mode == "bf16"
+    assert cfg_120.v41_heads_per_block == 16
+    TUNING.validate_config(query, cfg_120, sm120)
+
+    cfg_121 = _default_config(query, sm121)
+    assert cfg_121.v41_compute_mode == "fp8"
+    expected_hpb_121 = 8 if mode == "decode" and num_q_heads % 16 else 16
+    assert cfg_121.v41_heads_per_block == expected_hpb_121
+    TUNING.validate_config(query, cfg_121, sm121)
+
+    cfg_none = _default_config(query, None)
+    assert cfg_none.v41_compute_mode == "fp8"
+    TUNING.validate_config(query, cfg_none, None)
+
+    v4_query = replace(query, cache_format="deepseek_v4")
+    cfg_v4 = _default_config(v4_query, sm120)
+    assert cfg_v4.v41_compute_mode == "fp8"
+    TUNING.validate_config(v4_query, cfg_v4, sm120)
