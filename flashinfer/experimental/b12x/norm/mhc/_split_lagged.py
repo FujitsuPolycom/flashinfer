@@ -1,4 +1,4 @@
-"""SM120 cluster-parallel split-lagged mHC kernels for decode, verify, and draft (M <= 128).
+"""SM120 cluster-parallel split-lagged mHC kernels for decode, verify, and draft (M <= 256).
 
 In lagged hyperconnections, the branch input ``y = RMSNorm(contract(pre_mix, residual_out))``
 depends only on ``residual_out`` and ``pre_mix`` — not on ``fn @ residual_out`` or the
@@ -84,13 +84,18 @@ from ._kernels import (
 
 SPLIT_LAGGED_MAX_TOKENS = 256
 SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
-CLUSTER_AR_MHC_MAX_TOKENS = 128
+CLUSTER_AR_MHC_MAX_TOKENS = 256
+_CLUSTER_AR_MHC_MAX_ROW_BLOCKS = 128
 CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS = 1
 _MAX_CLUSTER_ALLREDUCE_SIZE = 4
 CLUSTER_AR_MHC_WORLD_SIZES = (2, 3, 4, 6, 8)
 CLUSTER_AR_MHC_CLUSTER_SIZES = (1, 2, 4, 8)
 _CLUSTER_AR_MHC_TRANSPORTS = ("oneshot", "rsag")
 _PARTIAL_STRIDE = 32
+
+
+def _cluster_ar_row_blocks(tokens: int) -> int:
+    return min(int(tokens), _CLUSTER_AR_MHC_MAX_ROW_BLOCKS)
 
 
 def cluster_allreduce_cluster_size(tokens: int) -> int:
@@ -217,10 +222,11 @@ def _safe_cluster_allreduce_size(
             )
     if sm_count is not None:
         sm_count_i = int(sm_count)
-        if tokens_i * cs > sm_count_i:
+        row_blocks = _cluster_ar_row_blocks(tokens_i)
+        if row_blocks * cs > sm_count_i:
             raise ValueError(
-                f"ClusterMhcAllReducePostYNorm requires tokens * cluster_size "
-                f"({tokens_i} * {cs} = {tokens_i * cs}) <= available SM count "
+                f"ClusterMhcAllReducePostYNorm requires row_blocks * cluster_size "
+                f"({row_blocks} * {cs} = {row_blocks * cs}) <= available SM count "
                 f"({sm_count_i}) for full-grid Lamport co-residency"
             )
     return cs
@@ -231,7 +237,7 @@ def cluster_allreduce_transport(tokens: int, world_size: int) -> str:
 
     For TP2 (where 1-hop and 2-hop move identical byte volume) or single-token
     batches (``tokens <= 1``), 1-hop ``"oneshot"`` minimizes round-trip latency.
-    For multi-token batches (``2 <= tokens <= 128``) with ``world_size >= 3``,
+    For multi-token batches (``2 <= tokens <= 256``) with ``world_size >= 3``,
     2-hop Lamport reduce-scatter + all-gather (``"rsag"``) halves per-rank PCIe
     TX traffic on TP4 (1.5x vs 3.0x payload) while keeping the entire AllReduce +
     mHC + RMSNorm + MXFP8 sequence fused in a single kernel launch.
@@ -1873,9 +1879,10 @@ def supports_cluster_allreduce_post_y_norm(
     sm_count = _available_sm_count(device, stream=stream, available_sms=available_sms)
     if sm_count is None:
         return False
-    # Grid is (eff_cluster_size, max_tokens, 1); peer-spinning Lamport CTAs require
-    # every CTA in the grid to co-reside simultaneously across SMs.
-    return sm_count >= max(36, max_tokens_i * eff_cluster_size)
+    # Grid is (eff_cluster_size, _cluster_ar_row_blocks(max_tokens), 1);
+    # peer-spinning Lamport CTAs require every CTA in the grid to co-reside simultaneously.
+    row_blocks = _cluster_ar_row_blocks(max_tokens_i)
+    return sm_count >= max(36, row_blocks * eff_cluster_size)
 
 
 def oneshot_channel_sentinel_params(
@@ -2051,6 +2058,7 @@ class ClusterMhcAllReducePostYNorm:
             cute.make_tensor(a_scales_ptr, cute.make_layout((Int64(1) << Int64(30),))),
             shard_packs,
             payload_ready_region_packs,
+            tokens,
         )
         if const_expr(self.cluster_size > 1):
             launch_call.launch(
@@ -2060,8 +2068,9 @@ class ClusterMhcAllReducePostYNorm:
                 stream=stream,
             )
         else:
+            row_blocks = cutlass.min(tokens, Int32(_CLUSTER_AR_MHC_MAX_ROW_BLOCKS))
             launch_call.launch(
-                grid=(1, tokens, 1),
+                grid=(1, row_blocks, 1),
                 block=(self.threads, 1, 1),
                 stream=stream,
             )
@@ -2085,8 +2094,9 @@ class ClusterMhcAllReducePostYNorm:
         a_scales: cute.Tensor,
         shard_packs: Int64,
         payload_ready_region_packs: Int64,
+        tokens: Int32,
     ):
-        c_rank, row, _ = cute.arch.block_idx()
+        c_rank, by, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         gdim_x, gdim_y, _ = cute.arch.grid_dim()
         lane, warp = tid % 32, tid // 32
@@ -2114,6 +2124,100 @@ class ClusterMhcAllReducePostYNorm:
                     Uint32(gdim_x) * Uint32(gdim_y),
                 )
 
+        if const_expr(self.cluster_size == 1):
+            row = Int32(by)
+            while row < tokens:
+                self._run_row(
+                    c_rank,
+                    row,
+                    tid,
+                    lane,
+                    warp,
+                    slot_table,
+                    warp_sq,
+                    cta_sq,
+                    cta_sq_u32,
+                    x_ptr,
+                    addend_ptr,
+                    res_ptr,
+                    prev_post,
+                    prev_comb,
+                    incoming,
+                    norm_ptr,
+                    norm_t,
+                    out_ptr,
+                    y_ptr,
+                    a_values_u32,
+                    a_scales,
+                    shard_packs,
+                    payload_ready_region_packs,
+                )
+                cute.arch.sync_threads()
+                row += Int32(gdim_y)
+        else:
+            self._run_row(
+                c_rank,
+                Int32(by),
+                tid,
+                lane,
+                warp,
+                slot_table,
+                warp_sq,
+                cta_sq,
+                cta_sq_u32,
+                x_ptr,
+                addend_ptr,
+                res_ptr,
+                prev_post,
+                prev_comb,
+                incoming,
+                norm_ptr,
+                norm_t,
+                out_ptr,
+                y_ptr,
+                a_values_u32,
+                a_scales,
+                shard_packs,
+                payload_ready_region_packs,
+            )
+
+        if const_expr(self.cluster_size > 1):
+            # Hold shared memory until every CTA in the cluster has read cta_sq
+            # and completed its output writes before releasing dependents.
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+
+        if const_expr(self.release_dependents):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _run_row(
+        self,
+        c_rank,
+        row: Int32,
+        tid,
+        lane,
+        warp,
+        slot_table: cute.Pointer,
+        warp_sq: cute.Tensor,
+        cta_sq: cute.Tensor,
+        cta_sq_u32: Uint32,
+        x_ptr: cute.Pointer,
+        addend_ptr: cute.Pointer,
+        res_ptr: cute.Pointer,
+        prev_post: cute.Tensor,
+        prev_comb: cute.Tensor,
+        incoming: cute.Tensor,
+        norm_ptr: cute.Pointer,
+        norm_t: cute.Tensor,
+        out_ptr: cute.Pointer,
+        y_ptr: cute.Pointer,
+        a_values_u32: cute.Tensor,
+        a_scales: cute.Tensor,
+        shard_packs: Int64,
+        payload_ready_region_packs: Int64,
+    ):
         row_bytes = Int64(self.hidden * 2)
         res_base = Int64(res_ptr.toint()) + Int64(row) * Int64(4) * row_bytes
         out_base = Int64(out_ptr.toint()) + Int64(row) * Int64(4) * row_bytes
@@ -2546,16 +2650,6 @@ class ClusterMhcAllReducePostYNorm:
                         Int64(row) * Int64(self.hidden // 32) + Int64(pack >> Int32(2))
                     ] = scale_byte.to(Uint8)
 
-        if const_expr(self.cluster_size > 1):
-            # Hold shared memory until every CTA in the cluster has read cta_sq
-            # and completed its output writes before releasing dependents.
-            cute.arch.cluster_arrive()
-            cute.arch.cluster_wait()
-
-        if const_expr(self.release_dependents):
-            cute.arch.sync_threads()
-            cute.arch.griddepcontrol_launch_dependents()
-
 
 @program_cache
 def compile_cluster_allreduce_post_y_norm(
@@ -2600,8 +2694,9 @@ def compile_cluster_allreduce_post_y_norm(
                 f"(packs={packs}); expected one of {CLUSTER_AR_MHC_CLUSTER_SIZES}"
             )
     specs: list[tuple[int, str]] = []
-    # Compile exactly the reachable (cluster_size, transport) pairs across the
-    # three token regimes: M=1 (oneshot), M=2..4 (rsag/oneshot), M>=5 (cs=1).
+    # Compile exactly the reachable (cluster_size, transport) pairs across
+    # all token regimes: M=1 (oneshot), M=2..4 (rsag/oneshot), and M=5..256 (cs=1,
+    # looping up to two rows per CTA across 128 row blocks when M > 128).
     # Runtime dispatch clamps requested_cs <= cluster_allreduce_cluster_size(tokens) <= 4,
     # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE (e.g. legacy cluster_size=8)
     # never compiles unreachable cs=8 cubins.
@@ -2674,7 +2769,7 @@ def compile_cluster_allreduce_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_allreduce_post_y_norm", 4, key
+                    "norm.mhc.cluster_allreduce_post_y_norm", 5, key
                 ),
             )
 
@@ -2741,7 +2836,8 @@ def compile_cluster_allreduce_post_y_norm(
         cs = _safe_cluster_allreduce_size(
             tokens, requested_cs, eff_sm_count, hidden=hidden
         )
-        record_min_compute_sms(int(tokens) * int(cs))
+        row_blocks = _cluster_ar_row_blocks(tokens)
+        record_min_compute_sms(row_blocks * int(cs))
         resolved_t = (
             cluster_allreduce_transport(tokens, world_size)
             if transport == "auto"
