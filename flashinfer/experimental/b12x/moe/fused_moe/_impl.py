@@ -1127,6 +1127,12 @@ class TPMoEScratchPlan:
                 f"top-k {int(topk_ids.shape[1])} does not match TP MoE scratch "
                 f"top-k={int(self.caps.num_topk)}"
             )
+        prepared_rec = getattr(experts.representation, "value", None)
+        if (
+            isinstance(prepared_rec, _PreparedW4A8TrellisWeights)
+            and prepared_rec.p8 is None
+        ):
+            _require_unpacked_trellismx_fallback(prepared_rec)
         if a_scales is not None:
             if not self.caps.prequantized_input:
                 raise ValueError(
@@ -8246,6 +8252,9 @@ class _PreparedW4A8TrellisWeights:
     params_dtype: torch.dtype
     trellis_bits: int
     trellis_codebook: str = "procedural_npk"
+    trellis_alphabet: str = "e4m3"
+    per_expert_rates: bool = False
+    per_expert_assignment_digest: str | None = None
     # The coupled boundary divides by the exact Sylvester norm and keeps its
     # per-expert arithmetic in FP32.
     trellis_exact_hadamard: bool = True
@@ -8292,6 +8301,11 @@ class _PreparedW4A8TrellisWeights:
         if int(self.trellis_bits) not in (2, 3, 4):
             raise ValueError(
                 f"prepared W4A8 trellis bits must be 2, 3 or 4; got {self.trellis_bits}"
+            )
+        if self.trellis_alphabet not in ("e4m3", "e2m1", "hybrid"):
+            raise ValueError(
+                "prepared W4A8 trellis alphabet must be 'e4m3', 'e2m1', or "
+                f"'hybrid'; got {self.trellis_alphabet!r}"
             )
         if self.intermediate_rotations.dtype != torch.float16:
             raise TypeError("prepared W4A8 trellis rotations must be fp16")
@@ -8428,18 +8442,29 @@ def prepare_b12x_trellis_w4a8_weights(
             raise ValueError(f"{name} must live on CPU or CUDA")
         return tensor.to(device=device)
 
+    per_expert_rates = False
+    per_expert_assignment_digest: str | None = None
     if isinstance(weights, TrellisMxPerExpertWeights):
-        from b12x.moe._shared.p8.rates import pack_per_expert_streams_cpu
+        from b12x.moe._shared.p8.rates import (
+            pack_per_expert_streams_cpu,
+            per_expert_assignment_sha256,
+        )
 
         rate_set = tuple(rate for rate in PER_EXPERT_RATES if rate in weights.w13_banks)
-        w13_cpu, w2_cpu, _, _, _ = pack_per_expert_streams_cpu(
-            weights.w13_banks,
-            weights.w2_banks,
-            weights.expert_rates,
-            weights.expert_slots,
-            rate_set=rate_set,
-            hidden=hidden,
-            intermediate=local,
+        w13_cpu, w2_cpu, rates_cpu, w13_base_cpu, w2_base_cpu = (
+            pack_per_expert_streams_cpu(
+                weights.w13_banks,
+                weights.w2_banks,
+                weights.expert_rates,
+                weights.expert_slots,
+                rate_set=rate_set,
+                hidden=hidden,
+                intermediate=local,
+            )
+        )
+        per_expert_rates = True
+        per_expert_assignment_digest = per_expert_assignment_sha256(
+            rates_cpu, w13_base_cpu, w2_base_cpu
         )
         w13 = w13_cpu.to(device=device).view(torch.int16).reshape(-1).contiguous()
         w2 = w2_cpu.to(device=device).view(torch.int16).reshape(-1).contiguous()
@@ -8605,6 +8630,9 @@ def prepare_b12x_trellis_w4a8_weights(
         params_dtype=torch.bfloat16,
         trellis_bits=bits,
         trellis_codebook=plan.trellis_codebook,
+        trellis_alphabet=weights.alphabet,
+        per_expert_rates=per_expert_rates,
+        per_expert_assignment_digest=per_expert_assignment_digest,
         trellis_pre_quantized_a=_TRELLISMX_PRE_QUANTIZED_A,
         boundary=boundary,
         w13_layout=plan.w13_layout,
@@ -13155,6 +13183,7 @@ class _DynamicMoEW4A8Launch:
             self._fp16_route_reducer.launch_fp16(
                 scatter_ptr,
                 topk_weights_ptr,
+                topk_ids_ptr,
                 trellis_rot_ptr,
                 final_output_ptr,
                 num_tokens,
@@ -15811,6 +15840,45 @@ def _on_cuda(tensor: torch.Tensor) -> bool:
     return tensor.is_cuda
 
 
+def _require_unpacked_trellismx_fallback(record: _PreparedW4A8TrellisWeights) -> None:
+    """Reject non-P8 TrellisMX fallback on per-expert streams, unsupported alphabets, or packed P8 storage."""
+
+    if (
+        getattr(record, "per_expert_rates", False)
+        or record.w13.ndim != 5
+        or record.w2.ndim != 4
+    ):
+        raise ValueError(
+            "non-P8 TrellisMX fallback supports uniform-rate weights only; "
+            "this bundle carries per-expert variable-rate streams "
+            "(attach a P8 runtime with trellismx_p8.attach_trellismx_p8_runtime)"
+        )
+    if record.trellis_alphabet != "e4m3":
+        raise ValueError(
+            "non-P8 TrellisMX fallback supports alphabet='e4m3' only; "
+            f"got {record.trellis_alphabet!r} (attach a P8 runtime "
+            "with trellismx_p8.attach_trellismx_p8_runtime)"
+        )
+    experts = int(record.num_experts)
+    hidden = int(record.hidden_size)
+    local = int(record.intermediate_size)
+    expected_rot = (experts, 6 * local)
+    expected_w13_scale = (experts, 2 * local, hidden // 32)
+    expected_w2_scale = (experts, hidden, local // 32)
+    if (
+        tuple(record.intermediate_rotations.shape) != expected_rot
+        or record.w13_scale.dtype != torch.uint8
+        or tuple(record.w13_scale.shape) != expected_w13_scale
+        or record.w2_scale.dtype != torch.uint8
+        or tuple(record.w2_scale.shape) != expected_w2_scale
+    ):
+        raise ValueError(
+            "non-P8 TrellisMX fallback requires unpacked scales and 2D rotations; "
+            "detach the P8 runtime with trellismx_p8.detach_trellismx_p8_runtime "
+            "or prepare the bundle again"
+        )
+
+
 def _validate_trellismx_binding(
     binding: TPMoEFP4Binding,
     *,
@@ -16863,6 +16931,8 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 "the W4A8-MX weight plan did not materialize its required "
                 "QMMA representation"
             )
+        if isinstance(prepared_payload, _PreparedW4A8TrellisWeights):
+            _require_unpacked_trellismx_fallback(prepared_payload)
         _launch_dynamic(
             workspace=s,
             weights=wv,
