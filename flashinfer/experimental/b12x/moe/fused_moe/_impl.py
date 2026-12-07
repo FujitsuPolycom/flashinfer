@@ -798,6 +798,7 @@ class _TPCoreWorkspacePlan:
     projection_mixed_trellis: bool = False
     exl3_roofline: bool = False
     exl3_prefill_mode: str = "w2a16"
+    exl3_prefill_tile_m: int | str = "auto"
     trellis_bits: int = 3
     trellis_tile_config: tuple[int, int, int, int] | None = None
     trellis_pair_kinds: frozenset[str] | None = None
@@ -896,6 +897,7 @@ class TPMoEScratchCaps:
     reserve_sms: int = 0
     exl3_roofline: bool | None = None
     exl3_prefill_mode: str | None = None
+    exl3_prefill_tile_m: int | str | None = None
     # TrellisMX: the largest m the small-M arm serves for this variant (0: the
     # grouped arm serves every m). Its buffers are part of the arena when it
     # does, bind carves them out of the caller's buffer, and the binding carries
@@ -997,6 +999,12 @@ class TPMoEScratchCaps:
                     f"exl3_prefill_mode must be 'w2a16' or 'mxfp8', got {mode!r}"
                 )
             object.__setattr__(self, "exl3_prefill_mode", mode)
+        from b12x.moe._shared.kernels.exl3_roofline_launch import (
+            _normalize_prefill_tile_m,
+        )
+
+        tm = _normalize_prefill_tile_m(self.exl3_prefill_tile_m)
+        object.__setattr__(self, "exl3_prefill_tile_m", "auto" if tm is None else tm)
         object.__setattr__(self, "frozen", bool(self.frozen))
 
     @property
@@ -4024,6 +4032,7 @@ def _plan_core_workspace(
     projection_mixed_trellis: bool = False,
     exl3_roofline: bool | None = None,
     exl3_prefill_mode: str | None = None,
+    exl3_prefill_tile_m: int | str | None = None,
     w4a16_fast_math: bool = True,
     w4a16_a4_prefill_terms: int | None = None,
     apply_router_weight_on_input: bool = False,
@@ -4338,6 +4347,9 @@ def _plan_core_workspace(
                     projection_mixed_trellis=False,
                     exl3_roofline=True,
                     exl3_prefill_mode=resolved_prefill_mode,
+                    exl3_prefill_tile_m=(
+                        "auto" if exl3_prefill_tile_m is None else exl3_prefill_tile_m
+                    ),
                     trellis_bits=int(trellis_bits),
                     trellis_tile_config=trellis_tile_config,
                     trellis_codebook=trellis_codebook,
@@ -9807,6 +9819,7 @@ def plan_tp_moe_arena_layout(
     w4a16_a4_prefill_terms: int | None = None,
     exl3_roofline: bool | None = None,
     exl3_prefill_mode: str | None = None,
+    exl3_prefill_tile_m: int | str | None = None,
     smallm_tokens: int = 0,
     decode_config: MoeDecodeConfig,
 ) -> TPMoEArenaLayout:
@@ -9919,6 +9932,7 @@ def plan_tp_moe_arena_layout(
             projection_mixed_trellis=_uses_projection_mixed_trellis(weight_plan),
             exl3_roofline=exl3_roofline,
             exl3_prefill_mode=exl3_prefill_mode,
+            exl3_prefill_tile_m=exl3_prefill_tile_m,
             w4a16_fast_math=w4a16_fast_math,
             w4a16_a4_prefill_terms=w4a16_a4_prefill_terms,
             apply_router_weight_on_input=apply_router_weight_on_input,
@@ -10540,6 +10554,7 @@ def _plan_exl3_roofline_launches(
         top_k=core_plan.num_topk,
         trellis_bits=core_plan.trellis_bits,
         prefill_mode=core_plan.exl3_prefill_mode,
+        prefill_tile_m=core_plan.exl3_prefill_tile_m,
         device=core_plan.device,
     )
 
@@ -10825,6 +10840,7 @@ def _plan_tp_moe_arena_layout_from_caps(
         ),
         exl3_roofline=caps.exl3_roofline,
         exl3_prefill_mode=caps.exl3_prefill_mode,
+        exl3_prefill_tile_m=caps.exl3_prefill_tile_m,
         smallm_tokens=int(caps.smallm_tokens),
         decode_config=caps.decode_config,
     )
@@ -10899,6 +10915,7 @@ def plan_tp_moe_scratch(
         projection_mixed_trellis=_uses_projection_mixed_trellis(caps.weight_plan),
         exl3_roofline=caps.exl3_roofline,
         exl3_prefill_mode=caps.exl3_prefill_mode,
+        exl3_prefill_tile_m=caps.exl3_prefill_tile_m,
         w4a16_fast_math=caps.w4a16_fast_math,
         w4a16_a4_prefill_terms=(
             caps.w4a16_a4_prefill_terms if caps.w4a16_a4_prefill_enabled else None

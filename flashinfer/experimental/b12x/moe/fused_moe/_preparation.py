@@ -165,6 +165,7 @@ def _control_snapshot(
     from b12x.moe._shared.kernels.exl3_roofline_launch import (
         exl3_roofline_enabled,
         exl3_roofline_prefill_mode,
+        exl3_roofline_prefill_tile_m,
     )
     from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
         a4_prefill_enabled,
@@ -187,6 +188,9 @@ def _control_snapshot(
             "exl3_prefill_mode": exl3_roofline_prefill_mode()
             if roofline_on
             else "w2a16",
+            "exl3_prefill_tile_m": exl3_roofline_prefill_tile_m()
+            if roofline_on
+            else None,
             "trellis_decode_table": trellis_decode_table(),
             "w4a16_small_m_occupancy": (
                 int(w4a16_small_m_occupancy_override)
@@ -445,6 +449,11 @@ def _lower_caps(
         ),
         exl3_roofline=bool(query.controls.get("exl3_roofline", True)),
         exl3_prefill_mode=str(query.controls.get("exl3_prefill_mode", "w2a16")),
+        exl3_prefill_tile_m=(
+            "auto"
+            if query.controls.get("exl3_prefill_tile_m") is None
+            else int(query.controls["exl3_prefill_tile_m"])
+        ),
         swiglu_beta=_decode_scalar(query.swiglu_beta),
         prequantized_input=query.prequantized_input,
         reserve_sms=query.reserve_sms,
