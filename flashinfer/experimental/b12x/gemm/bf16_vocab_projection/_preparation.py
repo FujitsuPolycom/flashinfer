@@ -38,15 +38,21 @@ def compile_vocab_projection(query_payload, config_payload, ordinal):
     kernel = (
         _kernel._row_kernel if config.algorithm == "row" else _kernel._row_loop_kernel
     )
+    tile_m = _kernel._tile_m_for_max_tokens(query.max_tokens)
+    # Warm up multi-row plans with M=3 (neither equal-to-1 nor multiple-of-16)
+    # so Triton compiles a generic runtime int32 row count without specialization.
+    warmup_rows = 1 if tile_m == 1 else 3
     with torch.cuda.device(ordinal):
         return {
             "projection": kernel.warmup(
                 torch.bfloat16,
                 torch.bfloat16,
                 torch.bfloat16,
+                warmup_rows,
                 K=query.in_features,
                 BLOCK_K=config.block_k,
                 N=query.out_features,
+                TILE_M=tile_m,
                 num_warps=config.num_warps,
                 grid=(query.out_features, 1, 1),
             )
@@ -97,12 +103,15 @@ def make_plan(caps: Caps, *, invocation=FrozenMapping(), override=None) -> Plan:
         if config.backend == "torch":
             runner = torch.nn.functional.linear
         else:
+            from . import _kernel
+
             programs = compile_vocab_projection(
                 _compile_query_payload(query),
                 config.to_dict(),
                 device.ordinal,
             )
             launcher = programs["projection"]
+            tile_m = _kernel._tile_m_for_max_tokens(query.max_tokens)
 
             def runner(source, weight):
                 rows = int(source.shape[0])
@@ -115,13 +124,16 @@ def make_plan(caps: Caps, *, invocation=FrozenMapping(), override=None) -> Plan:
                     dtype=torch.bfloat16,
                     device=source.device,
                 )
-                launcher[(query.out_features, rows, 1)](
+                grid_m = (rows + tile_m - 1) // tile_m
+                launcher[(query.out_features, grid_m, 1)](
                     source,
                     weight,
                     output,
+                    rows,
                     query.in_features,
                     config.block_k,
                     query.out_features,
+                    tile_m,
                 )
                 return output
 

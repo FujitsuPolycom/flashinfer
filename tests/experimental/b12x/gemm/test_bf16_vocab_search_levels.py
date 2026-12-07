@@ -38,7 +38,7 @@ def choices(q):
     return {config for _, config in TUNING.choices(q, DEVICE)}
 
 
-@pytest.mark.parametrize("tokens", [1, 2, 8, 9, 65_535, 65_536])
+@pytest.mark.parametrize("tokens", [1, 2, 4, 5, 8, 9, 65_535, 65_536])
 @pytest.mark.parametrize("k", [256, 5120, 8192, 9216])
 def test_nested_search_and_natural_default_membership(tokens, k):
     q = query(max_tokens=tokens, in_features=k)
@@ -68,6 +68,16 @@ def test_deepseek_single_token_default_keeps_full_declared_space():
     [
         (
             {"max_tokens": 2},
+            Config(backend="triton", algorithm="row", block_k=8192, num_warps=8),
+            ("default", "audit"),
+        ),
+        (
+            {"max_tokens": 4},
+            Config(backend="triton", algorithm="row", block_k=8192, num_warps=8),
+            ("default", "audit"),
+        ),
+        (
+            {"max_tokens": 5},
             Config(backend="triton", algorithm="row", block_k=8192, num_warps=8),
             ("audit",),
         ),
