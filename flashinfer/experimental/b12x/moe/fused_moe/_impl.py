@@ -9417,6 +9417,7 @@ def _w4a16_preplanned_launches(
     # partials into the output), so it only applies when m matches exactly.
     from b12x.moe._shared.kernels.w4a16.kernel.config import (
         _TC_DECODE_MAX_M,
+        _TOPK_SUM_PREFILL_MIN_M,
         _w4a16_tc_decode_preferred,
     )
 
@@ -9486,8 +9487,17 @@ def _w4a16_preplanned_launches(
         or getattr(fused, "prefill_fused_sum_fp32", False)
     ):
         return fused, None
-    topk_sum_key = (planned_capacity, route_ids_dtype, sum_uses_expert_map)
-    topk_sum = workspace.planned_topk_sum_launches.get(topk_sum_key)
+    topk_sum = None
+    if (
+        token_count < _TOPK_SUM_PREFILL_MIN_M
+        and planned_capacity >= _TOPK_SUM_PREFILL_MIN_M
+    ):
+        topk_sum = workspace.planned_topk_sum_launches.get(
+            (0, route_ids_dtype, sum_uses_expert_map)
+        )
+    if topk_sum is None:
+        topk_sum_key = (planned_capacity, route_ids_dtype, sum_uses_expert_map)
+        topk_sum = workspace.planned_topk_sum_launches.get(topk_sum_key)
     if fused is None or topk_sum is None:
         raise RuntimeError(
             "W4A16 MoE workspace is missing preplanned launches for "
@@ -10967,6 +10977,9 @@ def _prewarm_w4a16_planned_launches(
     from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import (
         compile_w4a16_fused_moe,
     )
+    from b12x.moe._shared.kernels.w4a16.kernel.sum import (
+        _select_w4a16_topk_sum_vec8_tiles_h,
+    )
     from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import compile_w4a16_topk_sum
     from b12x.moe._shared.kernels.w4a16.kernel.execution import (
         pack_topk_routes_by_expert,
@@ -11098,6 +11111,15 @@ def _prewarm_w4a16_planned_launches(
                                     resolved_topk_sum
                                 )
             elif not build_prefill_fused_sum:
+                warm_decode_sum = _select_w4a16_topk_sum_vec8_tiles_h(
+                    m=token_count,
+                    topk=workspace.num_topk,
+                    hidden_size=workspace.k,
+                ) != _select_w4a16_topk_sum_vec8_tiles_h(
+                    m=1,
+                    topk=workspace.num_topk,
+                    hidden_size=workspace.k,
+                )
                 for ids_dtype in (torch.int32, torch.int64):
                     for mapped in (False, True):
                         topk_sum_launches[(token_count, ids_dtype, mapped)] = (
@@ -11112,6 +11134,24 @@ def _prewarm_w4a16_planned_launches(
                                 use_expert_map=mapped,
                             )
                         )
+                        if (
+                            warm_decode_sum
+                            and (0, ids_dtype, mapped) not in topk_sum_launches
+                        ):
+                            topk_sum_launches[(0, ids_dtype, mapped)] = (
+                                compile_w4a16_topk_sum(
+                                    m=1,
+                                    topk=workspace.num_topk,
+                                    hidden_size=workspace.k,
+                                    element_dtype=element_dtype,
+                                    num_experts=workspace.weight_E if mapped else 0,
+                                    route_num_experts=(
+                                        workspace.route_E if mapped else 0
+                                    ),
+                                    route_ids_dtype=ids_dtype,
+                                    use_expert_map=mapped,
+                                )
+                            )
             t_sum = time.perf_counter() if _B12X_TIMING else 0.0
 
             # The real route-pack launch happens in run_w4a16_moe. During CUDA

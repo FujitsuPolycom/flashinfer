@@ -461,6 +461,32 @@ class _W4A16PrimaryLaunches:
     route_pack: object | None
     native_direct: object | None = None
     a4_prefill: object | None = None
+    decode_topk_sum: object | None = None
+    decode_mapped_topk_sum: object | None = None
+    topk_sum_prefill_min_m: int = 0
+
+    def _select_topk_sum(
+        self,
+        *,
+        tokens: int,
+        route_ids_dtype: torch.dtype,
+        has_route_map: bool,
+    ):
+        table = self.mapped_topk_sum if has_route_map else self.topk_sum
+        decode_table = (
+            self.decode_mapped_topk_sum if has_route_map else self.decode_topk_sum
+        )
+        if decode_table is not None:
+            min_m = self.topk_sum_prefill_min_m
+            if min_m <= 0:
+                from b12x.moe._shared.kernels.w4a16.kernel.config import (
+                    _TOPK_SUM_PREFILL_MIN_M,
+                )
+
+                min_m = _TOPK_SUM_PREFILL_MIN_M
+            if int(tokens) < min_m:
+                table = decode_table
+        return table[route_ids_dtype]
 
     def select_a4(
         self,
@@ -525,7 +551,15 @@ class _W4A16PrimaryLaunches:
             )
         )
         if native_direct:
-            return self.packed, self.topk_sum[route_ids_dtype], None
+            return (
+                self.packed,
+                self._select_topk_sum(
+                    tokens=tokens,
+                    route_ids_dtype=route_ids_dtype,
+                    has_route_map=False,
+                ),
+                None,
+            )
         direct = (
             int(tokens) == self.tokens
             and self.route_mode != "packed"
@@ -536,9 +570,11 @@ class _W4A16PrimaryLaunches:
         if direct:
             return (
                 self.direct_mapped if has_route_map else self.direct,
-                (self.mapped_topk_sum if has_route_map else self.topk_sum)[
-                    route_ids_dtype
-                ],
+                self._select_topk_sum(
+                    tokens=tokens,
+                    route_ids_dtype=route_ids_dtype,
+                    has_route_map=has_route_map,
+                ),
                 None,
             )
         if self.route_pack is None:
@@ -547,7 +583,11 @@ class _W4A16PrimaryLaunches:
             )
         return (
             self.packed_mapped if has_route_map else self.packed,
-            (self.mapped_topk_sum if has_route_map else self.topk_sum)[route_ids_dtype],
+            self._select_topk_sum(
+                tokens=tokens,
+                route_ids_dtype=route_ids_dtype,
+                has_route_map=has_route_map,
+            ),
             self.route_pack,
         )
 
@@ -564,6 +604,16 @@ class _W4A16PrimaryLaunches:
                     ()
                     if self.mapped_topk_sum is None
                     else self.mapped_topk_sum.values()
+                ),
+                *(
+                    ()
+                    if self.decode_topk_sum is None
+                    else self.decode_topk_sum.values()
+                ),
+                *(
+                    ()
+                    if self.decode_mapped_topk_sum is None
+                    else self.decode_mapped_topk_sum.values()
                 ),
                 self.native_direct,
                 *(() if self.route_pack is None else self.route_pack.carriers()),
@@ -585,6 +635,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
     from b12x.moe._shared.kernels.w4a16.kernel.config import (
         _DEFAULT_MAX_SHARED_MEM,
         _MAX_DIRECT_TOPK_ROUTE_M,
+        _TOPK_SUM_PREFILL_MIN_M,
         _W4A16_SMALL_M_DIRECT_MAX_M,
     )
     from b12x.moe._shared.kernels.w4a16.kernel.types import (
@@ -596,6 +647,9 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
     )
     from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import (
         compile_w4a16_fused_moe,
+    )
+    from b12x.moe._shared.kernels.w4a16.kernel.sum import (
+        _select_w4a16_topk_sum_vec8_tiles_h,
     )
     from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import compile_w4a16_topk_sum
     from b12x.moe._shared.kernels.w4a16.route_pack import (
@@ -822,6 +876,44 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 for dtype in (torch.int32, torch.int64)
             }
         )
+        decode_topk_sum = None
+        decode_mapped_topk_sum = None
+        if _select_w4a16_topk_sum_vec8_tiles_h(
+            m=tokens,
+            topk=core.num_topk,
+            hidden_size=core.k,
+        ) != _select_w4a16_topk_sum_vec8_tiles_h(
+            m=1,
+            topk=core.num_topk,
+            hidden_size=core.k,
+        ):
+            decode_topk_sum = MappingProxyType(
+                {
+                    dtype: compile_w4a16_topk_sum(
+                        m=1,
+                        topk=core.num_topk,
+                        hidden_size=core.k,
+                        element_dtype=element_dtype,
+                        route_ids_dtype=dtype,
+                    )
+                    for dtype in (torch.int32, torch.int64)
+                }
+            )
+            decode_mapped_topk_sum = MappingProxyType(
+                {
+                    dtype: compile_w4a16_topk_sum(
+                        m=1,
+                        topk=core.num_topk,
+                        hidden_size=core.k,
+                        element_dtype=element_dtype,
+                        num_experts=core.weight_E,
+                        route_num_experts=caps.route_num_experts or core.weight_E,
+                        route_ids_dtype=dtype,
+                        use_expert_map=True,
+                    )
+                    for dtype in (torch.int32, torch.int64)
+                }
+            )
         route_pack = compile_w4a16_route_pack_launches(
             tokens=tokens,
             topk=core.num_topk,
@@ -891,6 +983,9 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
         route_pack=route_pack,
         native_direct=native_direct,
         a4_prefill=a4_prefill,
+        decode_topk_sum=decode_topk_sum,
+        decode_mapped_topk_sum=decode_mapped_topk_sum,
+        topk_sum_prefill_min_m=_TOPK_SUM_PREFILL_MIN_M,
     )
 
 
@@ -1337,20 +1432,39 @@ def _program_carriers(
                 for dtype in (torch.int32, torch.int64)
             )
         if plan.deterministic_output:
+            from b12x.moe._shared.kernels.w4a16.kernel.sum import (
+                _select_w4a16_topk_sum_vec8_tiles_h,
+            )
             from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import (
                 compile_w4a16_topk_sum,
             )
 
             # The dynamic kernel writes one result per routed pair. Its
-            # deterministic reduction is a separate retained launch.
-            launches.append(
-                compile_w4a16_topk_sum(
-                    m=exact_m,
+            # deterministic reduction is a separate retained launch. Warm every
+            # distinct vec8 tiling bucket reachable for live 1 <= m <= exact_m
+            # so sub-capacity calls hit _SUM_CACHE under frozen resolution.
+            element_dtype = _impl._w4a16_element_dtype(plan.dtype)
+            seen_tiles_h: set[int | None] = set()
+            for sum_m in (1, exact_m):
+                tiles_h = _select_w4a16_topk_sum_vec8_tiles_h(
+                    m=sum_m,
                     topk=plan.num_topk,
                     hidden_size=plan.k,
-                    element_dtype=_impl._w4a16_element_dtype(plan.dtype),
                 )
-            )
+                if tiles_h in seen_tiles_h:
+                    continue
+                seen_tiles_h.add(tiles_h)
+                for dtype in (torch.int32, torch.int64):
+                    launches.append(
+                        compile_w4a16_topk_sum(
+                            m=sum_m,
+                            topk=plan.num_topk,
+                            hidden_size=plan.k,
+                            element_dtype=element_dtype,
+                            apply_topk_weights=False,
+                            route_ids_dtype=dtype,
+                        )
+                    )
     return tuple(launches)
 
 
