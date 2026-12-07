@@ -27,7 +27,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -46,6 +46,8 @@ from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
 from b12x._lib.intrinsics.quantization import (
     quantize_block_fp4,
     quantize_block_fp4_fast,
+    quantize_lane_fp4,
+    quantize_lane_fp4_fast,
 )
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.utils.device import current_cuda_stream
@@ -82,6 +84,50 @@ def _shfl_xor_f32(val: Float32, mask: int, *, loc=None, ip=None) -> Float32:
             [Float32(val).ir_value(loc=loc, ip=ip)],
             f"shfl.sync.bfly.b32 $0, $1, {int(mask)}, 0x1f, 0xffffffff;",
             "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _shfl_xor_u32_masked(
+    val: Uint32, mask: int, membermask: Uint32, *, loc=None, ip=None
+) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(val).ir_value(loc=loc, ip=ip),
+                Uint32(membermask).ir_value(loc=loc, ip=ip),
+            ],
+            f"shfl.sync.bfly.b32 $0, $1, {int(mask)}, 0x1f, $2;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _shfl_xor_f32_masked(
+    val: Float32, mask: int, membermask: Uint32, *, loc=None, ip=None
+) -> Float32:
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(val).ir_value(loc=loc, ip=ip),
+                Uint32(membermask).ir_value(loc=loc, ip=ip),
+            ],
+            f"shfl.sync.bfly.b32 $0, $1, {int(mask)}, 0x1f, $2;",
+            "=f,f,r",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -570,6 +616,9 @@ class Nvfp4DecodeQuantA:
         tid = Int32(tid_x)
         if cutlass.const_expr(self.use_pdl):
             _pdl_wait()
+            # RouteGroupAndZero is now retired and u_* metadata is globally visible;
+            # release Fc1 early so its cold W13 DRAM prefetch overlaps QuantA.
+            _pdl_launch()
         num_u = Int32(_flat(u_num)[Int64(0)])
         if u < num_u and tid < Int32(self.k_blocks):
             cnt = Int32(_flat(u_count)[Int64(u)])
@@ -615,8 +664,6 @@ class Nvfp4DecodeQuantA:
                     st_global_u64(a_base + dst_idx * Int64(8), packed64)
                     _st_global_u8(sf_base + dst_idx, scale_b)
                     j += Int32(1)
-        if cutlass.const_expr(self.use_pdl):
-            _pdl_launch()
 
 
 class Nvfp4DecodeTcFc1:
@@ -741,9 +788,8 @@ class Nvfp4DecodeTcFc1:
         q = lane >> Int32(2)
         c = lane & Int32(3)
 
-        if cutlass.const_expr(self.use_pdl):
-            _pdl_wait()
-
+        # QuantA waits for RouteGroupAndZero to retire before releasing Fc1,
+        # so u_* route metadata is already globally visible ahead of _pdl_wait().
         num_u = Int32(_flat(u_num)[Int64(0)])
         if u < num_u:
             cnt = Int32(_flat(u_count)[Int64(u)])
@@ -777,6 +823,24 @@ class Nvfp4DecodeTcFc1:
                     Int32(self.gt_row_offset) + ch_base + q + Int32(8) * (c & Int32(1))
                 )
 
+                # Prefetch step-0 cold W13 weights before waiting for QuantA activations.
+                k64_pre = (warp * Int32(self.k_steps_per_warp)) * Int32(4)
+                k_byte_pre = Int64(k64_pre * Int32(32) + c * Int32(32))
+                wu0_pre = _ld_global_nc_evict_v8_u32(
+                    w_slot_base + Int64(up_r0) * Int64(self.w13_row_bytes) + k_byte_pre
+                )
+                wu1_pre = _ld_global_nc_evict_v8_u32(
+                    w_slot_base + Int64(up_r1) * Int64(self.w13_row_bytes) + k_byte_pre
+                )
+                wg0_pre = _ld_global_nc_evict_v8_u32(
+                    w_slot_base + Int64(gt_r0) * Int64(self.w13_row_bytes) + k_byte_pre
+                )
+                wg1_pre = _ld_global_nc_evict_v8_u32(
+                    w_slot_base + Int64(gt_r1) * Int64(self.w13_row_bytes) + k_byte_pre
+                )
+                if cutlass.const_expr(self.use_pdl):
+                    _pdl_wait()
+
                 u0 = Float32(0.0)
                 u1 = Float32(0.0)
                 u2 = Float32(0.0)
@@ -791,18 +855,29 @@ class Nvfp4DecodeTcFc1:
                         warp * Int32(self.k_steps_per_warp) + Int32(step)
                     ) * Int32(4)
                     k_byte = Int64(k64_base * Int32(32) + c * Int32(32))
-                    wu0 = _ld_global_nc_evict_v8_u32(
-                        w_slot_base + Int64(up_r0) * Int64(self.w13_row_bytes) + k_byte
-                    )
-                    wu1 = _ld_global_nc_evict_v8_u32(
-                        w_slot_base + Int64(up_r1) * Int64(self.w13_row_bytes) + k_byte
-                    )
-                    wg0 = _ld_global_nc_evict_v8_u32(
-                        w_slot_base + Int64(gt_r0) * Int64(self.w13_row_bytes) + k_byte
-                    )
-                    wg1 = _ld_global_nc_evict_v8_u32(
-                        w_slot_base + Int64(gt_r1) * Int64(self.w13_row_bytes) + k_byte
-                    )
+                    if cutlass.const_expr(step == 0):
+                        wu0, wu1, wg0, wg1 = wu0_pre, wu1_pre, wg0_pre, wg1_pre
+                    else:
+                        wu0 = _ld_global_nc_evict_v8_u32(
+                            w_slot_base
+                            + Int64(up_r0) * Int64(self.w13_row_bytes)
+                            + k_byte
+                        )
+                        wu1 = _ld_global_nc_evict_v8_u32(
+                            w_slot_base
+                            + Int64(up_r1) * Int64(self.w13_row_bytes)
+                            + k_byte
+                        )
+                        wg0 = _ld_global_nc_evict_v8_u32(
+                            w_slot_base
+                            + Int64(gt_r0) * Int64(self.w13_row_bytes)
+                            + k_byte
+                        )
+                        wg1 = _ld_global_nc_evict_v8_u32(
+                            w_slot_base
+                            + Int64(gt_r1) * Int64(self.w13_row_bytes)
+                            + k_byte
+                        )
                     ua0 = _transpose4x4_quad(wu0[0], wu0[1], wu0[2], wu0[3], c)
                     ua2 = _transpose4x4_quad(wu0[4], wu0[5], wu0[6], wu0[7], c)
                     ua1 = _transpose4x4_quad(wu1[0], wu1[1], wu1[2], wu1[3], c)
@@ -883,19 +958,29 @@ class Nvfp4DecodeTcFc1:
                 smem_red[wb + Int32(128) + m1 * Int32(16) + q] = g1
                 smem_red[wb + Int32(128) + m0 * Int32(16) + q + Int32(8)] = g2
                 smem_red[wb + Int32(128) + m1 * Int32(16) + q + Int32(8)] = g3
+                if cutlass.const_expr(self.use_pdl):
+                    # Release Fc2 before the SiLU+FP4 epilogue so Fc2 cold W2 prefetch
+                    # overlaps epilogue reduction and quantization.
+                    _pdl_launch()
                 cute.arch.sync_threads()
 
-                if tid < cnt:
-                    alpha = Float32(_flat(g1_alphas)[Int64(eid)])
-                    a2_idx = eid if cutlass.const_expr(self.per_expert_a2) else Int32(0)
-                    a2_gs = Float32(_flat(a2_gscale)[Int64(a2_idx)])
-                    vals = cute.make_rmem_tensor((16,), Float32)
-                    amax = Float32(0.0)
-                    for ch in cutlass.range_constexpr(16):
+                if cutlass.const_expr(self.threads >= 128):
+                    # Parallel 16-thread-per-token (half-warp) epilogue: 1 thread per
+                    # output channel reduces across warps, computes SiLU in parallel,
+                    # finds half-warp amax via masked shfl_xor, and packs 16 FP4 nibbles.
+                    tok_idx = tid >> Int32(4)
+                    ch_idx = tid & Int32(15)
+                    half_mask = Uint32(0x0000FFFF) << Uint32(lane & Int32(16))
+                    if tok_idx < cnt:
+                        alpha = Float32(_flat(g1_alphas)[Int64(eid)])
+                        a2_idx = (
+                            eid if cutlass.const_expr(self.per_expert_a2) else Int32(0)
+                        )
+                        a2_gs = Float32(_flat(a2_gscale)[Int64(a2_idx)])
                         up_v = Float32(0.0)
                         gt_v = Float32(0.0)
                         for ww in cutlass.range_constexpr(self.warps):
-                            off = Int32(ww * 256) + tid * Int32(16) + Int32(ch)
+                            off = Int32(ww * 256) + tok_idx * Int32(16) + ch_idx
                             up_v += smem_red[off]
                             gt_v += smem_red[off + Int32(128)]
                         gt_a = alpha * gt_v
@@ -915,21 +1000,86 @@ class Nvfp4DecodeTcFc1:
                             silu_gt = cutlass.min(silu_gt, lim)
                             up_a = cutlass.max(-lim, cutlass.min(up_a, lim))
                         act = Float32(BFloat16(silu_gt * up_a))
-                        vals[ch] = act
-                        av = fabs_f32(act)
-                        if av > amax:
-                            amax = av
-                    if cutlass.const_expr(self.fast_math):
-                        packed64, scale_b = quantize_block_fp4_fast(vals, amax, a2_gs)
-                    else:
-                        packed64, scale_b = quantize_block_fp4(vals, amax, a2_gs)
-                    dst = Int64(u * Int32(8) + tid) * Int64(self.inter // 16) + Int64(
-                        n_tile
-                    )
-                    st_global_u64(Int64(inter_fp4.toint()) + dst * Int64(8), packed64)
-                    _st_global_u8(Int64(inter_sf_u8.toint()) + dst, scale_b)
+                        amax = fabs_f32(act)
+                        for shift in cutlass.range_constexpr(4):
+                            other = _shfl_xor_f32_masked(amax, 8 >> shift, half_mask)
+                            if other > amax:
+                                amax = other
 
-        if cutlass.const_expr(self.use_pdl):
+                        if cutlass.const_expr(self.fast_math):
+                            nib, scale_b = quantize_lane_fp4_fast(act, amax, a2_gs)
+                        else:
+                            nib, scale_b = quantize_lane_fp4(act, amax, a2_gs)
+
+                        word = nib << Uint32((ch_idx & Int32(7)) * Int32(4))
+                        word = word | _shfl_xor_u32_masked(word, 1, half_mask)
+                        word = word | _shfl_xor_u32_masked(word, 2, half_mask)
+                        word = word | _shfl_xor_u32_masked(word, 4, half_mask)
+                        word_hi = _shfl_xor_u32_masked(word, 8, half_mask)
+                        if ch_idx == Int32(0):
+                            packed64 = (Uint64(word_hi) << Uint64(32)) | Uint64(word)
+                            dst = Int64(u * Int32(8) + tok_idx) * Int64(
+                                self.inter // 16
+                            ) + Int64(n_tile)
+                            st_global_u64(
+                                Int64(inter_fp4.toint()) + dst * Int64(8), packed64
+                            )
+                            _st_global_u8(Int64(inter_sf_u8.toint()) + dst, scale_b)
+                else:
+                    if tid < cnt:
+                        alpha = Float32(_flat(g1_alphas)[Int64(eid)])
+                        a2_idx = (
+                            eid if cutlass.const_expr(self.per_expert_a2) else Int32(0)
+                        )
+                        a2_gs = Float32(_flat(a2_gscale)[Int64(a2_idx)])
+                        vals = cute.make_rmem_tensor((16,), Float32)
+                        amax = Float32(0.0)
+                        for ch in cutlass.range_constexpr(16):
+                            up_v = Float32(0.0)
+                            gt_v = Float32(0.0)
+                            for ww in cutlass.range_constexpr(self.warps):
+                                off = Int32(ww * 256) + tid * Int32(16) + Int32(ch)
+                                up_v += smem_red[off]
+                                gt_v += smem_red[off + Int32(128)]
+                            gt_a = alpha * gt_v
+                            up_a = alpha * up_v
+                            if cutlass.const_expr(
+                                self.has_limit and not self.clamp_after_silu
+                            ):
+                                lim = Float32(self.limit_val)
+                                gt_a = cutlass.min(gt_a, lim)
+                                up_a = cutlass.max(-lim, cutlass.min(up_a, lim))
+                            sig = cute.arch.rcp_approx(
+                                Float32(1.0) + cute.math.exp(-gt_a, fastmath=False)
+                            )
+                            silu_gt = gt_a * sig
+                            if cutlass.const_expr(
+                                self.has_limit and self.clamp_after_silu
+                            ):
+                                lim = Float32(self.limit_val)
+                                silu_gt = cutlass.min(silu_gt, lim)
+                                up_a = cutlass.max(-lim, cutlass.min(up_a, lim))
+                            act = Float32(BFloat16(silu_gt * up_a))
+                            vals[ch] = act
+                            av = fabs_f32(act)
+                            if av > amax:
+                                amax = av
+                        if cutlass.const_expr(self.fast_math):
+                            packed64, scale_b = quantize_block_fp4_fast(
+                                vals, amax, a2_gs
+                            )
+                        else:
+                            packed64, scale_b = quantize_block_fp4(vals, amax, a2_gs)
+                        dst = Int64(u * Int32(8) + tid) * Int64(
+                            self.inter // 16
+                        ) + Int64(n_tile)
+                        st_global_u64(
+                            Int64(inter_fp4.toint()) + dst * Int64(8), packed64
+                        )
+                        _st_global_u8(Int64(inter_sf_u8.toint()) + dst, scale_b)
+            elif cutlass.const_expr(self.use_pdl):
+                _pdl_launch()
+        elif cutlass.const_expr(self.use_pdl):
             _pdl_launch()
 
 
@@ -1378,7 +1528,7 @@ def compile_nvfp4_decode_tc(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.quanta",
-                1,
+                2,
                 (
                     dev_idx,
                     int(k),
@@ -1420,7 +1570,7 @@ def compile_nvfp4_decode_tc(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.fc1",
-                1,
+                2,
                 (
                     dev_idx,
                     int(k),
