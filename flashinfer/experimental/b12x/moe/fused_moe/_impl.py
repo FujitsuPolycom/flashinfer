@@ -2047,12 +2047,12 @@ def _nvfp4_uses_separate_w13_halves(
     csf_inline_scales: bool = False,
 ) -> bool:
     """Whether dynamic NVFP4 uses independently aligned w13 gate/up halves."""
+    del csf_inline_scales
     quant_mode = _normalize_quant_mode(quant_mode)
     return bool(
         quant_mode == "nvfp4"
         and _get_activation_kernel_spec(activation, quant_mode=quant_mode).is_gated
-        and int(n) % 128 != 0
-        and (not csf_inline_scales or int(n) % 32 == 16)
+        and int(n) % 32 == 16
     )
 
 
@@ -2174,11 +2174,10 @@ def _select_dynamic_tile_mn(
         and int(n) % 128 != 0
         and int(n) % 32 == 0
     ):
-        # The swapped FC1 specialization uses a fixed M32 tile. The M64
-        # tactic selects an M64 MMA atom, leaving zero FC1 M tiles and invalid
-        # CuTe IR. M32 preserves the exact mid-atom gate-half addressing.
-        # Independently aligned w13 halves (separate_w13_halves=True) disable
-        # swap_ab and run M64 natively.
+        # Default swapped FC1 keeps M32 in the M64 band; M64 remains
+        # selectable via explicit planned_tile_m or autotuning. Independently
+        # aligned w13 halves (separate_w13_halves=True) disable swap_ab and
+        # run M64 natively.
         tile_m = 32
     return (tile_m, _LEVEL_TILE_N)
 
@@ -7131,10 +7130,13 @@ def _ensure_dynamic_nvfp4_tail_views(
     activation_spec: _ActivationKernelSpec,
     immutable_scales: bool,
 ) -> None:
-    if n % 128 == 0 or (not immutable_scales and n % 32 != 16):
+    del immutable_scales
+    # 32-aligned widths run the swapped FC1, which reads the gate half from the
+    # joint scale plane; only 16-mod-32 widths need independently aligned halves.
+    if n % 32 != 16:
         return
     needs_split = activation_spec.is_gated and views.w13_up_sf is None
-    needs_pad = n % 32 == 16 and views.dynamic_down_fp4 is None
+    needs_pad = views.dynamic_down_fp4 is None
     if (needs_split or needs_pad) and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             "dynamic NVFP4 tail weight views must be materialized before CUDA graph capture"
