@@ -53,6 +53,11 @@ def _worker(rank, world, directory):
         ("selected_recursive", 128, 8),
         ("selected_recursive_ready", 128, 8),
     )
+    if world == 8:
+        profiles += (
+            ("selected_topo224_push", 128, 8),
+            ("selected_topo224_push", 256, 8),
+        )
     if world == 16:
         profiles += (("selected_recursive_outer_first", 128, 8),)
     try:
@@ -175,14 +180,16 @@ def _worker(rank, world, directory):
                 # Two-CTA native calls leave other CTA counters unchanged. Each
                 # selected transport must wait for its own peer publications
                 # while assembling bytes that differ from both native calls.
+                selected_transports = (
+                    "selected_ring",
+                    "selected_recursive",
+                    "selected_recursive_ready",
+                    *(("selected_topo224_push",) if world == 8 else ()),
+                    *(("selected_recursive_outer_first",) if world == 16 else ()),
+                )
                 schedule = [
                     item
-                    for transport in (
-                        "selected_ring",
-                        "selected_recursive",
-                        "selected_recursive_ready",
-                        "selected_recursive_outer_first",
-                    )
+                    for transport in selected_transports
                     for item in (
                         ((1, "ordinary", 128, 2), 0),
                         ((1, "ordinary", 128, 2), 1),

@@ -2004,9 +2004,11 @@ class _CuTeOneshotBackend:
             blocks = plan.blocks
             size_packs = plan.size_packs
             device_index = plan.device_index
+            from ._collective_tuning import _PAYLOAD_READY_TRANSPORTS
+
             plain_region_packs = (
                 plan.payload_ready_region_packs
-                if transport in ("remote_push_full", "remote_push_rsag")
+                if transport in _PAYLOAD_READY_TRANSPORTS
                 else plan.remote_push_region_packs
             )
             plain_capacity_packs = int(plan.eager_buffer_bytes or 0) // 16
@@ -3310,6 +3312,8 @@ class PCIeOneshotAllReduce:
                 "oneshot graph resources were not bound during preparation"
             )
         table_address, _ = self._ext._select_table(state, inp.data_ptr())
+        from ._collective_tuning import _PAYLOAD_READY_TRANSPORTS
+
         kwargs = {"addend_address": addend.data_ptr()} if has_addend else {}
         with torch.cuda.device(inp.device):
             launcher(
@@ -3320,7 +3324,7 @@ class PCIeOneshotAllReduce:
                 call["size_packs"],
                 (
                     call["payload_ready_region_packs"]
-                    if call["transport"] in ("remote_push_full", "remote_push_rsag")
+                    if call["transport"] in _PAYLOAD_READY_TRANSPORTS
                     else call["remote_push_region_packs"]
                 ),
                 int(state.eager_buffer_bytes or 0) // 16,

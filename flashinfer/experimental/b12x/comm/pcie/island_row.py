@@ -1620,7 +1620,13 @@ def prepared_rows(plan, *, rows, width, threads):
         if owner.world_size != 8 or not 1 <= rows <= 32:
             return None
         transport = state.query.call.get("transport")
-        if transport not in ("remote_push_full", "remote_push_rsag"):
+        if transport in ("remote_push_full", "remote_push_rsag"):
+            fused_transport = transport
+        elif transport == "tp8_island2_oneshot":
+            fused_transport = "remote_push_full"
+        elif transport in ("tp8_island2_rsag", "tp8_topo224_rsag"):
+            fused_transport = "remote_push_rsag"
+        else:
             return None
         setup = state.query.setup
         if (
@@ -1647,7 +1653,7 @@ def prepared_rows(plan, *, rows, width, threads):
             owner=owner,
             width=width,
             rows=rows,
-            transport=transport,
+            transport=fused_transport,
             plain_region_packs=plain_region_packs,
             plain_capacity_packs=plain_capacity_packs,
             ar_blocks=ar_blocks,
