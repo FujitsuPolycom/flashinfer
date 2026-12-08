@@ -16256,7 +16256,19 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
     )
     inline_scales = None
     routes_packed = False
-    if experts.nvfp4_csf is not None and plan.decode_config.csf_inline_scales:
+    # A W4A16 kernel reads compressed scales only when its launch was compiled
+    # for inline CSF. The eager fallback in run_w4a16_moe and prewarmed pool
+    # launches use expanded scales, so those bindings expand them. A4 prefill
+    # launches carry their own flag, checked against inline_scales below.
+    if (
+        experts.nvfp4_csf is not None
+        and plan.decode_config.csf_inline_scales
+        and not (
+            plan.quant_mode == "w4a16"
+            and binding.a4_prefill_launches is None
+            and not getattr(binding.fused_launch, "csf_inline_scales", False)
+        )
+    ):
         inline_scales = (
             experts.nvfp4_csf.first.scales,
             experts.nvfp4_csf.second.scales,
