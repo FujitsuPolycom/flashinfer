@@ -167,11 +167,11 @@ def _validate_query(query: GdnQuery, _device: DeviceIdentity | None) -> None:
     ):
         raise ValueError("GDN dimensions must be positive integers")
     if (
-        query.state_index_columns > 8
+        query.state_index_columns > 32
         or query.max_tokens > query.max_seqs * query.state_index_columns
     ):
         raise ValueError(
-            "GDN token capacity must fit at most eight state columns per sequence"
+            "GDN token capacity must fit at most 32 state columns per sequence"
         )
     kda = query.key_heads == query.value_heads
     if type(query.recover_speculative_state) is not bool:

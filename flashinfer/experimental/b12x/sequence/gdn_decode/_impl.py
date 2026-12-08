@@ -76,8 +76,8 @@ class Caps:
                 f"{key_head_dim}/{value_head_dim}"
             )
         columns = _positive("state_index_columns", self.state_index_columns)
-        if columns > 8:
-            raise ValueError(f"state_index_columns must be at most 8, got {columns}")
+        if columns > 32:
+            raise ValueError(f"state_index_columns must be at most 32, got {columns}")
         if self.max_tokens > self.max_seqs * columns:
             raise ValueError(
                 "max_tokens must fit max_seqs * state_index_columns, got "
