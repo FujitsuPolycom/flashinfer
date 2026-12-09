@@ -18,6 +18,7 @@ from b12x.preparation._efficiency import (
 )
 
 MAX_IN_FEATURES = 8_192
+MAX_TRITON_DEFAULT_TOKENS = 4
 MIN_TRITON_OUT_FEATURES = 16_384
 _TRITON_WARPS = frozenset((1, 2, 4, 8))
 _LOOP_BLOCKS = frozenset((256, 512, 1_024))
@@ -90,7 +91,7 @@ def _default_config(
     if (
         supported_device
         and query.dtype == "bfloat16"
-        and query.max_tokens == 1
+        and 1 <= query.max_tokens <= MAX_TRITON_DEFAULT_TOKENS
         and 0 < query.in_features <= MAX_IN_FEATURES
         and query.out_features >= MIN_TRITON_OUT_FEATURES
     ):
@@ -173,7 +174,10 @@ def _tuning_parameters(query, device):
         efficiency_predicates=(
             lambda choice: (
                 choice["backend"] != "triton"
-                or (query.max_tokens == 1 and query.in_features <= MAX_IN_FEATURES)
+                or (
+                    query.max_tokens <= MAX_TRITON_DEFAULT_TOKENS
+                    and query.in_features <= MAX_IN_FEATURES
+                )
             ),
         ),
         autotune_effort=query.autotune_effort,
@@ -192,7 +196,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=3,
+    candidate_contract_version=4,
     knobs=(
         Knob(
             name="backend", values=("torch", "triton"), binding=ParameterBinding.COMPILE
@@ -228,5 +232,6 @@ __all__ = [
     "Bf16VocabProjectionConfig",
     "Bf16VocabProjectionQuery",
     "MAX_IN_FEATURES",
+    "MAX_TRITON_DEFAULT_TOKENS",
     "MIN_TRITON_OUT_FEATURES",
 ]
