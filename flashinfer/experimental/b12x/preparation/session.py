@@ -22,8 +22,10 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields as dataclass_fields, replace
+from enum import Enum
 from functools import cached_property, lru_cache
+from operator import attrgetter
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -113,10 +115,16 @@ class _Obligation:
     discovery: _Discovery | None = None
     compiles_submitted: bool = False
     payloads: dict = field(default_factory=dict)
+    declaration_key: tuple | None = None
 
     @cached_property
     def memory_requests(self):
         return _memory_requests(self.requests or (self.request,))
+
+    def resolved_declaration_key(self):
+        if self.declaration_key is None:
+            self.declaration_key = _declaration_key(self.request.plan)
+        return self.declaration_key
 
 
 @dataclass
@@ -240,6 +248,138 @@ class CollectiveBarrierTimeout(RuntimeError):
         self.timeout = timeout
 
 
+_UNMEMOIZABLE = object()
+_PURE_SCALAR_TYPES = frozenset((str, int, bool, type(None)))
+
+
+@lru_cache(maxsize=512)
+def _frozen_dataclass_accessor(cls):
+    params = cls.__dict__.get("__dataclass_params__")
+    if params is None or not params.frozen:
+        return None
+    field_names = tuple(item.name for item in dataclass_fields(cls))
+    field_keys = frozenset(field_names)
+    for base in cls.__mro__:
+        slots = base.__dict__.get("__slots__")
+        if slots is None:
+            continue
+        slot_names = (slots,) if isinstance(slots, str) else slots
+        for slot in slot_names:
+            if slot not in ("__dict__", "__weakref__") and slot not in field_keys:
+                return None
+    return (
+        field_keys,
+        None if not field_names else attrgetter(*field_names),
+        len(field_names) == 1,
+    )
+
+
+def _strict_structural_key(value, memo, depth=0):
+    """Build a type-preserving hashable key for immutable query/config trees.
+
+    Returns ``_UNMEMOIZABLE`` for mutable, non-frozen, NaN, or custom values so
+    callers fail closed to full ``_declaration_key`` encoding.
+    """
+    if depth > 8:
+        return _UNMEMOIZABLE
+    kind = type(value)
+    if value is None or kind is str:
+        return value
+    if kind is int or kind is bool:
+        return (kind, value)
+    if kind is float:
+        return (
+            _UNMEMOIZABLE
+            if math.isnan(value)
+            else (float, math.copysign(1.0, value), value)
+        )
+    obj_memo, sig_plan = memo
+    if kind is FrozenMapping:
+        data = value._data
+        if not data:
+            return (FrozenMapping, ())
+        cached = obj_memo.get(id(value))
+        if cached is not None and cached[0] is value:
+            return cached[1]
+        items = [
+            (k, _strict_structural_key(v, memo, depth + 1))
+            for k, v in data.items()
+            if type(k) is str
+        ]
+        if len(items) != len(data) or any(v is _UNMEMOIZABLE for _, v in items):
+            return _UNMEMOIZABLE
+        result = (FrozenMapping, tuple(items))
+        obj_memo[id(value)] = (value, result)
+        return result
+    accessor = _frozen_dataclass_accessor(kind)
+    if accessor is not None:
+        field_keys, getter, single_field = accessor
+        inst_dict = getattr(value, "__dict__", None)
+        if inst_dict is not None and inst_dict.keys() != field_keys:
+            return _UNMEMOIZABLE
+        if getter is None:
+            return (kind, (), ())
+        try:
+            vals = (getter(value),) if single_field else getter(value)
+        except AttributeError:
+            return _UNMEMOIZABLE
+        tsig = tuple(map(type, vals))
+        non_scalar = sig_plan.get(tsig)
+        if non_scalar is None:
+            non_scalar = tuple(
+                i for i, t in enumerate(tsig) if t not in _PURE_SCALAR_TYPES
+            )
+            sig_plan[tsig] = non_scalar
+        if not non_scalar:
+            return (kind, tsig, vals)
+        extra = [_strict_structural_key(vals[i], memo, depth + 1) for i in non_scalar]
+        if _UNMEMOIZABLE in extra:
+            return _UNMEMOIZABLE
+        vlist = list(vals)
+        for i, vkey in zip(non_scalar, extra, strict=True):
+            vlist[i] = vkey
+        return (kind, tsig, tuple(vlist))
+    if kind is tuple:
+        items = [_strict_structural_key(item, memo, depth + 1) for item in value]
+        return _UNMEMOIZABLE if _UNMEMOIZABLE in items else (tuple, tuple(items))
+    if kind.__module__ == "torch" and kind.__name__ in ("dtype", "device"):
+        return (
+            (kind, str(value))
+            if kind.__name__ == "dtype"
+            else (kind, value.type, value.index)
+        )
+    if isinstance(value, Enum):
+        inner = _strict_structural_key(value.value, memo, depth + 1)
+        return _UNMEMOIZABLE if inner is _UNMEMOIZABLE else (kind, inner)
+    return _UNMEMOIZABLE
+
+
+def _raw_declaration_key(plan, memo):
+    """Return a fail-closed structural memo key for scalar plans, else ``_UNMEMOIZABLE``."""
+    if isinstance(plan, _CompositePlan):
+        return _UNMEMOIZABLE
+    obj_memo = memo[0]
+    q = plan.query
+    cached_q = obj_memo.get(id(q))
+    if cached_q is not None and cached_q[0] is q:
+        q_key = cached_q[1]
+    else:
+        q_key = _strict_structural_key(q, memo)
+        obj_memo[id(q)] = (q, q_key)
+    dev_key = (
+        None if plan._device is None else _strict_structural_key(plan._device, memo)
+    )
+    inv_key = (
+        () if not plan.invocation else _strict_structural_key(plan.invocation, memo)
+    )
+    ov_key = (
+        None if plan.override is None else _strict_structural_key(plan.override, memo)
+    )
+    if _UNMEMOIZABLE in (dev_key, q_key, inv_key, ov_key):
+        return _UNMEMOIZABLE
+    return (id(plan.contract), q_key, inv_key, ov_key, dev_key)
+
+
 def _declaration_key(plan):
     """Return the immutable declaration identity used to coalesce requests."""
     if isinstance(plan, _CompositePlan):
@@ -333,49 +473,74 @@ def _expand_requests(requests):
         else:
             expanded.append(request)
 
-    from dataclasses import replace
-
     normalized = []
     for request in expanded:
-        dependencies = []
-        for name in request.dependencies:
-            if name in composites:
-                dependencies.extend(
-                    child.name for child in composites[name][1].values()
-                )
-            else:
-                dependencies.append(name)
+        deps = request.dependencies
+        if not deps or (not composites and len(deps) == 1):
+            normalized.append(request)
+            continue
+        if composites:
+            dependencies = []
+            for name in deps:
+                if name in composites:
+                    dependencies.extend(
+                        child.name for child in composites[name][1].values()
+                    )
+                else:
+                    dependencies.append(name)
+            deduped = tuple(dict.fromkeys(dependencies))
+        else:
+            deduped = tuple(dict.fromkeys(deps))
         normalized.append(
-            replace(request, dependencies=tuple(dict.fromkeys(dependencies)))
+            request if deduped == deps else replace(request, dependencies=deduped)
         )
-    return _topological(normalized), composites
+    return (_topological(normalized) if composites else normalized), composites
 
 
-def _coalesce_requests(requests):
-    """Group declaration-equivalent work while preserving its runtime bindings."""
+def _coalesce_requests_with_keys(requests, *, raw_keys=None):
+    """Group declaration-equivalent work and retain each group's declaration key."""
     groups, keys, ranks_by_plan = {}, {}, {}
+    decl_memo, decl_ids, memo = {}, {}, ({}, {})
     for request in requests:
+        plan = request.plan
         ranks = None if request.collective is None else request.collective.ranks
-        if request.plan in ranks_by_plan and ranks_by_plan[request.plan] != ranks:
+        if plan in ranks_by_plan and ranks_by_plan[plan] != ranks:
             raise ValueError(
                 "requests for the same Plan must agree on collective ranks"
             )
-        ranks_by_plan[request.plan] = ranks
-        prepared = request.plan.prepared
+        ranks_by_plan[plan] = ranks
+        prepared = plan.prepared
         if prepared is not None and prepared.collective_tuning is not None:
             if ranks != prepared.collective_tuning.ranks:
                 raise ValueError(
                     f"retained collective {request.name} cannot use ranks {ranks}; "
                     f"prepared ranks are {prepared.collective_tuning.ranks}"
                 )
-        key = (
-            _declaration_key(request.plan),
-            tuple(dict.fromkeys(keys[name] for name in request.dependencies)),
-            ranks,
+        raw_key = _raw_declaration_key(plan, memo)
+        if raw_keys is not None:
+            raw_keys[plan] = raw_key
+        cached_decl = decl_memo.get(raw_key)
+        if cached_decl is None:
+            decl_key = _declaration_key(plan)
+            decl_id = decl_ids.setdefault(decl_key, len(decl_ids))
+            if raw_key is not _UNMEMOIZABLE:
+                decl_memo[raw_key] = (decl_key, decl_id)
+        else:
+            decl_key, decl_id = cached_decl
+        dep_keys = (
+            tuple(dict.fromkeys(keys[name] for name in request.dependencies))
+            if request.dependencies
+            else ()
         )
+        key = (decl_id, dep_keys, ranks)
         keys[request.name] = key
-        groups.setdefault(key, []).append(request)
-    return tuple(tuple(group) for group in groups.values())
+        groups.setdefault(key, ([], decl_key))[0].append(request)
+    return tuple((tuple(group), decl_key) for group, decl_key in groups.values())
+
+
+def _coalesce_requests(requests):
+    """Group declaration-equivalent work while preserving its runtime bindings."""
+    return tuple(group for group, _ in _coalesce_requests_with_keys(requests))
 
 
 def _memory_requests(requests):
@@ -807,6 +972,7 @@ class PreparationSession:
         self._scratch_limit = None
         self._scratch_limit_locked = False
         self._shared = {}
+        self._shared_keys = {}
         self._guard = None
         self._tuning_rank = 0
         self._tuning_ranks = (0,)
@@ -990,19 +1156,25 @@ class PreparationSession:
         if autotune is not None and type(autotune) is not bool:
             raise TypeError("job autotune override must be boolean or None")
         requests = tuple(requests)
-        _topological(requests)
         selected_configs = dict(selected_configs or {})
+        prepared_plan = None
         if selected_configs:
             if self.state == "FROZEN":
+                _topological(requests)
                 raise KernelResolutionFrozenError(
                     "selected configurations cannot change after session freeze"
                 )
-            expanded, _ = _expand_requests(requests)
+            expanded, composites = _expand_requests(requests)
             if not selected_configs.keys() <= {item.plan for item in expanded}:
                 raise ValueError(
                     "selected configurations must name scalar plans in this batch"
                 )
-            for group in _coalesce_requests(expanded):
+            plan_raw_keys = {}
+            groups_with_keys = _coalesce_requests_with_keys(
+                expanded, raw_keys=plan_raw_keys
+            )
+            cfg_memo = ({}, {})
+            for group, _ in groups_with_keys:
                 choices = [
                     (item.plan, selected_configs[item.plan])
                     for item in group
@@ -1012,29 +1184,44 @@ class PreparationSession:
                     continue
                 plan, config = choices[0]
                 payload = plan.contract.config_payload(config)
-                if any(
-                    other.contract.config_payload(value) != payload
-                    for other, value in choices[1:]
-                ):
-                    raise ValueError(
-                        "declaration-equivalent plans selected different configurations"
-                    )
+                cfg_key = _strict_structural_key(config, cfg_memo)
+                for other, value in choices[1:]:
+                    if other.contract is plan.contract and (
+                        value is config
+                        or (
+                            cfg_key is not _UNMEMOIZABLE
+                            and _strict_structural_key(value, cfg_memo) == cfg_key
+                        )
+                    ):
+                        continue
+                    if other.contract.config_payload(value) != payload:
+                        raise ValueError(
+                            "declaration-equivalent plans selected different configurations"
+                        )
+                validated = set()
                 for item in group:
                     plan = item.plan
-                    plan.contract.configure(
-                        plan.query,
-                        device=self.device.identity,
-                        override=config,
-                        search=False,
-                    )
-                    if (
-                        plan.override is not None
-                        and plan.contract.config_payload(plan.override) != payload
-                    ):
-                        raise ValueError(
-                            "selected configuration conflicts with the plan override"
+                    raw_key = plan_raw_keys.get(plan, _UNMEMOIZABLE)
+                    if raw_key not in validated:
+                        plan.contract.configure(
+                            plan.query,
+                            device=self.device.identity,
+                            override=config,
+                            search=False,
                         )
+                        if (
+                            plan.override is not None
+                            and plan.contract.config_payload(plan.override) != payload
+                        ):
+                            raise ValueError(
+                                "selected configuration conflicts with the plan override"
+                            )
+                        if raw_key is not _UNMEMOIZABLE:
+                            validated.add(raw_key)
                     selected_configs[plan] = config
+            prepared_plan = (expanded, composites, groups_with_keys)
+        else:
+            _topological(requests)
         if self.state == "FROZEN":
             for request in requests:
                 if any(plan.prepared is None for plan in _plans_of(request)):
@@ -1047,6 +1234,7 @@ class PreparationSession:
             autotune=(self.autotune if autotune is None else autotune)
             and self._autotune_effort is not AutotuneEffort.OFF,
             selected_configs=selected_configs,
+            prepared_plan=prepared_plan,
         )
         self._scratch_limit_locked = True
         self._job = job
@@ -1197,7 +1385,13 @@ class PreparationSession:
         if plan._prepared is None:
             self._plans.pop(plan, None)
         if plan.shared:
-            key = _declaration_key(plan)
+            key = (
+                self._shared_keys.pop(plan, None)
+                if plan._prepared is None
+                else self._shared_keys.get(plan)
+            )
+            if key is None:
+                key = _declaration_key(plan)
             if self._shared.get(key) is plan and plan.prepared is not prepared:
                 if plan.prepared is None:
                     replacement = next(
@@ -1207,6 +1401,7 @@ class PreparationSession:
                         self._shared.pop(key)
                     else:
                         self._shared[key] = replacement
+                        self._shared_keys[replacement] = key
         if prepared.users or prepared.closed:
             return
         prepared.closed = True
@@ -1322,6 +1517,7 @@ class PreparationSession:
         finally:
             self._plans.clear()
             self._shared.clear()
+            self._shared_keys.clear()
             _close_all((self._reclaim_programs,))
 
     def __enter__(self):
@@ -1340,11 +1536,20 @@ class PreparationSession:
 
 
 class PreparationJob:
-    def __init__(self, session, requests, *, autotune, selected_configs=None):
+    def __init__(
+        self,
+        session,
+        requests,
+        *,
+        autotune,
+        selected_configs=None,
+        prepared_plan=None,
+    ):
         """Initialize state for one bounded sequence of preparation requests."""
         self.session, self.requests = session, requests
         self.autotune = autotune
         self._selected_configs = dict(selected_configs or {})
+        self._prepared_plan = prepared_plan
         self._steps = self._run()
         self._blocked = None
         self._result = None
@@ -1822,18 +2027,33 @@ class PreparationJob:
         obligation.coverage = dict(record["coverage"])
         self._cache_hits += 1
 
-    def _alias_shared(self, obligation):
+    def _alias_shared(
+        self,
+        obligation,
+        *,
+        request=None,
+        selection=None,
+        scratch_validated=False,
+    ):
         """Install an equal shared declaration's payload; True when aliased."""
-        plan = obligation.request.plan
-        if not plan.shared:
+        target = obligation.request.plan if request is None else request.plan
+        if not target.shared:
             return False
-        owner = self.session._shared.get(_declaration_key(plan))
-        if owner is None or owner is plan or owner.prepared is None:
+        key = obligation.resolved_declaration_key()
+        owner = self.session._shared.get(key)
+        if owner is None or owner is target or owner.prepared is None:
             return False
         prepared = owner.prepared
-        if obligation.selection is not None and plan.contract.config_payload(
-            prepared.selection.config
-        ) != plan.contract.config_payload(obligation.selection.config):
+        selected = obligation.selection if request is None else selection
+        same_config = (
+            selected is not None and prepared.selection.config is selected.config
+        )
+        if (
+            selected is not None
+            and not same_config
+            and target.contract.config_payload(prepared.selection.config)
+            != target.contract.config_payload(selected.config)
+        ):
             return False
         if (
             prepared.selection.source == "default"
@@ -1841,16 +2061,22 @@ class PreparationJob:
             and not self.session._stop.is_set()
         ):
             return False
-        self._validate_retained_scratch(obligation, prepared)
-        previous = plan._prepared
-        prepared.users.append(plan)
-        plan._install(prepared)
+        if self.session._scratch_limit is not None and not (
+            scratch_validated and same_config
+        ):
+            reqs = obligation.memory_requests if request is None else (request,)
+            self.session._candidate_memory(reqs, prepared.selection.config)
+        previous = target._prepared
+        prepared.users.append(target)
+        target._install(prepared)
         if previous is not None and previous is not prepared:
-            self.session._release_payload(plan, previous)
-        self.session._plans[plan] = None
-        self._new_plans.append(plan)
-        obligation.selection = prepared.selection
-        obligation.ready = True
+            self.session._release_payload(target, previous)
+        self.session._plans[target] = None
+        self.session._shared_keys[target] = key
+        self._new_plans.append(target)
+        if request is None:
+            obligation.selection = prepared.selection
+            obligation.ready = True
         return True
 
     @property
@@ -1882,9 +2108,12 @@ class PreparationJob:
         evict_planning_artifacts()
         self._direct_ready = True
 
-    def _configure(self, groups):
+    def _configure(self, groups, *, declaration_keys=None):
         obligations, enumerations, requirements = [], {}, []
-        for requests in groups:
+        for group_index, requests in enumerate(groups):
+            decl_key = (
+                None if declaration_keys is None else declaration_keys[group_index]
+            )
             request = next(
                 (
                     item
@@ -1926,7 +2155,12 @@ class PreparationJob:
                 override=self._selected_configs.get(plan, plan.override),
                 search=not self._warmup_only,
             )
-            obligation = _Obligation(request, configuration, requests=requests)
+            obligation = _Obligation(
+                request,
+                configuration,
+                requests=requests,
+                declaration_key=decl_key,
+            )
             obligations.append(obligation)
             prepared = plan.prepared
             if plan in self._selected_configs:
@@ -1974,7 +2208,7 @@ class PreparationJob:
                         obligation, configuration.default, "default"
                     )
                 if obligation.selection is None:
-                    declaration = _declaration_key(plan)
+                    declaration = obligation.resolved_declaration_key()
                     enumerated = enumerations.get(declaration)
                     if enumerated is not None:
                         candidates, coverage, payloads = enumerated
@@ -2223,7 +2457,7 @@ class PreparationJob:
         )
 
     def _candidate_catalog_key(self, obligation):
-        declaration = _declaration_key(obligation.request.plan)
+        declaration = obligation.resolved_declaration_key()
         if self.session._scratch_limit is None:
             return declaration
         return (
@@ -3284,6 +3518,7 @@ class PreparationJob:
         retained,
         programs,
         variants=None,
+        declaration_key=None,
     ):
         plan = request.plan
         prepared = _Prepared(
@@ -3301,7 +3536,9 @@ class PreparationJob:
         plan._install(prepared)
         self.session._plans[plan] = None
         if plan.shared:
-            self.session._shared[_declaration_key(plan)] = plan
+            key = _declaration_key(plan) if declaration_key is None else declaration_key
+            self.session._shared[key] = plan
+            self.session._shared_keys[plan] = key
         self._new_plans.append(plan)
         self._plans_by_name[request.name] = plan
         if previous is not None and not previous.closed:
@@ -3389,27 +3626,42 @@ class PreparationJob:
                         coverage=obligation.coverage,
                         programs=programs,
                     )
+        decl_key = obligation.declaration_key
         for item in obligation.requests:
             self._active_request = item
             item_plan = item.plan
             prepared = item_plan.prepared
-            dependencies = frozenset(
-                program
-                for name in item.dependencies
-                for program in self._dependency_programs[name]
+            dependencies = (
+                frozenset(
+                    program
+                    for name in item.dependencies
+                    for program in self._dependency_programs[name]
+                )
+                if item.dependencies
+                else frozenset()
             )
             if self._warmup_only:
                 selection = warmup_selection(prepared)
             validate_scratch(selection)
-            if prepared is None or prepared.selection != selection:
-                alias = _Obligation(item, obligation.configuration, selection=selection)
-                if not self._alias_shared(alias):
+            if prepared is None or (
+                prepared.selection is not selection and prepared.selection != selection
+            ):
+                aliased = item_plan.shared and self._alias_shared(
+                    obligation,
+                    request=item,
+                    selection=selection,
+                    scratch_validated=True,
+                )
+                if not aliased:
                     if item.collective is not None:
                         yield item.collective
                     if self._warmup_only:
                         selection = warmup_selection(prepared)
                         validate_scratch(selection)
-                    if prepared is None or prepared.selection != selection:
+                    if prepared is None or (
+                        prepared.selection is not selection
+                        and prepared.selection != selection
+                    ):
                         self._phase = (
                             ("warming heuristics" if self._warmup_only else "priming")
                             if self.session.prime
@@ -3453,6 +3705,7 @@ class PreparationJob:
                             call,
                             retained,
                             expected,
+                            declaration_key=decl_key,
                         )
                         self._temporaries.remove(guard.finish)
                         guard.restore()
@@ -3566,10 +3819,17 @@ class PreparationJob:
             closers, self._temporaries = self._temporaries, []
             _close_all(reversed(closers))
             return result
-        requests, composites = self._expand()
-        groups = _coalesce_requests(requests)
-        self._total_requests = len(groups)
-        obligations = yield from self._configure(groups)
+        if self._prepared_plan is not None:
+            requests, composites, groups_with_keys = self._prepared_plan
+            self._prepared_plan = None
+        else:
+            requests, composites = self._expand()
+            groups_with_keys = _coalesce_requests_with_keys(requests)
+        self._total_requests = len(groups_with_keys)
+        obligations = yield from self._configure(
+            tuple(group for group, _ in groups_with_keys),
+            declaration_keys=tuple(key for _, key in groups_with_keys),
+        )
         dependencies = {name for request in requests for name in request.dependencies}
         terminal_collectives = [
             obligation
