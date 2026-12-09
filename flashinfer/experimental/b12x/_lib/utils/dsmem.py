@@ -385,8 +385,8 @@ def sm120_dsmem_auto_enabled(
     - Requires single N-tile CTAs (``n_tiles == 1``); multi-N-tile CTAs
       (``n_per_cta=32``) double register pressure (down to 1 CTA/SM) and cross-SM
       DSMEM traffic, regressing on decode shapes.
-    - Respects per-kernel ``max_rows_for_split4`` bounds (e.g. BF16 TC-GEMV
-      caps ``split_k=4`` at ``max_rows <= 8``).
+    - Respects per-kernel ``max_rows_for_split4`` bounds (e.g.
+      ``DualBf16TCGemvKernel`` caps ``split_k=4`` at ``max_rows <= 8``).
     - Requires real hardware cluster support and green-context SM feasibility.
     - Checks SMEM/register-bounded CTA occupancy (at least 1 CTA/SM), and when
       :func:`sm120_dsmem_auto_requires_single_wave` is True (all SM120 devices

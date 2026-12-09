@@ -332,7 +332,7 @@ def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
     assert grouped_woa_auto_dsmem(0, 2, 512, 4096, 8, 4, 4) is True
     assert grouped_woa_auto_dsmem(0, 1, 512, 4096, 8, 8, 4) is False
 
-    # 3. BF16 TC-GEMV auto gating: split_k == 2 or (split_k == 4 and max_rows <= 8), single cluster wave.
+    # 3. BF16 TC-GEMV auto gating: split_k in (2, 4) across M = 1..32, single cluster wave.
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
     captured_tc: list[bool] = []
     monkeypatch.setattr(
@@ -341,15 +341,15 @@ def test_dsmem_helper_and_tc_gemv_auto_occupancy_gating(
         lambda _o, _m, _sk, _n, _k, _dt, _pdl, dsmem: captured_tc.append(dsmem),
     )
     compile_tc_projection(0, 32, 2, 384, 5120, "float32")
-    compile_tc_projection(0, 4, 4, 384, 5120, "float32")
     compile_tc_projection(0, 8, 4, 384, 5120, "float32")
     compile_tc_projection(0, 16, 4, 384, 5120, "float32")
+    compile_tc_projection(0, 32, 4, 896, 7168, "bfloat16")  # 56 blocks <= 94 -> True
     compile_tc_projection(0, 4, 8, 384, 5120, "float32")
     compile_tc_projection(0, 8, 4, 1536, 5120, "bfloat16")  # 96 blocks > 94 -> False
     compile_tc_projection(0, 32, 2, 2048, 5120, "bfloat16")  # 128 blocks <= 188 -> True
-    compile_tc_projection(0, 16, 4, 384, 5120, "float32", use_dsmem=True)
+    compile_tc_projection(0, 8, 4, 1536, 5120, "bfloat16", use_dsmem=True)
     compile_tc_projection(0, 4, 2, 384, 5120, "float32", use_dsmem=False)
-    assert captured_tc == [True, True, True, False, False, False, True, True, False]
+    assert captured_tc == [True, True, True, True, False, False, True, True, False]
 
     # 4. DualBf16TCGemvKernel auto gating:
     captured_dual: list[bool] = []
@@ -759,32 +759,53 @@ def test_tc_gemv_dsmem_cluster_splitk_0ulp_parity(split_k: int) -> None:
     ordinal = int(device.index or 0)
     gen = torch.Generator(device="cpu").manual_seed(1200 + split_k)
 
-    # 1. TensorCoreGemvKernel (router N=384, K=5120, FP32 & BF16, M in {1, 8, 16})
-    for m, out_dtype in ((1, "float32"), (8, "float32"), (16, "bfloat16")):
-        n, k = 384, 5120
+    # 1. TensorCoreGemvKernel (router N=384, K=5120 & wide N=896, K=7168, FP32 & BF16,
+    #    full and partial live rows, with and without bias)
+    tc_cases: list[tuple[int, int, int, int, str, str | None]] = [
+        (1, 1, 384, 5120, "float32", None),
+        (8, 8, 384, 5120, "float32", None),
+        (16, 16, 384, 5120, "bfloat16", None),
+    ]
+    if split_k == 4:
+        tc_cases.extend(
+            [
+                (20, 17, 384, 5120, "bfloat16", "bfloat16"),
+                (20, 20, 896, 7168, "float32", "float32"),
+                (32, 27, 896, 7168, "bfloat16", "float32"),
+                (32, 32, 576, 7168, "float32", "bfloat16"),
+            ]
+        )
+    for max_rows, live_rows, n, k, out_dtype, bias_dtype in tc_cases:
         dt = getattr(torch, out_dtype)
-        x = (torch.randn((m, k), generator=gen) * 0.2).to(
+        x = (torch.randn((live_rows, k), generator=gen) * 0.2).to(
             device=device, dtype=torch.bfloat16
         )
         w = (torch.randn((n, k), generator=gen) * 0.2).to(
             device=device, dtype=torch.bfloat16
         )
+        bias = (
+            None
+            if bias_dtype is None
+            else (torch.randn((n,), generator=gen) * 0.1).to(
+                device=device, dtype=getattr(torch, bias_dtype)
+            )
+        )
         sc = torch.empty(
-            tc_splitk_scratch_bytes(m, n, split_k) // 4,
+            tc_splitk_scratch_bytes(max_rows, n, split_k) // 4,
             dtype=torch.float32,
             device=device,
         )
         fl = torch.zeros(
             tc_splitk_flags_bytes(n, split_k) // 4, dtype=torch.uint32, device=device
         )
-        out_ref = torch.empty((m, n), dtype=dt, device=device)
-        out_got = torch.empty((m, n), dtype=dt, device=device)
-        compile_tc_projection(ordinal, m, split_k, n, k, out_dtype, use_dsmem=False)(
-            x, w, out_ref, scratch=sc, flags=fl
-        )
-        compile_tc_projection(ordinal, m, split_k, n, k, out_dtype, use_dsmem=True)(
-            x, w, out_got, scratch=None, flags=None
-        )
+        out_ref = torch.empty((live_rows, n), dtype=dt, device=device)
+        out_got = torch.empty((live_rows, n), dtype=dt, device=device)
+        compile_tc_projection(
+            ordinal, max_rows, split_k, n, k, out_dtype, bias_dtype, use_dsmem=False
+        )(x, w, out_ref, bias, scratch=sc, flags=fl)
+        compile_tc_projection(
+            ordinal, max_rows, split_k, n, k, out_dtype, bias_dtype, use_dsmem=True
+        )(x, w, out_got, bias, scratch=None, flags=None)
         torch.cuda.synchronize(device)
         view_dt = torch.uint32 if dt == torch.float32 else torch.uint16
         assert torch.equal(out_got.view(view_dt), out_ref.view(view_dt))
@@ -1168,40 +1189,46 @@ def test_dsmem_real_green_ctx_occupancy_and_zero_scratch_bloat(
 
     detected = detect_device(device)
     gen = torch.Generator(device="cpu").manual_seed(2026)
-    x_bf = (torch.randn((8, 5120), generator=gen) * 0.2).to(
-        device=device, dtype=torch.bfloat16
-    )
-    w_bf = (torch.randn((384, 5120), generator=gen) * 0.2).to(
-        device=device, dtype=torch.bfloat16
-    )
-    query = bf16_prep.query_from_call(x_bf, w_bf, output_dtype=torch.float32)
     override = GemvConfig(backend="tc", split_k=4)
+    for m_prep, n_prep, k_prep, out_dt in (
+        (8, 384, 5120, torch.float32),
+        (20, 384, 5120, torch.bfloat16),
+        (32, 896, 7168, torch.bfloat16),
+    ):
+        x_bf = (torch.randn((m_prep, k_prep), generator=gen) * 0.2).to(
+            device=device, dtype=torch.bfloat16
+        )
+        w_bf = (torch.randn((n_prep, k_prep), generator=gen) * 0.2).to(
+            device=device, dtype=torch.bfloat16
+        )
+        query = bf16_prep.query_from_call(x_bf, w_bf, output_dtype=out_dt)
 
-    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
-    plan_l2 = bf16_prep.plan(query, override=override)
-    selection = Selection(
-        component_id=plan_l2.contract.component_id,
-        query=query,
-        config=override,
-        source="override",
-    )
-    mem_l2 = plan_l2._memory_requirements(override, detected)
-    state_l2 = plan_l2._materialize(selection, detected)
-    out_l2 = state_l2.run(x_bf, w_bf)
+        monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+        plan_l2 = bf16_prep.plan(query, override=override)
+        selection = Selection(
+            component_id=plan_l2.contract.component_id,
+            query=query,
+            config=override,
+            source="override",
+        )
+        mem_l2 = plan_l2._memory_requirements(override, detected)
+        state_l2 = plan_l2._materialize(selection, detected)
+        out_l2 = state_l2.run(x_bf, w_bf)
 
-    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "1")
-    plan_ds = bf16_prep.plan(query, override=override)
-    mem_ds = plan_ds._memory_requirements(override, detected)
-    state_ds = plan_ds._materialize(selection, detected)
-    out_ds = state_ds.run(x_bf, w_bf)
-    torch.cuda.synchronize(device)
+        monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "1")
+        plan_ds = bf16_prep.plan(query, override=override)
+        mem_ds = plan_ds._memory_requirements(override, detected)
+        state_ds = plan_ds._materialize(selection, detected)
+        out_ds = state_ds.run(x_bf, w_bf)
+        torch.cuda.synchronize(device)
 
-    assert mem_l2.scratch_nbytes > 0 and len(mem_l2.persistent) == 0
-    assert len(mem_ds.persistent) == 0 and mem_ds.scratch_nbytes == 0
-    assert state_l2.required_workspace > 0
-    assert state_ds.required_workspace == 0
-    assert getattr(state_ds.launcher, "use_dsmem", False) is True
-    assert torch.equal(out_ds.view(torch.uint32), out_l2.view(torch.uint32))
+        assert mem_l2.scratch_nbytes > 0 and len(mem_l2.persistent) == 0
+        assert len(mem_ds.persistent) == 0 and mem_ds.scratch_nbytes == 0
+        assert state_l2.required_workspace > 0
+        assert state_ds.required_workspace == 0
+        assert getattr(state_ds.launcher, "use_dsmem", False) is True
+        view_dt = torch.uint32 if out_dt == torch.float32 else torch.uint16
+        assert torch.equal(out_ds.view(view_dt), out_l2.view(view_dt))
 
     # Also verify blockscaled MXFP8 TC-GEMV preparation saves split-K scratch & flags VRAM.
     from b12x.gemm.blockscaled import _preparation as bs_prep
@@ -1464,11 +1491,11 @@ def test_sm121_dsmem_multiwave_auto_gating_and_green_ctx(
     assert _dual_tc_auto_dsmem(0, 6, 2, 512, 384, 5120) is True
     assert _dual_tc_auto_dsmem(0, 6, 4, 512, 384, 5120) is True
     assert tc_gemv_auto_dsmem(0, 6, 4, 32320, 5120) is True
+    assert tc_gemv_auto_dsmem(0, 32, 4, 896, 7168) is True
 
-    # Safety guards remain enforced on SM121: sk=8, n_tiles=2 (n_per_cta=32), BF16 max_rows>8 at sk=4
+    # Safety guards remain enforced on SM121: sk=8, n_tiles=2 (n_per_cta=32), DualBf16 max_rows>8 at sk=4
     assert _mxfp8_tc_gemv_auto_dsmem(0, 1792, 8, 16, max_rows=6) is False
     assert _mxfp8_tc_gemv_auto_dsmem(0, 1792, 4, 32, max_rows=32, warps=4) is False
-    assert tc_gemv_auto_dsmem(0, 16, 4, 384, 5120) is False
     assert _dual_tc_auto_dsmem(0, 16, 4, 512, 384, 5120) is False
 
     # Partitioned 8-SM green context on SM121 reverts to single-wave residency cap
@@ -1564,3 +1591,53 @@ def test_sm121_multiwave_dsmem_0ulp_parity(monkeypatch: pytest.MonkeyPatch) -> N
     fn_wo_l2(src, pos, cs, w_wo, s_wo, out_wo_l2, ws_wo, fl_wo, None)
     torch.cuda.synchronize(device)
     assert torch.equal(out_wo_auto.view(torch.uint16), out_wo_l2.view(torch.uint16))
+
+    # 3. TensorCoreGemvKernel multi-wave auto-DSMEM at M=16, 32 (N=896 -> 56 blocks > 24 single-wave cap), sk=4
+    for m_tc, out_dt_name, bias_dt_name in (
+        (16, "bfloat16", None),
+        (32, "float32", "bfloat16"),
+    ):
+        n_tc, k_tc, sk_tc = 896, 7168, 4
+        out_dt = getattr(torch, out_dt_name)
+        x_tc = (torch.randn((m_tc, k_tc), generator=gen) * 0.2).to(
+            device=device, dtype=torch.bfloat16
+        )
+        w_tc = (torch.randn((n_tc, k_tc), generator=gen) * 0.2).to(
+            device=device, dtype=torch.bfloat16
+        )
+        b_tc = (
+            None
+            if bias_dt_name is None
+            else (torch.randn((n_tc,), generator=gen) * 0.1).to(
+                device=device, dtype=getattr(torch, bias_dt_name)
+            )
+        )
+        out_tc_auto = torch.empty((m_tc, n_tc), dtype=out_dt, device=device)
+        out_tc_l2 = torch.empty((m_tc, n_tc), dtype=out_dt, device=device)
+        sc_tc = torch.empty(
+            tc_splitk_scratch_bytes(m_tc, n_tc, sk_tc) // 4,
+            dtype=torch.float32,
+            device=device,
+        )
+        fl_tc = torch.zeros(
+            tc_splitk_flags_bytes(n_tc, sk_tc) // 4, dtype=torch.uint32, device=device
+        )
+        fn_tc_auto = compile_tc_projection(
+            ordinal, m_tc, sk_tc, n_tc, k_tc, out_dt_name, bias_dt_name
+        )
+        fn_tc_l2 = compile_tc_projection(
+            ordinal,
+            m_tc,
+            sk_tc,
+            n_tc,
+            k_tc,
+            out_dt_name,
+            bias_dt_name,
+            use_dsmem=False,
+        )
+        assert getattr(fn_tc_auto, "use_dsmem", False) is True
+        fn_tc_auto(x_tc, w_tc, out_tc_auto, b_tc, scratch=None, flags=None)
+        fn_tc_l2(x_tc, w_tc, out_tc_l2, b_tc, scratch=sc_tc, flags=fl_tc)
+        torch.cuda.synchronize(device)
+        view_dt = torch.uint32 if out_dt == torch.float32 else torch.uint16
+        assert torch.equal(out_tc_auto.view(view_dt), out_tc_l2.view(view_dt))
