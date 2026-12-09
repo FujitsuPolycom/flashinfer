@@ -1174,7 +1174,7 @@ def test_caps_accept_divisible_head_ratios_and_reject_invalid_capacity() -> None
         value_heads=5,
     )
     assert caps.value_heads_per_key_head == 5
-    with pytest.raises(ValueError, match="at most 8"):
+    with pytest.raises(ValueError, match="at most 32"):
         gdn.Caps(
             device=device,
             max_tokens=1,
@@ -1182,7 +1182,7 @@ def test_caps_accept_divisible_head_ratios_and_reject_invalid_capacity() -> None
             max_state_slots=1,
             key_heads=1,
             value_heads=1,
-            state_index_columns=9,
+            state_index_columns=33,
         )
     with pytest.raises(ValueError, match="must fit"):
         gdn.Caps(

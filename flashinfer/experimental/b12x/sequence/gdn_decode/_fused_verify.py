@@ -134,6 +134,7 @@ class _FusedVerify:
         self.weight_type = weight_type
         self.norm_type = norm_type
         self.nq = self.spec + 1
+        self.active_window = min(self.window, self.nq)
 
     @cute.jit
     def __call__(
@@ -277,20 +278,22 @@ class _FusedVerify:
         )
         vectors = smem.allocate_tensor(
             Float32,
-            cute.make_layout((3, self.window, 128), stride=(self.window * 128, 128, 1)),
+            cute.make_layout(
+                (3, self.active_window, 128), stride=(self.active_window * 128, 128, 1)
+            ),
             byte_alignment=16,
         )
         # Every CTA receives the whole head's BF16 recurrence outputs, [token][row].
         decoded_all = smem.allocate_tensor(
             Float32,
-            cute.make_layout((self.window, 128), stride=(128, 1)),
+            cute.make_layout((self.active_window, 128), stride=(128, 1)),
             byte_alignment=16,
         )
         inverse_rms = smem.allocate_tensor(
-            Float32, cute.make_layout((self.window,)), byte_alignment=16
+            Float32, cute.make_layout((self.active_window,)), byte_alignment=16
         )
         inv_beta = smem.allocate_tensor(
-            Float32, cute.make_layout((self.window,)), byte_alignment=16
+            Float32, cute.make_layout((self.active_window,)), byte_alignment=16
         )
 
         # Rows past the live tokens: the norm kernel's zero fill, done once by request 0's clusters.
@@ -320,7 +323,7 @@ class _FusedVerify:
             source = Int64(indices[request.to(Int64) * index_stride])
             a = cute.math.exp(Float32(a_log[head]), fastmath=False)
             if source != self.null:
-                if tid < self.window and tid < count:
+                if tid < self.active_window and tid < count:
                     token = Int64(start + tid)
                     bv = Float32(
                         beta[
@@ -329,12 +332,12 @@ class _FusedVerify:
                     )
                     inv_beta[tid] = Float32(1.0) + cute.math.exp(-bv, fastmath=False)
                 for step in cutlass.range_constexpr(
-                    (self.window * 128 + threads - 1) // threads
+                    (self.active_window * 128 + threads - 1) // threads
                 ):
                     index = tid + step * threads
                     pos = index // 128
                     column = index % 128
-                    if index < self.window * 128 and pos < count:
+                    if index < self.active_window * 128 and pos < count:
                         token = Int64(start + pos)
                         raw = Float32(
                             gate[
@@ -425,10 +428,11 @@ class _FusedVerify:
                                 activated
                             )
                         else:
-                            if cutlass.const_expr(relative < self.window):
+                            if cutlass.const_expr(relative < self.active_window):
                                 # Q/K columns are needed by every CTA of the cluster: push them.
                                 target = vectors.iterator + (
-                                    (part * self.window + relative) * 128 + column
+                                    (part * self.active_window + relative) * 128
+                                    + column
                                 )
                                 for peer in cutlass.range_constexpr(self.tiles):
                                     _st_cluster(target, Int32(peer), activated)
@@ -462,7 +466,7 @@ class _FusedVerify:
 
             # ---- 2. recovery verification (arithmetic of _recovery._Verify) ----
             if source == self.null:
-                for pos in cutlass.range_constexpr(self.window):
+                for pos in cutlass.range_constexpr(self.active_window):
                     if pos < count and key_lane == 0:
                         for peer in cutlass.range_constexpr(self.tiles):
                             _st_cluster(
@@ -471,12 +475,14 @@ class _FusedVerify:
                                 Float32(0.0),
                             )
             else:
-                values = cute.make_rmem_tensor((self.window,), Float32)
-                for pos in cutlass.range_constexpr(self.window):
+                values = cute.make_rmem_tensor((self.active_window,), Float32)
+                for pos in cutlass.range_constexpr(self.active_window):
                     values[pos] = Float32(0.0)
                     if pos < count:
                         values[pos] = Float32(conv_out[local_row * self.nq + pos])
-                for step in cutlass.range_constexpr((self.window + warps - 1) // warps):
+                for step in cutlass.range_constexpr(
+                    (self.active_window + warps - 1) // warps
+                ):
                     pos = warp + step * warps
                     if pos < count:
                         kg_base = (
@@ -506,7 +512,7 @@ class _FusedVerify:
                             )
                             vectors[1, pos, k] = Float32(vectors[1, pos, k]) * kinv
                 cute.arch.sync_threads()
-                for pos in cutlass.range_constexpr(self.window):
+                for pos in cutlass.range_constexpr(self.active_window):
                     if pos < count:
                         denom = Float32(inv_beta[pos])
                         dot = Float32(0.0)
@@ -553,9 +559,11 @@ class _FusedVerify:
 
             # ---- 3. gated RMSNorm in the Triton kernel's reduction order: 4 warps x 32 lanes, butterfly
             # 16, 8, 4, 2, 1 inside a warp, then (w0 + w2) + (w1 + w3); one warp per token here.
-            for step in cutlass.range_constexpr((self.window + warps - 1) // warps):
+            for step in cutlass.range_constexpr(
+                (self.active_window + warps - 1) // warps
+            ):
                 pos = warp + step * warps
-                if pos < count:
+                if pos < count and pos < self.active_window:
                     sums = cute.make_rmem_tensor((4,), Float32)
                     for w in cutlass.range_constexpr(4):
                         value = Float32(decoded_all[pos, w * 32 + lane])
@@ -572,18 +580,30 @@ class _FusedVerify:
                             _addrn(eps, _div_full(total, Float32(128.0)))
                         )
             cute.arch.sync_threads()
-            if norm_pos < count:
-                token = Int64(start + norm_pos)
-                normalized = _mul(
-                    Float32(inverse_rms[norm_pos]), Float32(decoded_all[norm_pos, row])
-                )
-                weighted = _mul(normalized, norm_value)
-                off = (
-                    token * self.strides[9]
-                    + head.to(Int64) * self.strides[10]
-                    + row.to(Int64)
-                )
-                output[off] = BFloat16(_mul(weighted, _sigmoid_triton(gate_input)))
+            for norm_step in cutlass.range_constexpr((self.active_window + 7) // 8):
+                cur_pos = key_lane + Int32(norm_step * 8)
+                if cur_pos < count and cur_pos < self.active_window:
+                    cur_gate = gate_input
+                    if cutlass.const_expr(norm_step > 0):
+                        cur_gate = Float32(
+                            z[
+                                Int64(start + cur_pos) * z_row_stride
+                                + head.to(Int64) * z_head_stride
+                                + row.to(Int64)
+                            ]
+                        )
+                    token = Int64(start + cur_pos)
+                    normalized = _mul(
+                        Float32(inverse_rms[cur_pos]),
+                        Float32(decoded_all[cur_pos, row]),
+                    )
+                    weighted = _mul(normalized, norm_value)
+                    off = (
+                        token * self.strides[9]
+                        + head.to(Int64) * self.strides[10]
+                        + row.to(Int64)
+                    )
+                    output[off] = BFloat16(_mul(weighted, _sigmoid_triton(cur_gate)))
 
 
 class _ScalarGdnFusedVerify:
@@ -2554,7 +2574,9 @@ def _compile_fused_verify(
             Float32(1e-6),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdn_decode.kda_fused_verify", 2, key
+                "sequence.gdn_decode.kda_fused_verify",
+                3 if query.state_index_columns > 8 else 2,
+                key,
             ),
         )
     return attach_programs(launch, launch)
@@ -2674,14 +2696,32 @@ def plan_kda_fused_verify(
         raise ValueError(
             "fused scalar-GDN verify requires max_seqs on both recurrence and conv plans"
         )
-    if query.state_index_columns > 8:
-        raise ValueError(
-            "fused KDA verify requires a verify window of at most 8 tokens"
+    if decay_mode == "kda":
+        active_window = min(query.state_index_columns, cq.max_speculative_tokens + 1)
+        if query.state_index_columns > 32 or active_window > 20:
+            raise ValueError(
+                "fused KDA verify requires record window <= 32 and active window <= 20 tokens"
+            )
+        _max_toks = getattr(query, "max_tokens", None)
+        _max_seqs = getattr(query, "max_seqs", None)
+        min_tokens_per_seq = (
+            (int(_max_toks) + int(_max_seqs) - 1) // int(_max_seqs)
+            if _max_toks is not None and _max_seqs is not None and int(_max_seqs) > 0
+            else int(query.state_index_columns)
         )
-    if cq.max_speculative_tokens + 1 < query.state_index_columns:
-        raise ValueError(
-            "fused KDA verify requires a conv window covering the verify window"
-        )
+        if cq.max_speculative_tokens + 1 < min_tokens_per_seq:
+            raise ValueError(
+                "fused KDA verify requires a conv window covering per-sequence tokens"
+            )
+    else:
+        if query.state_index_columns > 8:
+            raise ValueError(
+                "fused KDA verify requires a verify window of at most 8 tokens"
+            )
+        if cq.max_speculative_tokens + 1 < query.state_index_columns:
+            raise ValueError(
+                "fused KDA verify requires a conv window covering the verify window"
+            )
     if conv_weight.stride() != (cq.kernel_size, 1) or norm_weight.stride() != (1,):
         raise ValueError("fused KDA verify requires contiguous conv and norm weights")
     conv_strides = (int(conv_state.stride(1)), int(conv_state.stride(2)))
@@ -3337,13 +3377,21 @@ def prepare(
         raise ValueError(
             "fused KDA verify requires 3 x heads x 128 channels, BF16 rounding, no bias"
         )
-    if query.state_index_columns > 8:
+    active_window = min(query.state_index_columns, cq.max_speculative_tokens + 1)
+    if query.state_index_columns > 32 or active_window > 20:
         raise ValueError(
-            "fused KDA verify requires a verify window of at most 8 tokens"
+            "fused KDA verify requires record window <= 32 and active window <= 20 tokens"
         )
-    if cq.max_speculative_tokens + 1 < query.state_index_columns:
+    _max_toks = getattr(query, "max_tokens", None)
+    _max_seqs = getattr(query, "max_seqs", None)
+    min_tokens_per_seq = (
+        (int(_max_toks) + int(_max_seqs) - 1) // int(_max_seqs)
+        if _max_toks is not None and _max_seqs is not None and int(_max_seqs) > 0
+        else int(query.state_index_columns)
+    )
+    if cq.max_speculative_tokens + 1 < min_tokens_per_seq:
         raise ValueError(
-            "fused KDA verify requires a conv window covering the verify window"
+            "fused KDA verify requires a conv window covering per-sequence tokens"
         )
     _shared_metadata(binding, conv)
     from ._preparation import _kda_strides
@@ -3504,7 +3552,9 @@ def prepare(
                 Float32(1e-6),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "sequence.gdn_decode.kda_fused_verify", 2, key
+                    "sequence.gdn_decode.kda_fused_verify",
+                    3 if query.state_index_columns > 8 else 2,
+                    key,
                 ),
             )
 
