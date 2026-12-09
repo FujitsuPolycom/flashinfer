@@ -227,7 +227,23 @@ def test_fused_moe_nvfp4_decode_tc_parity_and_inactive_rows(
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             output=out_ref,
-            decode_config=None,
+            decode_config=(
+                MoeDecodeConfig(
+                    backend="micro",
+                    route_planner="internal",
+                    max_active_clusters=None,
+                    nvfp4_decode_tc=False,
+                )
+                if m <= 8
+                else MoeDecodeConfig(
+                    backend="dynamic",
+                    route_planner="internal",
+                    max_active_clusters=None,
+                    dynamic_tile_m=16,
+                    dynamic_route_mode="grouped",
+                    nvfp4_decode_tc=False,
+                )
+            ),
         ) as (b_ref, ref_state),
         _prepare_nvfp4_binding(
             a=x,
@@ -963,7 +979,12 @@ def test_fused_moe_nvfp4_decode_tc_sub_capacity_canary() -> None:
             topk_weights=wts_sub,
             topk_ids=ids_sub,
             output=out_ref,
-            decode_config=None,
+            decode_config=MoeDecodeConfig(
+                backend="micro",
+                route_planner="internal",
+                max_active_clusters=None,
+                nvfp4_decode_tc=False,
+            ),
         ) as (b_ref, ref_state):
             assert ref_state.config.nvfp4_decode_tc is False
             fused_moe.run(binding=b_ref)
@@ -3926,3 +3947,102 @@ def test_nvfp4_decode_tc_narrow_k_scalar_epilogue_fallback(
     assert _cos(out_pdl1[:-1], out_pdl0[:-1]) >= 0.9999
     assert _cos(out_pdl1[:-1], out_ref[:-1]) >= 0.9999
     assert _cos(out_pdl0[:-1], out_ref[:-1]) >= 0.9999
+
+
+def test_nvfp4_decode_tc_default_on_sm121(monkeypatch) -> None:
+    from dataclasses import replace
+
+    from b12x.moe.fused_moe._tuning import TUNING, MoeDecodeQuery
+    from b12x.preparation import DeviceIdentity
+
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+
+    base_query = MoeDecodeQuery(
+        quant_mode="nvfp4",
+        quant_modes=("nvfp4",),
+        source_format="modelopt_nvfp4",
+        activation="silu",
+        io_dtype="bfloat16",
+        num_experts=256,
+        hidden_size=2048,
+        intermediate_size=512,
+        top_k=8,
+        num_tokens=6,
+        routed_rows=48,
+        route_num_experts=256,
+        route_logits_dtype=None,
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=False,
+        swiglu_limit=None,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        w13_layout="w13",
+        weight_layouts=("w13",),
+        w4a16_weight_layout=None,
+        w4a16_scale_format=None,
+        w4a16_block_size_m=None,
+        fast_math=True,
+        numerical_recipe="nvfp4",
+        controls=FrozenMapping({}),
+    )
+
+    # Eligible SM121 NVFP4 SiLU decode queries (M <= 32, routed_rows <= 256) default to nvfp4_decode_tc.
+    for m in (1, 6, 16, 32):
+        q = replace(base_query, num_tokens=m, routed_rows=m * 8)
+        cfg_gb10 = TUNING.default_config(q, gb10)
+        assert cfg_gb10.backend == "micro"
+        assert cfg_gb10.route_planner == "internal"
+        assert cfg_gb10.nvfp4_decode_tc is True
+        assert cfg_gb10.csf_inline_scales is False
+        assert cfg_gb10 in {c for _, c in TUNING.choices(q, gb10)}
+        TUNING.validate_config(q, cfg_gb10, gb10)
+        assert TUNING.lower(q, gb10, TUNING.config_payload(cfg_gb10)) == cfg_gb10
+
+        # SM120 default remains unchanged.
+        cfg_rtx = TUNING.default_config(q, rtx)
+        assert cfg_rtx.nvfp4_decode_tc is False
+
+    # CSF-capable checkpoints on SM121 keep expanded scales and also select nvfp4_decode_tc.
+    q_csf = replace(base_query, csf_inline_scales=True)
+    cfg_csf = TUNING.default_config(q_csf, gb10)
+    assert cfg_csf.nvfp4_decode_tc is True
+    assert cfg_csf.csf_inline_scales is False
+    assert cfg_csf in {c for _, c in TUNING.choices(q_csf, gb10)}
+    TUNING.validate_config(q_csf, cfg_csf, gb10)
+
+    # Prefill-sized M > 32 (even with routed_rows <= 256) stays on dynamic.
+    q_prefill = replace(base_query, num_tokens=40, top_k=2, routed_rows=80)
+    cfg_prefill = TUNING.default_config(q_prefill, gb10)
+    assert cfg_prefill.backend == "dynamic"
+    assert cfg_prefill.nvfp4_decode_tc is False
+
+    # Ineligible queries (deterministic_output, apply_router_weight_on_input, routed_rows > 256,
+    # dynamic_down_scale, dynamic_tile_mn, prequantized_input, or cutover=0) fall back cleanly.
+    from b12x.moe.fused_moe._tuning import _nvfp4_decode_tc_query_supported
+
+    assert (
+        _nvfp4_decode_tc_query_supported(
+            replace(base_query, prequantized_input=True), gb10
+        )
+        is False
+    )
+    for ineligible in (
+        replace(base_query, deterministic_output=True),
+        replace(base_query, apply_router_weight_on_input=True),
+        replace(base_query, num_tokens=64, routed_rows=512),
+        replace(base_query, controls=FrozenMapping({"dynamic_down_scale": True})),
+        replace(base_query, controls=FrozenMapping({"dynamic_tile_mn": (16, 128)})),
+    ):
+        cfg = TUNING.default_config(ineligible, gb10)
+        assert cfg.nvfp4_decode_tc is False
+        TUNING.validate_config(ineligible, cfg, gb10)
+
+    from b12x.moe.fused_moe import _impl as fused_moe_impl
+
+    monkeypatch.setattr(fused_moe_impl, "_MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE", {})
+    monkeypatch.setenv("B12X_MICRO_DYNAMIC_CUTOVER_PAIRS", "0")
+    cfg_cutover = TUNING.default_config(base_query, gb10)
+    assert cfg_cutover.backend == "dynamic"
+    assert cfg_cutover.nvfp4_decode_tc is False

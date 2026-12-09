@@ -585,7 +585,11 @@ def _nvfp4_decode_tc_query_supported(
 ) -> bool:
     if device is not None and device.compute_capability[0] < 12:
         return False
-    if query.quant_mode != "nvfp4" or query.prequantized_input:
+    if (
+        query.quant_mode != "nvfp4"
+        or query.prequantized_input
+        or query.controls.get("dynamic_down_scale", False)
+    ):
         return False
     from b12x.moe._shared.kernels.nvfp4_decode_tc import nvfp4_decode_tc_supported
 
@@ -1571,7 +1575,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=83,
+    candidate_contract_version=84,
     knobs=(
         Knob(
             name="backend",
