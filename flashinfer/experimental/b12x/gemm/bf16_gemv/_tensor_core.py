@@ -945,7 +945,6 @@ def tc_gemv_auto_dsmem(
         max_rows=max_rows,
         n_tiles=1,
         estimated_regs_per_thread=44 + 10 * max_m_tiles,
-        max_rows_for_split4=8,
         env_var="B12X_TC_GEMV_DSMEM_SPLIT",
     )
 

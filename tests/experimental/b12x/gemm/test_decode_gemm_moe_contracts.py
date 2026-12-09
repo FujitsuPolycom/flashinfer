@@ -331,7 +331,9 @@ def test_wo_a16_splitk_flags_live_in_caller_scratch_and_zero_per_launch(monkeypa
     assert zeroed[-1] == (splitk_flags, 5678)
 
 
-def test_all_tc_gemv_families_drop_process_global_flag_caches():
+def test_all_tc_gemv_families_drop_process_global_flag_caches(
+    monkeypatch: pytest.MonkeyPatch,
+):
     from b12x.gemm.bf16_gemv import _preparation as bf16_prep, _tensor_core as bf16_tc
     from b12x.gemm.bf16_gemv._tuning import GemvConfig, GemvQuery
     from b12x.gemm.blockscaled import _mxfp8_tc_gemv, _nvfp4_tc_gemv
@@ -346,7 +348,8 @@ def test_all_tc_gemv_families_drop_process_global_flag_caches():
     assert not hasattr(wo_tc, "_WOA_FLAGS_CACHE")
     assert not hasattr(wo_tc, "cached_wo_a16_tc_gemv_flags")
 
-    # bf16_gemv split-K declares scratch memory (not persistent memory).
+    # bf16_gemv global split-K declares scratch memory (not persistent memory).
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
     query = GemvQuery(
         source_dtype="bfloat16",
         weight_dtype="bfloat16",
