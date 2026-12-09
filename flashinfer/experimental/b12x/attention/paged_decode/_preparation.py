@@ -14,9 +14,11 @@ from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
+from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec
 from b12x._lib.utils.device import current_cuda_stream
+from b12x.attention._shared._relative_prep import make_dummy_part
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
 from ._kv_write import compile_paged_kv_write, kv_write_operands
@@ -905,14 +907,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         dummy_part = (
             None
             if query.caller_owned_placeholders
-            else (
-                torch.zeros(
-                    (1, query.num_q_heads, 1, query.head_dim_vo),
-                    dtype=torch.float32,
-                    device=dev,
-                ),
-                torch.zeros((1, query.num_q_heads, 1), dtype=torch.float32, device=dev),
-            )
+            else make_dummy_part(query.num_q_heads, query.head_dim_vo, dev)
         )
         descale_shape = (
             (1, query.num_kv_heads) if query.descale_layout == "head" else (1,)
@@ -925,10 +920,14 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             dummy_part=dummy_part,
             dummy_sinks=None
             if query.caller_owned_placeholders
-            else torch.zeros((query.num_q_heads,), dtype=torch.float32, device=dev),
+            else allocate_constant(
+                (query.num_q_heads,), dtype=torch.float32, device=dev
+            ).zero_(),
             dummy_descale=None
             if query.caller_owned_placeholders
-            else torch.ones(descale_shape, dtype=torch.float32, device=dev),
+            else allocate_constant(
+                descale_shape, dtype=torch.float32, device=dev
+            ).fill_(1.0),
         )
         return attach_programs(state, *programs.values())
 
