@@ -177,7 +177,16 @@ def _default_config(
 ) -> SparseMlaConfig:
     single_pass = _single_pass(query, device)
     split = None if single_pass else _split_config(query, 256)
-    compute_mode = "fp8" if query.compute_mode == "auto" else query.compute_mode
+    if query.compute_mode == "auto":
+        compute_mode = (
+            "bf16"
+            if query.cache_format == "deepseek_v41"
+            and device is not None
+            and device.compute_capability == (12, 0)
+            else "fp8"
+        )
+    else:
+        compute_mode = query.compute_mode
     return SparseMlaConfig(
         max_chunks_per_row=1 if split is None else split.num_chunks,
         split_chunk_size=1 if split is None else split.chunk_size,
