@@ -799,6 +799,7 @@ class Exl3MxFC1Kernel16W:
                         bmax * cutlass.Float32(1.0 / FLOAT8_E4M3_MAX)
                     )
                     inv_scale = ue8m0_to_output_scale(scale_byte)
+                    cute.arch.sync_warp()
                     k32_row_base = gate_smem + row_smem_off + (k32_local << Int32(7))
                     st_shared_v4_f32(
                         k32_row_base + ((sub_lane << Int32(2)) << Int32(2)),
