@@ -17,12 +17,13 @@ Two specialized engines cover the entire token-count spectrum at SM120 roofline:
      and ZERO epilogue barriers** (4-instruction ``shfl.bfly(4)`` register transpose directly into
      coalesced ``red.relaxed.gpu.global.add.v2.f32``)!
 
-2. **Prefill Engine (M = 64..2048, block_size = 64, 16 warps = 512 threads/CTA)**:
-   - ``Exl3W2A16PrefillFC1Kernel16W``: 8N x 2K (N128, K64, 3-stage FP16 A), bank-free
+2. **Prefill Engine (M = 33..4096+, block_size in {32, 64}, 16 warps = 512 threads/CTA)**:
+   - ``Exl3W2A16PrefillFC1Kernel16W``: 8N x 2K (N128, K64, 3-stage FP16 A), parameterized
+     ``tile_m in {32, 64}`` with compile-time ``compute_m`` branch pruning, bank-free
      ``ldmatrix.m8n8.x4``, writing **contiguous physical-row** ``intermediate_f16``.
-   - ``Exl3W2A16PrefillFC2Kernel16W``: 8N x 2K (N256, K64, 4-stage FP16 A), contiguous
-     physical-row reads, ``preload_all`` for ``compute_m <= 32``, bank-free K-reduce
-     + ``scatter_add_bf16x2``.
+   - ``Exl3W2A16PrefillFC2Kernel16W``: 8N x 2K (N256, K64, 4-stage FP16 A), parameterized
+     ``tile_m in {32, 64}``, contiguous physical-row reads, ``preload_all`` when
+     ``intermediate_k64_tiles <= stages_eff``, bank-free K-reduce + ``scatter_add_bf16x2``.
 """
 
 from __future__ import annotations
@@ -1297,18 +1298,32 @@ class Exl3W2A16DecodeFC2Kernel16W:
 
 
 # =============================================================================
-# 2. PREFILL ENGINE (M = 64..2048, block_size = 64, 16 Warps = 512 Threads/CTA)
+# 2. PREFILL ENGINE (block_size in {32, 64}, 16 Warps = 512 Threads/CTA)
 # =============================================================================
+
+EXL3_PREFILL_SUPPORTED_TILE_MS = (32, 64)
+
+
+def validate_exl3_prefill_tile_m(tile_m: int) -> int:
+    """Validate an EXL3 W2A16 prefill ``tile_m`` in ``{32, 64}``."""
+    if (
+        isinstance(tile_m, bool)
+        or not isinstance(tile_m, int)
+        or tile_m not in EXL3_PREFILL_SUPPORTED_TILE_MS
+    ):
+        raise ValueError(
+            f"tile_m must be one of {EXL3_PREFILL_SUPPORTED_TILE_MS}, got {tile_m!r}"
+        )
+    return tile_m
 
 
 class Exl3W2A16PrefillFC1Kernel16W:
     """16-warp (8N x 2K) Zero-B-SMEM, 64 KiB Direct-LUT Lossless W2A16 Prefill FC1.
 
-    Writes **contiguous physical-row** ``intermediate_f16 [m_tile*64 + abs_row, I]``
+    Writes **contiguous physical-row** ``intermediate_f16 [m_tile*tile_m + abs_row, I]``
     so FC2 streams sequential cachelines with zero scattered DRAM/L2 stalls.
     """
 
-    tile_m = 64
     tile_n = 128
     tile_k = 64
     num_warps = 16
@@ -1322,6 +1337,7 @@ class Exl3W2A16PrefillFC1Kernel16W:
         activation: str = SITU,
         stages: int = 3,
         fast_math: bool = True,
+        tile_m: int = 64,
     ):
         if trellis_bits != 2:
             raise ValueError(f"Exl3W2A16PrefillFC1Kernel16W requires bits=2, got {trellis_bits}")
@@ -1329,14 +1345,15 @@ class Exl3W2A16PrefillFC1Kernel16W:
             raise ValueError(f"stages must be 2 or 3, got {stages}")
         if activation not in ("silu", SITU):
             raise ValueError(f"unsupported activation {activation!r}")
+        self.tile_m = validate_exl3_prefill_tile_m(tile_m)
         self.top_k = int(top_k)
         self.trellis_bits = int(trellis_bits)
         self.is_situ = activation == SITU
         self.stages = int(stages)
         self.fast_math = bool(fast_math)
 
-        self.stage_bytes = self.tile_m * self.tile_k * 2  # 8,192 B
-        self.pipeline_bytes = self.stages * self.stage_bytes  # 24,576 B
+        self.stage_bytes = self.tile_m * self.tile_k * 2  # 4,096 or 8,192 B
+        self.pipeline_bytes = self.stages * self.stage_bytes
         self.epilogue_half_bytes = 32 * self.tile_n * 4  # 16,384 B
         self.epilogue_bytes = 2 * self.epilogue_half_bytes  # 32,768 B
         self.work_bytes = max(self.pipeline_bytes, self.epilogue_bytes)
@@ -1702,8 +1719,8 @@ class Exl3W2A16PrefillFC1Kernel16W:
             m_tile = task_slot // intermediate_tiles
             expert_idx = local_expert_id(block_expert_ids[m_tile], num_experts)
             if expert_idx >= Int32(0):
-                if tid < Int32(64):
-                    r = packed_route_indices[m_tile * Int32(64) + tid].to(Int32)
+                if tid < Int32(self.tile_m):
+                    r = packed_route_indices[m_tile * Int32(self.tile_m) + tid].to(Int32)
                     is_v = Int32(0)
                     tok = Int32(0)
                     if r >= Int32(0) and r < live_routes:
@@ -1714,10 +1731,11 @@ class Exl3W2A16PrefillFC1Kernel16W:
                     if (tid & Int32(31)) == Int32(0):
                         st_shared_i32(meta_smem + ((tid >> Int32(5)) << Int32(2)), wsum)
                 cute.arch.sync_threads()
-                valid_rows = (
-                    ld_shared_i32_relaxed(meta_smem)
-                    + ld_shared_i32_relaxed(meta_smem + Int32(4))
-                )
+                valid_rows = ld_shared_i32_relaxed(meta_smem)
+                if cutlass.const_expr(self.tile_m == 64):
+                    valid_rows = valid_rows + ld_shared_i32_relaxed(
+                        meta_smem + Int32(4)
+                    )
                 if valid_rows > Int32(0):
                     if valid_rows <= Int32(16):
                         self._run_task(
@@ -1733,20 +1751,21 @@ class Exl3W2A16PrefillFC1Kernel16W:
                             smem_base, tid, warp_idx, m_tile, expert_idx, output_tile,
                             valid_rows, input_k64_tiles, intermediate_tiles, packed_rot, 32,
                         )
-                    else:
+                    elif cutlass.const_expr(self.tile_m == 64):
                         self._run_task(
                             a_f16_u32, w13_u32, intermediate_u32, trellis_rotations,
                             trellis_rotations_u16, sign_patterns, sign_table,
                             smem_base, tid, warp_idx, m_tile, expert_idx, output_tile,
                             valid_rows, input_k64_tiles, intermediate_tiles, packed_rot, 64,
                         )
+                else:
+                    cute.arch.sync_threads()
             task_slot += Int32(gdimx)
 
 
 class Exl3W2A16PrefillFC2Kernel16W:
     """16-warp (8N x 2K) Contiguous-A, Zero-B-SMEM, 64 KiB Direct-LUT, N256 Lossless W2A16 Prefill FC2."""
 
-    tile_m = 64
     tile_n = 256
     tile_k = 64
     num_warps = 16
@@ -1758,17 +1777,19 @@ class Exl3W2A16PrefillFC2Kernel16W:
         top_k: int,
         trellis_bits: int = 2,
         stages: int = 4,
+        tile_m: int = 64,
     ):
         if trellis_bits != 2:
             raise ValueError(f"Exl3W2A16PrefillFC2Kernel16W requires bits=2, got {trellis_bits}")
         if stages not in (2, 3, 4):
             raise ValueError(f"stages must be 2, 3, or 4, got {stages}")
+        self.tile_m = validate_exl3_prefill_tile_m(tile_m)
         self.top_k = int(top_k)
         self.trellis_bits = int(trellis_bits)
         self.stages = int(stages)
 
-        self.stage_bytes = self.tile_m * self.tile_k * 2  # 8,192 B (for M=64)
-        self.pipeline_bytes = self.stages * self.stage_bytes  # 32,768 B
+        self.stage_bytes = self.tile_m * self.tile_k * 2  # 4,096 or 8,192 B
+        self.pipeline_bytes = self.stages * self.stage_bytes
         self.epilogue_bytes = 32 * self.tile_n * 4  # 32,768 B
         self.work_bytes = max(self.pipeline_bytes, self.epilogue_bytes)
 
@@ -1834,13 +1855,13 @@ class Exl3W2A16PrefillFC2Kernel16W:
         stage = k64_slice % Int32(stages_eff)
         stage_base = smem_base + stage * Int32(stage_bytes_eff)
         words_per_row = intermediate_k64_tiles * Int32(32)
-        physical_row_base = m_tile * Int32(self.tile_m)
+        physical_row_base = Int64(m_tile) * Int64(self.tile_m)
         if tid < Int32(int(compute_m) * 8):
             row = tid >> Int32(3)
             vec = tid & Int32(7)
             phys_vec = vec ^ (row & Int32(7))
             src_word = (
-                Int64(physical_row_base + row) * Int64(words_per_row)
+                (physical_row_base + Int64(row)) * Int64(words_per_row)
                 + Int64(k64_slice * Int32(32) + (vec << Int32(2)))
             )
             cp_async4_shared_global(
@@ -2130,8 +2151,8 @@ class Exl3W2A16PrefillFC2Kernel16W:
             m_tile = task_slot // output_n256_tiles
             expert_idx = local_expert_id(block_expert_ids[m_tile], num_experts)
             if expert_idx >= Int32(0):
-                if tid < Int32(64):
-                    r = packed_route_indices[m_tile * Int32(64) + tid].to(Int32)
+                if tid < Int32(self.tile_m):
+                    r = packed_route_indices[m_tile * Int32(self.tile_m) + tid].to(Int32)
                     is_v = Int32(0)
                     tok = Int32(0)
                     wt = Float32(0.0)
@@ -2145,10 +2166,11 @@ class Exl3W2A16PrefillFC2Kernel16W:
                     if (tid & Int32(31)) == Int32(0):
                         st_shared_i32(meta_smem + ((tid >> Int32(5)) << Int32(2)), wsum)
                 cute.arch.sync_threads()
-                valid_rows = (
-                    ld_shared_i32_relaxed(meta_smem)
-                    + ld_shared_i32_relaxed(meta_smem + Int32(4))
-                )
+                valid_rows = ld_shared_i32_relaxed(meta_smem)
+                if cutlass.const_expr(self.tile_m == 64):
+                    valid_rows = valid_rows + ld_shared_i32_relaxed(
+                        meta_smem + Int32(4)
+                    )
                 if valid_rows > Int32(0):
                     if valid_rows <= Int32(16):
                         self._run_task(
@@ -2162,19 +2184,23 @@ class Exl3W2A16PrefillFC2Kernel16W:
                             warp_idx, m_tile, expert_idx, output_tile, valid_rows,
                             intermediate_k64_tiles, output_n256_tiles, 32,
                         )
-                    else:
+                    elif cutlass.const_expr(self.tile_m == 64):
                         self._run_task(
                             intermediate_u32, w2_u32, scatter_output, smem_base, tid,
                             warp_idx, m_tile, expert_idx, output_tile, valid_rows,
                             intermediate_k64_tiles, output_n256_tiles, 64,
                         )
+                else:
+                    cute.arch.sync_threads()
             task_slot += Int32(gdimx)
 
 
 __all__ = [
+    "EXL3_PREFILL_SUPPORTED_TILE_MS",
     "Exl3ActHadF16Kernel",
     "Exl3W2A16DecodeFC1Kernel16W",
     "Exl3W2A16DecodeFC2Kernel16W",
     "Exl3W2A16PrefillFC1Kernel16W",
     "Exl3W2A16PrefillFC2Kernel16W",
+    "validate_exl3_prefill_tile_m",
 ]

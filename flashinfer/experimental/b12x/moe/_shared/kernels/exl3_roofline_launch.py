@@ -6,8 +6,9 @@ Shares a SINGLE canonical ``trellis_t256`` weight representation in VRAM across:
   - M=1..32 (packed):     Exl3InputBoundary(fp16) -> route_pack(bs=8)
                           -> Exl3W2A16DecodeFC1(16W, fused) -> Exl3W2A16DecodeFC2(16W, N512) -> Exl3OutputBoundary
   - M=33..512 (and >512 when prefill_mode=="w2a16"):
-                          Exl3InputBoundary(fp16) -> route_pack(bs=64)
-                          -> Exl3W2A16PrefillFC1(16W) -> Exl3W2A16PrefillFC2(16W) -> Exl3OutputBoundary
+                          Exl3InputBoundary(fp16) -> route_pack(bs in {32, 64})
+                          -> Exl3W2A16PrefillFC1(16W, tile_m) -> Exl3W2A16PrefillFC2(16W, tile_m)
+                          -> Exl3OutputBoundary
   - M>512 (when prefill_mode=="mxfp8"):
                           Exl3InputBoundary(mxfp8) -> route_pack(bs=64)
                           -> Exl3MxFC1(16W) -> Exl3MxFC2(16W) -> Exl3OutputBoundary
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import sys
 
 import cutlass
 import cutlass.cute as cute
@@ -39,11 +41,13 @@ from b12x.moe._shared.kernels.exl3_mxfp8_moe import (
     Exl3MxFC2Kernel16W,
 )
 from b12x.moe._shared.kernels.exl3_w2a16_moe import (
+    EXL3_PREFILL_SUPPORTED_TILE_MS,
     Exl3ActHadF16Kernel,
     Exl3W2A16DecodeFC1Kernel16W,
     Exl3W2A16DecodeFC2Kernel16W,
     Exl3W2A16PrefillFC1Kernel16W,
     Exl3W2A16PrefillFC2Kernel16W,
+    validate_exl3_prefill_tile_m,
 )
 from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
 from b12x.moe._shared.kernels.w4a16.route_pack import (
@@ -54,6 +58,7 @@ from b12x.moe._shared.kernels.w4a16.route_pack import (
 
 _DECODE_MAX_M = 32
 _MXFP8_PREFILL_MIN_M = 513
+_SM120_TILE_M32_MAX_AVG_ROUTES = 32
 
 
 def exl3_roofline_enabled() -> bool:
@@ -70,6 +75,58 @@ def exl3_roofline_prefill_mode() -> str:
             f"B12X_EXL3_PREFILL_MODE must be 'w2a16' or 'mxfp8', got {raw!r}"
         )
     return raw
+
+
+def _tile_m32_cutoff(
+    top_k: int,
+    num_experts: int,
+    compute_capability: tuple[int, int] = (12, 0),
+) -> int:
+    """Return the maximum token count that auto-dispatches ``tile_m=32``."""
+    if tuple(compute_capability) != (12, 0):
+        # Keep SM121 / non-SM120 targets conservatively on tile_m=64 so they
+        # incur zero extra compile/cubin cost without target-hardware A/B data.
+        return 0
+    k, experts = max(int(top_k), 1), max(int(num_experts), 1)
+    return (_SM120_TILE_M32_MAX_AVG_ROUTES * experts) // k
+
+
+def select_exl3_prefill_tile_m(
+    *,
+    total_rows: int,
+    top_k: int,
+    num_experts: int,
+    compute_capability: tuple[int, int] = (12, 0),
+    override: int | None = None,
+) -> int:
+    """Select the lossless W2A16 EXL3 prefill ``tile_m`` in ``{32, 64}``."""
+    if override is not None:
+        return validate_exl3_prefill_tile_m(override)
+    m = max(int(total_rows), 1)
+    return 32 if m <= _tile_m32_cutoff(top_k, num_experts, compute_capability) else 64
+
+
+def _reachable_tile_m_ranges(
+    capacity_tokens: int,
+    top_k: int,
+    num_experts: int,
+    prefill_mode: str,
+    compute_capability: tuple[int, int],
+    override: int | None,
+) -> tuple[tuple[int, int, int], ...]:
+    cap_m = max(int(capacity_tokens), 1)
+    if cap_m <= _DECODE_MAX_M:
+        return ()
+    lo = _DECODE_MAX_M + 1
+    hi = min(cap_m, _MXFP8_PREFILL_MIN_M - 1) if prefill_mode == "mxfp8" else cap_m
+    if override is not None:
+        return ((validate_exl3_prefill_tile_m(override), lo, hi),)
+    m32_max = _tile_m32_cutoff(top_k, num_experts, compute_capability)
+    bounds = (
+        (32, lo, min(hi, m32_max)),
+        (64, max(lo, m32_max + 1), hi),
+    )
+    return tuple((tm, s, e) for tm, s, e in bounds if e >= s)
 
 
 def exl3_roofline_eligible(
@@ -141,14 +198,23 @@ def exl3_roofline_scratch_geometry(
         dec_m * top_k, 8, E, topk=top_k, bucket_tokens=False
     )
     if cap_m > _DECODE_MAX_M:
-        _, max_slots_64, max_blks_64 = route_pack_capacity(
+        _, max_slots_64, _ = route_pack_capacity(
             cap_m * top_k, 64, E, topk=top_k, bucket_tokens=False
         )
+        # Smaller prefill block sizes produce <= max_slots_64 slots and >= route
+        # blocks; size block_expert_ids for min(EXL3_PREFILL_SUPPORTED_TILE_MS).
+        _, _, max_blks_pre = route_pack_capacity(
+            cap_m * top_k,
+            min(EXL3_PREFILL_SUPPORTED_TILE_MS),
+            E,
+            topk=top_k,
+            bucket_tokens=False,
+        )
     else:
-        max_slots_64, max_blks_64 = 0, 0
+        max_slots_64, max_blks_pre = 0, 0
 
     max_slots = max(int(max_slots_8), int(max_slots_64), 1)
-    max_blks = max(int(max_blks_8), int(max_blks_64), 1)
+    max_blks = max(int(max_blks_8), int(max_blks_pre), 1)
 
     # Decode intermediate_f16: [dec_m * top_k, I] fp16 -> dec_m * top_k * (I // 2) u32
     inter_words = dec_m * top_k * (I // 2)
@@ -190,14 +256,15 @@ class Exl3RooflineLaunches:
     c_dec_fc2_m1: object
     c_dec_fc1_fused: object
     c_dec_fc2_pk: object
-    rp_launches_8: tuple[tuple[int, W4A16RoutePackLaunches], ...]
-    c_pre_fc1: object | None = None
-    c_pre_fc2: object | None = None
-    rp_launches_64: tuple[tuple[int, W4A16RoutePackLaunches], ...] = ()
     c_in_mxfp8: object | None = None
     c_mx_fc1: object | None = None
     c_mx_fc2: object | None = None
     direct_lut: torch.Tensor | None = None
+    tile_m32_max_m: int = 0
+    c_pre_by_tile_m: tuple[tuple[int, tuple[object, object]], ...] = ()
+    rp_launches_by_block_size: tuple[
+        tuple[int, tuple[tuple[int, W4A16RoutePackLaunches], ...]], ...
+    ] = ()
 
     def carriers(self) -> tuple[object, ...]:
         items: list[object] = [
@@ -212,26 +279,31 @@ class Exl3RooflineLaunches:
             self.c_dec_fc1_fused,
             self.c_dec_fc2_pk,
         ]
-        for opt in (
-            self.c_pre_fc1,
-            self.c_pre_fc2,
-            self.c_in_mxfp8,
-            self.c_mx_fc1,
-            self.c_mx_fc2,
-        ):
+        for _, (fc1, fc2) in self.c_pre_by_tile_m:
+            items.extend((fc1, fc2))
+        for opt in (self.c_in_mxfp8, self.c_mx_fc1, self.c_mx_fc2):
             if opt is not None:
                 items.append(opt)
-        for _, rpl in self.rp_launches_8:
-            items.extend(rpl.carriers())
-        for _, rpl in self.rp_launches_64:
-            items.extend(rpl.carriers())
+        for _, table in self.rp_launches_by_block_size:
+            for _, rpl in table:
+                items.extend(rpl.carriers())
         return tuple(items)
 
+    def select_prefill_kernels(self, tile_m: int) -> tuple[object, object]:
+        for tm, pair in self.c_pre_by_tile_m:
+            if tm == tile_m:
+                return pair
+        raise RuntimeError(
+            f"EXL3 roofline W2A16 prefill kernels missing for tile_m={tile_m}"
+        )
+
     def select_route_pack(self, tokens: int, block_size: int) -> W4A16RoutePackLaunches:
-        table = self.rp_launches_8 if block_size == 8 else self.rp_launches_64
-        for cap, rpl in table:
-            if tokens <= cap:
-                return rpl
+        for bs, entries in self.rp_launches_by_block_size:
+            if bs == block_size:
+                for cap, rpl in entries:
+                    if tokens <= cap:
+                        return rpl
+                break
         raise RuntimeError(
             f"EXL3 roofline route-pack capacity missing for tokens={tokens}, block_size={block_size}"
         )
@@ -280,14 +352,22 @@ def compile_exl3_roofline_launches(
     trellis_bits: int,
     prefill_mode: str,
     device: torch.device,
+    prefill_tile_m: int | None = None,
 ) -> Exl3RooflineLaunches:
     """Precompile every CuTeDSL and Triton kernel reachable for this capacity."""
     if device.type != "cuda":
         raise RuntimeError("EXL3 roofline launch planning requires a CUDA device")
-    if torch.cuda.get_device_capability(device)[0] != 12:
-        raise RuntimeError("EXL3 roofline launch planning requires an SM12x Blackwell device")
+    compute_capability = tuple(int(x) for x in torch.cuda.get_device_capability(device))
+    if compute_capability[0] != 12:
+        raise RuntimeError(
+            "EXL3 roofline launch planning requires an SM12x Blackwell device"
+        )
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("EXL3 roofline launch planning cannot run during capture")
+
+    resolved_tile_m = (
+        None if prefill_tile_m is None else validate_exl3_prefill_tile_m(prefill_tile_m)
+    )
 
     cap_m = max(int(capacity_tokens), 1)
     H = int(hidden_size)
@@ -457,105 +537,90 @@ def compile_exl3_roofline_launches(
         )
 
         dec_cap = min(cap_m, _DECODE_MAX_M)
-        rp8_buckets = sorted({t for t in (4, 8, 16, 32) if t < dec_cap} | {dec_cap})
-        rp_launches_8 = tuple(
-            (
-                t,
-                compile_w4a16_route_pack_launches(
-                    tokens=t,
-                    topk=K,
-                    block_size=8,
-                    num_experts=E,
-                    ordinal=ordinal,
-                    bucket_tokens=False,
-                ),
-            )
-            for t in rp8_buckets
-        )
+        rp_buckets_by_bs: dict[int, list[int]] = {
+            8: sorted({t for t in (4, 8, 16, 32) if t < dec_cap} | {dec_cap})
+        }
 
-        c_pre_fc1 = None
-        c_pre_fc2 = None
-        rp_launches_64: tuple[tuple[int, W4A16RoutePackLaunches], ...] = ()
+        c_pre_map: dict[int, tuple[object, object]] = {}
         c_in_mxfp8 = None
         c_mx_fc1 = None
         c_mx_fc2 = None
 
         if cap_m > _DECODE_MAX_M:
-            pre_fc1 = Exl3W2A16PrefillFC1Kernel16W(top_k=K, trellis_bits=bits, stages=3)
-            pre_fc2 = Exl3W2A16PrefillFC2Kernel16W(top_k=K, trellis_bits=bits, stages=4)
-            c_pre_fc1 = b12x_compile(
-                pre_fc1,
-                _fake(cutlass.Uint32, (sym_a,)),
-                _fake(cutlass.Uint32, (w13_u32_numel,)),
-                _fake(cutlass.Uint32, (sym_int,)),
-                _fake(cutlass.Int32, (sym_r,)),
-                _fake(cutlass.Int32, (sym_b,)),
-                _fake(cutlass.Int32, (1,)),
-                _fake(cutlass.Uint8, (lut_numel,)),
-                _fake(cutlass.Float16, (sym_rot,)),
-                _fake(cutlass.Uint16, (sym_rot,)),
-                _fake(cutlass.Uint8, (E,)),
-                _fake(cutlass.Float16, (sign_table_numel,)),
-                1,
-                H // 64,
-                I // 128,
-                0,
-                sms,
-                st,
-                compile_spec=KernelCompileSpec.from_fields(
-                    "exl3.w2a16_pre16w_fc1_v3",
-                    5,
-                    ("H", H),
-                    ("I", I),
-                    ("E", E),
-                    ("topk", K),
-                    ("bits", bits),
-                ),
+            use_mxfp8 = cap_m >= _MXFP8_PREFILL_MIN_M and prefill_mode == "mxfp8"
+            reachable_ranges = _reachable_tile_m_ranges(
+                cap_m, K, E, prefill_mode, compute_capability, resolved_tile_m
             )
-            c_pre_fc2 = b12x_compile(
-                pre_fc2,
-                _fake(cutlass.Uint32, (sym_int,)),
-                _fake(cutlass.Uint32, (w2_u32_numel,)),
-                _fake(cutlass.BFloat16, (sym_m, H)),
-                _fake(cutlass.Int32, (sym_r,)),
-                _fake(cutlass.Int32, (sym_b,)),
-                _fake(cutlass.Int32, (1,)),
-                _fake(cutlass.Float32, (sym_rw,)),
-                _fake(cutlass.Uint8, (lut_numel,)),
-                1,
-                I // 64,
-                H // 256,
-                sms,
-                st,
-                compile_spec=KernelCompileSpec.from_fields(
-                    "exl3.w2a16_pre16w_fc2_v3",
-                    3,
-                    ("H", H),
-                    ("I", I),
-                    ("E", E),
-                    ("topk", K),
-                    ("bits", bits),
-                ),
-            )
-            rp64_buckets = sorted(
-                {t for t in (64, 256, 512, 1024) if t < cap_m} | {cap_m}
-            )
-            rp_launches_64 = tuple(
-                (
-                    t,
-                    compile_w4a16_route_pack_launches(
-                        tokens=t,
-                        topk=K,
-                        block_size=64,
-                        num_experts=E,
-                        ordinal=ordinal,
-                        bucket_tokens=False,
+            rp_block_ranges: dict[int, tuple[int, int]] = {
+                tm: (tm_min_m, tm_max_m) for tm, tm_min_m, tm_max_m in reachable_ranges
+            }
+            for tm, _, _ in reachable_ranges:
+                pre_fc1 = Exl3W2A16PrefillFC1Kernel16W(
+                    top_k=K, trellis_bits=bits, stages=3, tile_m=tm
+                )
+                pre_fc2 = Exl3W2A16PrefillFC2Kernel16W(
+                    top_k=K, trellis_bits=bits, stages=4, tile_m=tm
+                )
+                compiled_fc1 = b12x_compile(
+                    pre_fc1,
+                    _fake(cutlass.Uint32, (sym_a,)),
+                    _fake(cutlass.Uint32, (w13_u32_numel,)),
+                    _fake(cutlass.Uint32, (sym_int,)),
+                    _fake(cutlass.Int32, (sym_r,)),
+                    _fake(cutlass.Int32, (sym_b,)),
+                    _fake(cutlass.Int32, (1,)),
+                    _fake(cutlass.Uint8, (lut_numel,)),
+                    _fake(cutlass.Float16, (sym_rot,)),
+                    _fake(cutlass.Uint16, (sym_rot,)),
+                    _fake(cutlass.Uint8, (E,)),
+                    _fake(cutlass.Float16, (sign_table_numel,)),
+                    1,
+                    H // 64,
+                    I // 128,
+                    0,
+                    sms,
+                    st,
+                    compile_spec=KernelCompileSpec.from_fields(
+                        "exl3.w2a16_pre16w_fc1_v3",
+                        6,
+                        ("H", H),
+                        ("I", I),
+                        ("E", E),
+                        ("topk", K),
+                        ("bits", bits),
+                        ("tile_m", tm),
                     ),
                 )
-                for t in rp64_buckets
-            )
+                compiled_fc2 = b12x_compile(
+                    pre_fc2,
+                    _fake(cutlass.Uint32, (sym_int,)),
+                    _fake(cutlass.Uint32, (w2_u32_numel,)),
+                    _fake(cutlass.BFloat16, (sym_m, H)),
+                    _fake(cutlass.Int32, (sym_r,)),
+                    _fake(cutlass.Int32, (sym_b,)),
+                    _fake(cutlass.Int32, (1,)),
+                    _fake(cutlass.Float32, (sym_rw,)),
+                    _fake(cutlass.Uint8, (lut_numel,)),
+                    1,
+                    I // 64,
+                    H // 256,
+                    sms,
+                    st,
+                    compile_spec=KernelCompileSpec.from_fields(
+                        "exl3.w2a16_pre16w_fc2_v3",
+                        4,
+                        ("H", H),
+                        ("I", I),
+                        ("E", E),
+                        ("topk", K),
+                        ("bits", bits),
+                        ("tile_m", tm),
+                    ),
+                )
+                c_pre_map[tm] = (compiled_fc1, compiled_fc2)
 
-            if cap_m >= _MXFP8_PREFILL_MIN_M and prefill_mode == "mxfp8":
+            if use_mxfp8:
+                rp_block_ranges[64] = (rp_block_ranges.get(64, (_MXFP8_PREFILL_MIN_M,))[0], cap_m)
                 in_mxfp8 = Exl3InputBoundaryKernel(hidden_size=H, mode="mxfp8")
                 mx_fc1 = Exl3MxFC1Kernel16W(top_k=K, trellis_bits=bits, stages=3)
                 mx_fc2 = Exl3MxFC2Kernel16W(
@@ -631,6 +696,39 @@ def compile_exl3_roofline_launches(
                     ),
                 )
 
+            for blk_sz, (blk_min, blk_cap) in rp_block_ranges.items():
+                rp_buckets_by_bs[blk_sz] = sorted(
+                    {t for t in (64, 256, 512, 1024) if blk_min <= t < blk_cap}
+                    | {blk_cap}
+                )
+
+        rp_launches_by_block_size = tuple(
+            (
+                blk_sz,
+                tuple(
+                    (
+                        t,
+                        compile_w4a16_route_pack_launches(
+                            tokens=t,
+                            topk=K,
+                            block_size=blk_sz,
+                            num_experts=E,
+                            ordinal=ordinal,
+                            bucket_tokens=False,
+                        ),
+                    )
+                    for t in rp_buckets_by_bs[blk_sz]
+                ),
+            )
+            for blk_sz in sorted(rp_buckets_by_bs)
+        )
+
+    tile_m32_max_m = (
+        sys.maxsize if resolved_tile_m == 32
+        else 0 if resolved_tile_m == 64
+        else _tile_m32_cutoff(K, E, compute_capability)
+    )
+
     return Exl3RooflineLaunches(
         capacity_tokens=cap_m,
         hidden_size=H,
@@ -650,16 +748,15 @@ def compile_exl3_roofline_launches(
         c_dec_fc2_m1=c_dec_fc2_m1,
         c_dec_fc1_fused=c_dec_fc1_fused,
         c_dec_fc2_pk=c_dec_fc2_pk,
-        rp_launches_8=rp_launches_8,
-        c_pre_fc1=c_pre_fc1,
-        c_pre_fc2=c_pre_fc2,
-        rp_launches_64=rp_launches_64,
         c_in_mxfp8=c_in_mxfp8,
         c_mx_fc1=c_mx_fc1,
         c_mx_fc2=c_mx_fc2,
         direct_lut=lut_e4m3_direct_table(device)
         if torch.cuda.is_initialized()
         else None,
+        tile_m32_max_m=tile_m32_max_m,
+        c_pre_by_tile_m=tuple(sorted(c_pre_map.items())),
+        rp_launches_by_block_size=rp_launches_by_block_size,
     )
 
 
@@ -828,12 +925,26 @@ def run_exl3_roofline_moe(
         return output[:m]
 
     # Prefill (M > 32): W2A8-MXFP8 for M >= 513 when prefill_mode == "mxfp8",
-    # lossless W2A16 Prefill16W otherwise.
-    rpl = launches.select_route_pack(m, 64)
+    # lossless W2A16 Prefill16W (tile_m in {32, 64}) otherwise.
+    is_mxfp8 = m >= _MXFP8_PREFILL_MIN_M and launches.prefill_mode == "mxfp8"
+    tile_m = 32 if (not is_mxfp8 and m <= launches.tile_m32_max_m) else 64
+    rpl = launches.select_route_pack(m, tile_m)
     pri = buffers.packed_route_indices[: rpl.max_packed_routes]
     bei = buffers.block_expert_ids[: rpl.max_route_blocks]
-
-    if m >= _MXFP8_PREFILL_MIN_M and launches.prefill_mode == "mxfp8":
+    pack_topk_routes_by_expert(
+        topk_ids,
+        tile_m,
+        E,
+        expert_map=route_expert_map,
+        packed_route_indices=pri,
+        block_expert_ids=bei,
+        packed_route_count=buffers.packed_route_count,
+        expert_offsets=buffers.expert_offsets,
+        expert_counts=buffers.expert_counts,
+        launches=rpl,
+    )
+    y_rot.zero_()
+    if is_mxfp8:
         assert launches.c_in_mxfp8 is not None
         assert launches.c_mx_fc1 is not None
         assert launches.c_mx_fc2 is not None
@@ -842,19 +953,6 @@ def run_exl3_roofline_moe(
         asc = buffers.a_scales[:m]
         asc_u32 = asc.view(torch.uint32).reshape(-1)
         launches.c_in_mxfp8(a, buffers.gate_suh, pa_u32, asc, m, stream)
-        pack_topk_routes_by_expert(
-            topk_ids,
-            64,
-            E,
-            expert_map=route_expert_map,
-            packed_route_indices=pri,
-            block_expert_ids=bei,
-            packed_route_count=buffers.packed_route_count,
-            expert_offsets=buffers.expert_offsets,
-            expert_counts=buffers.expert_counts,
-            launches=rpl,
-        )
-        y_rot.zero_()
         launches.c_mx_fc1(
             pa_u32,
             asc_u32,
@@ -892,60 +990,44 @@ def run_exl3_roofline_moe(
             sms,
             stream,
         )
-        out_kernel(y_rot, buffers.down_svh, out_arg, m, stream)
-        return output[:m]
-
-    assert launches.c_pre_fc1 is not None
-    assert launches.c_pre_fc2 is not None
-    a_u32 = buffers.x_rot_f16[:m].view(torch.uint32).reshape(-1)
-    launches.c_in_fp16(a, buffers.gate_suh, a_u32, buffers.a_scales[:m], m, stream)
-    pack_topk_routes_by_expert(
-        topk_ids,
-        64,
-        E,
-        expert_map=route_expert_map,
-        packed_route_indices=pri,
-        block_expert_ids=bei,
-        packed_route_count=buffers.packed_route_count,
-        expert_offsets=buffers.expert_offsets,
-        expert_counts=buffers.expert_counts,
-        launches=rpl,
-    )
-    y_rot.zero_()
-    launches.c_pre_fc1(
-        a_u32,
-        buffers.w13_u32,
-        buffers.intermediate_u32,
-        pri,
-        bei,
-        buffers.packed_route_count,
-        buffers.direct_lut,
-        buffers.rot_f16,
-        buffers.rot_u16,
-        buffers.sign_patterns,
-        buffers.sign_table,
-        live_routes,
-        H // 64,
-        I // 128,
-        buffers.packed_rot,
-        sms,
-        stream,
-    )
-    launches.c_pre_fc2(
-        buffers.intermediate_u32,
-        buffers.w2_u32,
-        y_rot,
-        pri,
-        bei,
-        buffers.packed_route_count,
-        flat_wts,
-        buffers.direct_lut,
-        live_routes,
-        I // 64,
-        H // 256,
-        sms,
-        stream,
-    )
+    else:
+        c_pre_fc1, c_pre_fc2 = launches.select_prefill_kernels(tile_m)
+        a_u32 = buffers.x_rot_f16[:m].view(torch.uint32).reshape(-1)
+        launches.c_in_fp16(a, buffers.gate_suh, a_u32, buffers.a_scales[:m], m, stream)
+        c_pre_fc1(
+            a_u32,
+            buffers.w13_u32,
+            buffers.intermediate_u32,
+            pri,
+            bei,
+            buffers.packed_route_count,
+            buffers.direct_lut,
+            buffers.rot_f16,
+            buffers.rot_u16,
+            buffers.sign_patterns,
+            buffers.sign_table,
+            live_routes,
+            H // 64,
+            I // 128,
+            buffers.packed_rot,
+            sms,
+            stream,
+        )
+        c_pre_fc2(
+            buffers.intermediate_u32,
+            buffers.w2_u32,
+            y_rot,
+            pri,
+            bei,
+            buffers.packed_route_count,
+            flat_wts,
+            buffers.direct_lut,
+            live_routes,
+            I // 64,
+            H // 256,
+            sms,
+            stream,
+        )
     out_kernel(y_rot, buffers.down_svh, out_arg, m, stream)
     return output[:m]
 
@@ -960,4 +1042,5 @@ __all__ = [
     "exl3_roofline_scratch_geometry",
     "lut_e4m3_direct_table",
     "run_exl3_roofline_moe",
+    "select_exl3_prefill_tile_m",
 ]
