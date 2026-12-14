@@ -2,6 +2,7 @@
 
 - ``mxfp8``: BF16/FP16 rows -> dense-GEMM MXFP8 layout (one-shot CuTe kernel).
 - ``mla_norm_mxfp8``: split query/KV RMS normalization and BF16-seam MXFP8 rows.
+- ``fused_norm_quant``: single-pass 2D RMSNorm / residual / mHC + MXFP8 rows.
 - ``nvfp4``: BF16 -> packed NVFP4 + e4m3 MMA-layout scales (TMA tile kernel;
   revived by the CUTLASS DSL 4.6 migration).
 """
@@ -11,7 +12,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-_OP_MODULES = ("mxfp8", "mla_norm_mxfp8", "nvfp4")
+_OP_MODULES = ("mxfp8", "mla_norm_mxfp8", "nvfp4", "fused_norm_quant")
 _LAZY_HELPERS: dict[str, tuple[str, str]] = {
     "swizzle_block_scale": (".._lib.intrinsics.reference", "swizzle_block_scale"),
     "block_codec": (".._lib.quant.block_codec", "block_codec"),
