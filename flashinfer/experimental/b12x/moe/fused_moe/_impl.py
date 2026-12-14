@@ -897,6 +897,7 @@ class TPMoEScratchCaps:
     skip_zero_scatter: bool = False
     exl3_roofline: bool | None = None
     exl3_prefill_mode: str | None = None
+    exl3_prefill_tile_m: int | None = None
     # TrellisMX: the largest m the small-M arm serves for this variant (0: the
     # grouped arm serves every m). Its buffers are part of the arena when it
     # does, bind carves them out of the caller's buffer, and the binding carries
@@ -1028,6 +1029,15 @@ class TPMoEScratchCaps:
                     f"exl3_prefill_mode must be 'w2a16' or 'mxfp8', got {mode!r}"
                 )
             object.__setattr__(self, "exl3_prefill_mode", mode)
+        if not self.exl3_roofline or self.exl3_prefill_tile_m is None:
+            object.__setattr__(self, "exl3_prefill_tile_m", None)
+        else:
+            tile_m = self.exl3_prefill_tile_m
+            if isinstance(tile_m, bool) or not isinstance(tile_m, int) or tile_m not in (32, 64):
+                raise ValueError(
+                    f"exl3_prefill_tile_m must be None or one of (32, 64), got {tile_m!r}"
+                )
+            object.__setattr__(self, "exl3_prefill_tile_m", tile_m)
         object.__setattr__(self, "frozen", bool(self.frozen))
 
     @property
@@ -5524,7 +5534,6 @@ def _plan_core_workspace(
                     trellis_tile_config=trellis_tile_config,
                     trellis_codebook=trellis_codebook,
                     intermediate_hadamard=True,
-                    route_block_size_m=64 if token_capacity > 32 else 8,
                     tensor_specs=tensor_specs,
                 )
         routed_capacity = max(int(routed_rows), 1)
@@ -11846,6 +11855,7 @@ def _plan_exl3_roofline_launches(
         top_k=core_plan.num_topk,
         trellis_bits=core_plan.trellis_bits,
         prefill_mode=core_plan.exl3_prefill_mode,
+        prefill_tile_m=caps.exl3_prefill_tile_m,
         device=core_plan.device,
     )
 
@@ -12023,7 +12033,6 @@ def _bind_exl3_roofline_from_views(
         decode_config=scratch_plan.caps.decode_config,
         routed_rows_capacity=core_plan.routed_rows,
         layer_idx=layer_idx,
-        route_block_size_m=core_plan.route_block_size_m,
         route_expert_map=route_expert_map,
         exl3_roofline_launches=launches,
         exl3_roofline_buffers=buffers,
