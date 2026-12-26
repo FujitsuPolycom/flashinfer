@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-"""100% Pure-CuTeDSL SM120 PTX/DSL Ops for BVT v3.3 PAIR8K (E4M3xE4M3 8 KiB Pair-LUT).
+"""100% Pure-CuTeDSL SM120 PTX/DSL Ops for BVT v3.3 PAIR8K (E4M3xE4M3 Pair-LUT).
 
-Single-plane circular tail-biting trellis rates {1=R200, 3=R250, 5=R300, 6=R350, 7=R400} with
-bit-identical superblock byte sizes (512, 640, 768, 896, 1024 B/SB) to BVT v3.2.
+Single-plane circular tail-biting trellis rates {0=R150, 1=R200, 3=R250, 5=R300, 6=R350, 7=R400}
+(384, 512, 640, 768, 896, 1024 B/SB) with variable/per-rate SMEM LUTs (16..16384 entries).
 ZERO .cu / .so / nvcc / ctypes dependencies!
 """
 
@@ -520,7 +520,7 @@ def bvt33_load_raw_const(
     l2_policy: Uint64,
     use_noalloc: cutlass.Constexpr[bool] = True,
 ):
-    """Issue raw superblock weight loads for one (N16, K128) tile across PAIR8K rates {1,3,5,6,7}."""
+    """Issue raw superblock weight loads for one (N16, K128) tile across PAIR8K rates {0,1,3,5,6,7}."""
     r = int(rate)
     l64 = Int64(lane)
     if cutlass.const_expr(use_noalloc):
@@ -682,7 +682,7 @@ def _p8k_extract_one_row(
     ks: cutlass.Constexpr[int],
     rate: cutlass.Constexpr[int],
 ):
-    """Return (w_lo, w_step3) for one row's 4 steps in chunk ks (bit-exact circular across all 5 rates)."""
+    """Return (w_lo, w_step3) for one row's 4 steps in chunk ks (bit-exact circular across all 6 rates)."""
     r_i = int(rate)
     k_i = int(ks)
     if cutlass.const_expr(r_i == RATE_150):
@@ -841,15 +841,16 @@ def _p8k_xor_sign_generic(
         s0 = (w >> Uint32(b0 - 7)) & Uint32(0x80)
     else:
         s0 = (w << Uint32(7 - b0)) & Uint32(0x80)
+    if cutlass.const_expr(int(n_sign_bits) == 1):
+        # 1-bit pair_msb sign flips BOTH elements in the E4M3x2 pair (0x8080), matching b33_xor_sign13.
+        return p ^ (s0 | (s0 << Uint32(8)))
     out = p ^ s0
-    if cutlass.const_expr(int(n_sign_bits) >= 2):
-        b1 = b0 + 1
-        if cutlass.const_expr(b1 <= 15):
-            s1 = (w << Uint32(15 - b1)) & Uint32(0x8000)
-        else:
-            s1 = (w >> Uint32(b1 - 15)) & Uint32(0x8000)
-        out = out ^ s1
-    return out
+    b1 = b0 + 1
+    if cutlass.const_expr(b1 <= 15):
+        s1 = (w << Uint32(15 - b1)) & Uint32(0x8000)
+    else:
+        s1 = (w >> Uint32(b1 - 15)) & Uint32(0x8000)
+    return out ^ s1
 
 
 @cute.jit
@@ -974,7 +975,7 @@ def b3_act_gate(
     activation: cutlass.Constexpr[str],
     clamp_scale: cutlass.Constexpr[float],
 ) -> Float32:
-    """Apply gate nonlinearity (silu or gated-relu2) with optional upper clamp before activation."""
+    """Apply gate nonlinearity (silu or gated_relu2) with optional upper clamp before activation."""
     lim = float(clamp_scale)
     if cutlass.const_expr(str(activation) == "silu"):
         if cutlass.const_expr(lim <= 0.0):
@@ -984,7 +985,7 @@ def b3_act_gate(
         hi = Float32(lim)
         gc = g if g < hi else hi
         return b3_silu_uncapped(gc)
-    # relu2: max(0, min(g, lim))^2
+    # gated_relu2: max(0, min(g, lim))^2
     gc = g
     if cutlass.const_expr(lim > 0.0):
         hi = Float32(lim)
@@ -1003,8 +1004,8 @@ def b3_act_gated(
 ) -> Float32:
     """Fused gated activation (2 * inter W1): gate_fn(g, clamp_scale) * up_fn(u, clamp_scale).
 
-    Note: ``activation="relu2"`` evaluates gated ``relu2(g) * up_clamp(u)``; ungated MLP
-    architectures without an up-projection require a separate single-projection W1 path.
+    Note: ``activation="gated_relu2"`` evaluates gated ``relu2(g) * up_clamp(u)``; ungated
+    ``"relu2"`` / ``"clamped_relu2"`` architectures require a single-projection W1 path.
     """
     lim = float(clamp_scale)
     if cutlass.const_expr(str(activation) == "silu" and lim == 10.0):
@@ -1012,6 +1013,31 @@ def b3_act_gated(
     if cutlass.const_expr(str(activation) == "silu" and lim <= 0.0):
         return b3_swiglu_uncapped(g, u)
     return b3_act_gate(g, activation, clamp_scale) * b3_act_up(u, clamp_scale)
+
+
+@cute.jit
+def bvt33_load_codebook_smem_v4_n(
+    s_pair: Uint32,
+    lut_ptr: cute.Pointer,
+    lut_row: Int32,
+    tid: Int32,
+    n_threads: cutlass.Constexpr[int],
+    lut_entries: cutlass.Constexpr[int],
+):
+    """Load one codebook LUT row (`lut_entries * 2` B, 16..16384 entries) into 16B-aligned SMEM via v4."""
+    n_v4 = int(lut_entries) // 8
+    row_bytes = int(lut_entries) * 2
+    lut_i64 = Int64(lut_ptr.toint()) + Int64(lut_row) * Int64(row_bytes)
+    n_iters = (n_v4 + int(n_threads) - 1) // int(n_threads)
+    for ii in cutlass.range_constexpr(n_iters):
+        idx = tid + Int32(ii * int(n_threads))
+        if cutlass.const_expr(n_v4 % int(n_threads) == 0):
+            v0, v1, v2, v3 = b33_ld_nc_v4_u32(lut_i64 + Int64(idx) * Int64(16))
+            b33_st_shared_v4_u32(s_pair + Uint32(idx << Int32(4)), v0, v1, v2, v3)
+        else:
+            if idx < Int32(n_v4):
+                v0, v1, v2, v3 = b33_ld_nc_v4_u32(lut_i64 + Int64(idx) * Int64(16))
+                b33_st_shared_v4_u32(s_pair + Uint32(idx << Int32(4)), v0, v1, v2, v3)
 
 
 __all__ = [
@@ -1048,6 +1074,7 @@ __all__ = [
     "bvt33_dot_h2x4_pair8k",
     "bvt33_extract_ks_half_pair8k_const",
     "bvt33_extract_ks_pair8k_const",
+    "bvt33_load_codebook_smem_v4_n",
     "bvt33_load_raw_const",
     "bvt33_load_raw_half_const",
     "bvt33_unpack_qmma_pair8k",

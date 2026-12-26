@@ -1543,13 +1543,13 @@ def _check_activation(
             lim is not None and math.isfinite(float(lim)) and float(lim) >= 0.0
         )
         _require(
-            activation.nonlinearity in ("silu", "relu2")
+            activation.nonlinearity in ("silu", "gated_relu2")
             and valid_limit
             and not activation.swiglu_clamp_after_silu
             and activation.swiglu_alpha in (None, 1.0)
             and activation.swiglu_beta in (None, 0.0)
             and activation.io_dtype == torch.bfloat16,
-            "a bvt_pair_e4m3_v1 P8 runtime serves BF16 silu/relu2 plans with finite "
+            "a bvt_pair_e4m3_v1 P8 runtime serves BF16 silu/gated_relu2 plans with finite "
             f"swiglu_limit >= 0.0; the bundle declares {activation}",
         )
         return
@@ -1637,7 +1637,7 @@ def attach_trellismx_p8_runtime(
     rt_activation = str(getattr(runtime, "activation", "silu"))
     if is_general_bvt:
         _require(
-            rt_activation in ("silu", "relu2")
+            rt_activation in ("silu", "gated_relu2")
             and rt_activation == experts.plan.activation.nonlinearity,
             f"the P8 runtime's activation={rt_activation!r} does not match the "
             f"bundle's {experts.plan.activation.nonlinearity!r}",
@@ -1651,9 +1651,10 @@ def attach_trellismx_p8_runtime(
         )
     else:
         _require(
-            rt_swiglu_limit in (0.0, _SWIGLU_LIMIT),
-            "the P8 runtime must clamp SwiGLU at 10.0 (silu-cap10) or 0.0 (unclamped); "
-            f"got {_attribute(runtime, 'swiglu_limit')}",
+            rt_swiglu_limit in (0.0, _SWIGLU_LIMIT)
+            and rt_swiglu_limit == float(experts.plan.activation.swiglu_limit),
+            "the P8 runtime must match the bundle's SwiGLU clamp (10.0 silu-cap10 or 0.0 unclamped); "
+            f"got runtime={_attribute(runtime, 'swiglu_limit')}, bundle={experts.plan.activation.swiglu_limit}",
         )
     contract = TrellisMxP8Contract(
         device=device,
@@ -1666,6 +1667,20 @@ def attach_trellismx_p8_runtime(
         activation=rt_activation,
         swiglu_limit=rt_swiglu_limit,
         alphabet=runtime_alphabet,
+        codec_contract=str(getattr(runtime, "codec_contract", "")),
+        lut_entries=int(getattr(runtime, "lut_entries", 0)),
+        num_luts=int(getattr(runtime, "num_luts", 0)),
+        sign_xor_mode=str(getattr(runtime, "sign_xor_mode", "")),
+        lut_sha256=str(
+            getattr(
+                runtime,
+                "codebook_lut_sha256",
+                getattr(runtime, "pair8k_lut_sha256", ""),
+            )
+        ),
+        apply_h128_in=bool(getattr(runtime, "apply_h128_in", True)),
+        apply_h128_mid=bool(getattr(runtime, "apply_h128_mid", True)),
+        w2_output_h512_fused=bool(getattr(runtime, "w2_output_h512_fused", False)),
     )
     _require(
         getattr(record, "trellis_alphabet", "e4m3") == runtime_alphabet,

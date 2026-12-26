@@ -6,7 +6,7 @@ Implements:
   - Bvt33WsFc1M128SiluKernel (12 warps = 4P + 8C, adaptive M64/M128, 41.0 KiB SMEM, 0 spills)
   - Bvt33WsFc2M128Kernel     (6 warps = 2P + 4C / 4P + 2C, 2 CTAs/SM, 33.0 KiB SMEM, 0 spills)
 
-100% single-plane E4M3xE4M3 across all 5 rates {1=R200, 3=R250, 5=R300, 6=R350, 7=R400}:
+100% single-plane E4M3xE4M3 across all 6 rates {0=R150, 1=R200, 3=R250, 5=R300, 6=R350, 7=R400}:
   - 4-stage k32 cp.async ring for A + 0-bank-conflict ldmatrix.x4 swizzle ((r >> 2) & 1)
   - 2-stage k32 direct (b0, b1) v2.u32 B-staging -> ZERO unpack instructions in consumer warps!
   - Vectorized 128-bit v4 load of 8 KiB s_pair SMEM LUT ONCE per CTA lifetime
@@ -69,37 +69,19 @@ from b12x.moe._shared.p8.bvt33.ops import (
     b3_act_gate,
     b3_act_gated,
     b3_act_up,
-    b33_ld_nc_v4_u32,
     b33_mma_4x_e4m3_sfb127,
     b33_red_add_f32,
     b33_st_shared_v2_u32,
-    b33_st_shared_v4_u32,
     bvt33_extract_ks_pair8k_const,
+    bvt33_load_codebook_smem_v4_n,
     bvt33_load_raw_const,
     bvt33_unpack_qmma_pair8k,
     create_l2_evict_first_policy,
 )
 
 
-@cute.jit
-def _load_codebook_smem_v4_n(
-    s_pair: Uint32,
-    lut_ptr: cute.Pointer,
-    lut_row: Int32,
-    tid: Int32,
-    n_threads: cutlass.Constexpr[int],
-    lut_entries: cutlass.Constexpr[int],
-):
-    """Load one codebook LUT row (`lut_entries * 2` B, 16..16384 entries) into SMEM via 128-bit v4 loads."""
-    n_v4 = int(lut_entries) // 8
-    row_bytes = int(lut_entries) * 2
-    lut_i64 = Int64(lut_ptr.toint()) + Int64(lut_row) * Int64(row_bytes)
-    n_iters = (n_v4 + int(n_threads) - 1) // int(n_threads)
-    for ii in cutlass.range_constexpr(n_iters):
-        idx = tid + Int32(ii * int(n_threads))
-        if idx < Int32(n_v4):
-            v0, v1, v2, v3 = b33_ld_nc_v4_u32(lut_i64 + Int64(idx) * Int64(16))
-            b33_st_shared_v4_u32(s_pair + Uint32(idx << Int32(4)), v0, v1, v2, v3)
+WS_FC1_BASE_SMEM_U32 = 8464
+WS_FC2_BASE_SMEM_U32 = 6544
 
 
 # =============================================================================
@@ -460,7 +442,7 @@ class Bvt33WsFc1M128SiluKernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         smem = cute.arch.alloc_smem(
-            Uint32, 8464 + (self.lut_entries // 2), alignment=16
+            Uint32, WS_FC1_BASE_SMEM_U32 + (self.lut_entries // 2), alignment=16
         )
         s_a = shared_ptr_to_u32(smem)
         s_sfa = s_a + Uint32(16384)
@@ -475,7 +457,7 @@ class Bvt33WsFc1M128SiluKernel:
         tid = Int32(tidx)
         loaded_rate = Int32(-1)
         if cutlass.const_expr(not self.per_rate_lut):
-            _load_codebook_smem_v4_n(
+            bvt33_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, Int32(0), tid, 384, self.lut_entries
             )
         warp = tid >> Int32(5)
@@ -554,7 +536,7 @@ class Bvt33WsFc1M128SiluKernel:
                     b3_st_shared_i32(s_tok + Uint32(tid << Int32(2)), tk)
                 if cutlass.const_expr(self.per_rate_lut):
                     if rate_m != loaded_rate:
-                        _load_codebook_smem_v4_n(
+                        bvt33_load_codebook_smem_v4_n(
                             s_pair, lut_ptr, rate_m, tid, 384, self.lut_entries
                         )
                         loaded_rate = rate_m
@@ -1523,7 +1505,7 @@ class Bvt33WsFc2M128Kernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         smem = cute.arch.alloc_smem(
-            Uint32, 6544 + (self.lut_entries // 2), alignment=16
+            Uint32, WS_FC2_BASE_SMEM_U32 + (self.lut_entries // 2), alignment=16
         )
         s_a = shared_ptr_to_u32(smem)
         s_sfa = s_a + Uint32(16384)
@@ -1538,7 +1520,7 @@ class Bvt33WsFc2M128Kernel:
         tid = Int32(tidx)
         loaded_rate = Int32(-1)
         if cutlass.const_expr(not self.per_rate_lut):
-            _load_codebook_smem_v4_n(
+            bvt33_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, Int32(0), tid, 192, self.lut_entries
             )
         warp = tid >> Int32(5)
@@ -1622,7 +1604,7 @@ class Bvt33WsFc2M128Kernel:
                     b3_st_shared_f32(s_wt + Uint32(tid << Int32(2)), wt_i)
                 if cutlass.const_expr(self.per_rate_lut):
                     if rate_m != loaded_rate:
-                        _load_codebook_smem_v4_n(
+                        bvt33_load_codebook_smem_v4_n(
                             s_pair, lut_ptr, rate_m, tid, 192, self.lut_entries
                         )
                         loaded_rate = rate_m

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """100% Pure-CuTeDSL SM120 BVT v3.3 PAIR8K Decode & Mid-M Rooftop Kernels (Zero .cu/.so/ctypes).
 
-Single-plane E4M3xE4M3 8 KiB SMEM pair LUT (0 IMAD in R200/R250, 0 palette regs,
-0 dual-plane MMA doubling, 0 scale bytes sfb=127) across rates {1=R200, 3=R250, 5=R300, 6=R350, 7=R400}.
+Single-plane E4M3xE4M3 variable/per-rate SMEM pair LUT (default 8 KiB; 0 IMAD in R150/R200/R250,
+0 palette regs, 0 dual-plane MMA doubling, 0 scale bytes sfb=127) across rates {0=R150, 1=R200, 3=R250, 5=R300, 6=R350, 7=R400}.
 
 Rooftop optimizations:
   - SM120 L1::no_allocate + L2::evict_first streaming weight loads (0 R-regs via UR policy)
@@ -69,12 +69,13 @@ from b12x.moe._shared.p8.bvt33.ops import (
     b33_e4m3x8_to_h2x4_unscaled,
     b33_fma_f32,
     b33_ld_nc_v4_u32,
-    b33_mma_4x_e4m3_sfb127,
     b33_st_shared_v4_u32,
+    b33_mma_4x_e4m3_sfb127,
     b33_ue8m0_to_f32,
     bvt33_dot_h2x4_pair8k,
     bvt33_extract_ks_half_pair8k_const,
     bvt33_extract_ks_pair8k_const,
+    bvt33_load_codebook_smem_v4_n,
     bvt33_load_raw_const,
     bvt33_load_raw_half_const,
     bvt33_unpack_qmma_pair8k,
@@ -82,29 +83,35 @@ from b12x.moe._shared.p8.bvt33.ops import (
 )
 
 
-@cute.jit
-def _load_codebook_smem_v4_n(
-    s_pair: Uint32,
-    lut_ptr: cute.Pointer,
-    lut_row: Int32,
-    tid: Int32,
-    n_threads: cutlass.Constexpr[int],
-    lut_entries: cutlass.Constexpr[int],
-):
-    """Load one codebook LUT row (`lut_entries * 2` B, 16..16384 entries) into SMEM via 128-bit v4 loads."""
-    n_v4 = int(lut_entries) // 8
-    row_bytes = int(lut_entries) * 2
-    lut_i64 = Int64(lut_ptr.toint()) + Int64(lut_row) * Int64(row_bytes)
-    n_iters = (n_v4 + int(n_threads) - 1) // int(n_threads)
-    for ii in cutlass.range_constexpr(n_iters):
-        idx = tid + Int32(ii * int(n_threads))
-        if cutlass.const_expr(n_v4 % int(n_threads) == 0):
-            v0, v1, v2, v3 = b33_ld_nc_v4_u32(lut_i64 + Int64(idx) * Int64(16))
-            b33_st_shared_v4_u32(s_pair + Uint32(idx << Int32(4)), v0, v1, v2, v3)
-        else:
-            if idx < Int32(n_v4):
-                v0, v1, v2, v3 = b33_ld_nc_v4_u32(lut_i64 + Int64(idx) * Int64(16))
-                b33_st_shared_v4_u32(s_pair + Uint32(idx << Int32(4)), v0, v1, v2, v3)
+def _align4_u32(n_u32: int) -> int:
+    """Round a uint32 count up to a 16-byte (4 x uint32) boundary for v4.b32 SMEM stores."""
+    return (int(n_u32) + 3) & ~3
+
+
+def dec_w1_n8_smem_u32(hidden: int, lut_entries: int) -> int:
+    return (
+        (int(hidden) // 4) + _align4_u32(int(hidden) // 128) + (int(lut_entries) // 2)
+    )
+
+
+def dec_w1_n16_smem_u32(hidden: int, lut_entries: int, pre_expand_x: bool) -> int:
+    if pre_expand_x:
+        return (int(hidden) // 2) + 64 + (int(lut_entries) // 2)
+    return (
+        (int(hidden) // 4)
+        + _align4_u32(int(hidden) // 128)
+        + 64
+        + (int(lut_entries) // 2)
+    )
+
+
+def dec_w2_smem_u32(inter: int, lut_entries: int) -> int:
+    return (int(inter) // 2) + 64 + (int(lut_entries) // 2)
+
+
+M16_W1_4W_BASE_SMEM_U32 = 1584 + 20
+M16_W1_8W_BASE_SMEM_U32 = 2048 + 20
+M16_W2_BASE_SMEM_U32 = 1584 + 20
 
 
 # =============================================================================
@@ -673,13 +680,13 @@ class Bvt33DecW1N8FusedSiluKernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         x_u32 = self.hidden // 4
-        sf_u32 = self.hidden // 128
+        sf_u32_pad = _align4_u32(self.hidden // 128)
         smem = cute.arch.alloc_smem(
-            Uint32, x_u32 + sf_u32 + (self.lut_entries // 2), alignment=16
+            Uint32, dec_w1_n8_smem_u32(self.hidden, self.lut_entries), alignment=16
         )
         s_x_e4m3 = shared_ptr_to_u32(smem)
         s_sf_u8 = s_x_e4m3 + Uint32(x_u32 * 4)
-        s_pair = s_sf_u8 + Uint32(sf_u32 * 4)
+        s_pair = s_sf_u8 + Uint32(sf_u32_pad * 4)
 
         bidx, bidy, _ = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
@@ -707,7 +714,7 @@ class Bvt33DecW1N8FusedSiluKernel:
         else:
             rate = Int32(b3_ld_nc_u8(Int64(w1_rates_ptr.toint()) + Int64(eid)))
             lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
-            _load_codebook_smem_v4_n(
+            bvt33_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, lut_row, tid, 128, self.lut_entries
             )
             tok = route // Int32(self.topk)
@@ -884,7 +891,9 @@ class Bvt33DecW1N16FusedSiluKernel:
         if cutlass.const_expr(self.pre_expand_x):
             x_h2_u32 = self.hidden // 2
             smem = cute.arch.alloc_smem(
-                Uint32, x_h2_u32 + 64 + (self.lut_entries // 2), alignment=16
+                Uint32,
+                dec_w1_n16_smem_u32(self.hidden, self.lut_entries, True),
+                alignment=16,
             )
             s_x = shared_ptr_to_u32(smem)
             s_sf_u8 = s_x  # unused
@@ -892,13 +901,15 @@ class Bvt33DecW1N16FusedSiluKernel:
             s_pair = s_part + Uint32(64 * 4)
         else:
             x_u32 = self.hidden // 4
-            sf_u32 = self.hidden // 128
+            sf_u32_pad = _align4_u32(self.hidden // 128)
             smem = cute.arch.alloc_smem(
-                Uint32, x_u32 + sf_u32 + 64 + (self.lut_entries // 2), alignment=16
+                Uint32,
+                dec_w1_n16_smem_u32(self.hidden, self.lut_entries, False),
+                alignment=16,
             )
             s_x = shared_ptr_to_u32(smem)
             s_sf_u8 = s_x + Uint32(x_u32 * 4)
-            s_part = s_sf_u8 + Uint32(sf_u32 * 4)
+            s_part = s_sf_u8 + Uint32(sf_u32_pad * 4)
             s_pair = s_part + Uint32(64 * 4)
 
         bidx, bidy, _ = cute.arch.block_idx()
@@ -931,7 +942,7 @@ class Bvt33DecW1N16FusedSiluKernel:
         else:
             rate = Int32(b3_ld_nc_u8(Int64(w1_rates_ptr.toint()) + Int64(eid)))
             lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
-            _load_codebook_smem_v4_n(
+            bvt33_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, lut_row, tid, 128, self.lut_entries
             )
             tok = route // Int32(self.topk)
@@ -1143,7 +1154,7 @@ class Bvt33DecW2FusedH128Kernel:
             cute.arch.griddepcontrol_wait()
         x_h2_u32 = self.inter // 2
         smem = cute.arch.alloc_smem(
-            Uint32, x_h2_u32 + 64 + (self.lut_entries // 2), alignment=16
+            Uint32, dec_w2_smem_u32(self.inter, self.lut_entries), alignment=16
         )
         s_x_h2 = shared_ptr_to_u32(smem)
         s_part = s_x_h2 + Uint32(x_h2_u32 * 4)
@@ -1185,7 +1196,7 @@ class Bvt33DecW2FusedH128Kernel:
         else:
             rate = Int32(b3_ld_nc_u8(Int64(w2_rates_ptr.toint()) + Int64(eid)))
             lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
-            _load_codebook_smem_v4_n(
+            bvt33_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, lut_row, tid, 128, self.lut_entries
             )
             n_i128 = Int32(self.inter // 128)
@@ -1597,8 +1608,8 @@ class Bvt33M16W1Fused4WarpKernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         smem = cute.arch.alloc_smem(
-            Uint32, 1584 + 20 + (self.lut_entries // 2), alignment=16
-        )  # 6416B + 8192B PAIR8K = 14.3 KiB
+            Uint32, M16_W1_4W_BASE_SMEM_U32 + (self.lut_entries // 2), alignment=16
+        )
         s_a = shared_ptr_to_u32(smem)
         s_sfa = s_a + Uint32(6144)
         s_tok = s_sfa + Uint32(192)
@@ -1609,7 +1620,7 @@ class Bvt33M16W1Fused4WarpKernel:
         tid = Int32(tidx)
         loaded_rate = Int32(-1)
         if cutlass.const_expr(not self.per_rate_lut):
-            _load_codebook_smem_v4_n(
+            bvt33_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, Int32(0), tid, 128, self.lut_entries
             )
         warp = tid >> Int32(5)
@@ -1665,7 +1676,7 @@ class Bvt33M16W1Fused4WarpKernel:
                     b3_st_shared_i32(s_tok + Uint32(tid << Int32(2)), tk)
                 if cutlass.const_expr(self.per_rate_lut):
                     if rate != loaded_rate:
-                        _load_codebook_smem_v4_n(
+                        bvt33_load_codebook_smem_v4_n(
                             s_pair, lut_ptr, rate, tid, 128, self.lut_entries
                         )
                         loaded_rate = rate
@@ -2145,7 +2156,7 @@ class Bvt33M16W1Fused8WarpKernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         smem = cute.arch.alloc_smem(
-            Uint32, 2048 + 20 + (self.lut_entries // 2), alignment=16
+            Uint32, M16_W1_8W_BASE_SMEM_U32 + (self.lut_entries // 2), alignment=16
         )
         s_a = shared_ptr_to_u32(smem)
         s_sfa = s_a + Uint32(6144)
@@ -2157,7 +2168,7 @@ class Bvt33M16W1Fused8WarpKernel:
         tid = Int32(tidx)
         loaded_rate = Int32(-1)
         if cutlass.const_expr(not self.per_rate_lut):
-            _load_codebook_smem_v4_n(
+            bvt33_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, Int32(0), tid, 256, self.lut_entries
             )
         warp = tid >> Int32(5)
@@ -2215,7 +2226,7 @@ class Bvt33M16W1Fused8WarpKernel:
                     b3_st_shared_i32(s_tok + Uint32(tid << Int32(2)), tk)
                 if cutlass.const_expr(self.per_rate_lut):
                     if rate != loaded_rate:
-                        _load_codebook_smem_v4_n(
+                        bvt33_load_codebook_smem_v4_n(
                             s_pair, lut_ptr, rate, tid, 256, self.lut_entries
                         )
                         loaded_rate = rate
@@ -2671,8 +2682,8 @@ class Bvt33M16W2Kernel:
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
         smem = cute.arch.alloc_smem(
-            Uint32, 1584 + 20 + (self.lut_entries // 2), alignment=16
-        )  # 6416B + 8192B PAIR8K = 14.3 KiB
+            Uint32, M16_W2_BASE_SMEM_U32 + (self.lut_entries // 2), alignment=16
+        )
         s_a = shared_ptr_to_u32(smem)
         s_sfa = s_a + Uint32(6144)
         s_route = s_sfa + Uint32(192)
@@ -2683,7 +2694,7 @@ class Bvt33M16W2Kernel:
         tid = Int32(tidx)
         loaded_rate = Int32(-1)
         if cutlass.const_expr(not self.per_rate_lut):
-            _load_codebook_smem_v4_n(
+            bvt33_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, Int32(0), tid, 128, self.lut_entries
             )
         warp = tid >> Int32(5)
@@ -2739,7 +2750,7 @@ class Bvt33M16W2Kernel:
                     b3_st_shared_i32(s_route + Uint32(tid << Int32(2)), rt)
                 if cutlass.const_expr(self.per_rate_lut):
                     if rate != loaded_rate:
-                        _load_codebook_smem_v4_n(
+                        bvt33_load_codebook_smem_v4_n(
                             s_pair, lut_ptr, rate, tid, 128, self.lut_entries
                         )
                         loaded_rate = rate

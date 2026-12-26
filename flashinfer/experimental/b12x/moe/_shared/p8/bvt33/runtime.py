@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """100% Pure-CuTeDSL SM120 BVT v3.3 PAIR8K Routed MoE Runtime (Zero .cu/.so/ctypes).
 
-Single-plane E4M3xE4M3 8 KiB SMEM pair-LUT across 5 convex-hull rates {1=R200, 3=R250, 5=R300, 6=R350, 7=R400}
+Single-plane E4M3xE4M3 variable/per-rate SMEM pair-LUT (default 8 KiB) across 6 convex-hull rates {0=R150, 1=R200, 3=R250, 5=R300, 6=R350, 7=R400}
 with 0 scale bytes (sfb=127), 0 dual-plane MMA doubling, L1::no_allocate L2::evict_first weight streaming,
 1-wave Multi-N Regime-0 decode, 4W/8W spill-free Regime-1 QMMA, and warp-specialized Regime-2 prefill.
 """
@@ -21,7 +21,11 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    current_cuda_stream,
+    effective_cooperative_sms,
+    validate_reserve_sms,
+)
 from b12x.moe._shared.p8.bvt32.kernels_decode import (
     Bvt32PrepAMxfp8Kernel,
     Bvt32ReduceTopkKernel,
@@ -35,14 +39,22 @@ from b12x.moe._shared.p8.bvt32.runtime import (
     _ptr,
 )
 from b12x.moe._shared.p8.bvt33.kernels_decode import (
+    M16_W1_4W_BASE_SMEM_U32,
+    M16_W1_8W_BASE_SMEM_U32,
+    M16_W2_BASE_SMEM_U32,
     Bvt33DecW1N8FusedSiluKernel,
     Bvt33DecW1N16FusedSiluKernel,
     Bvt33DecW2FusedH128Kernel,
     Bvt33M16W1Fused4WarpKernel,
     Bvt33M16W1Fused8WarpKernel,
     Bvt33M16W2Kernel,
+    dec_w1_n8_smem_u32,
+    dec_w1_n16_smem_u32,
+    dec_w2_smem_u32,
 )
 from b12x.moe._shared.p8.bvt33.kernels_prefill import (
+    WS_FC1_BASE_SMEM_U32,
+    WS_FC2_BASE_SMEM_U32,
     Bvt33CastF32ToBf16Kernel,
     Bvt33WsFc1M128SiluKernel,
     Bvt33WsFc2M128Kernel,
@@ -50,6 +62,7 @@ from b12x.moe._shared.p8.bvt33.kernels_prefill import (
 )
 from b12x.moe._shared.p8.bvt33.lut import (
     CODEC_CONTRACT_PAIR_E4M3_V1,
+    PAIR8K_RATE_ID_NAMES,
     SIGN_XOR_MODES,
     SUPPORTED_ACTIVATIONS,
     build_canonical_pair8k_u16,
@@ -58,7 +71,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 12
+BVT33_COMPILE_VERSION = 13
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -595,7 +608,7 @@ class Bvt33Pair8kNativeTPMoE:
         topk: int,
         hidden: int,
         intermediate: int,
-        activation: str = "silu",
+        activation: str | None = None,
         swiglu_limit: float = 10.0,
         sign_xor_mode: str | None = None,
         use_pdl: bool = True,
@@ -621,11 +634,26 @@ class Bvt33Pair8kNativeTPMoE:
         self.hidden = int(hidden)
         self.intermediate = int(intermediate)
         self.topk = int(topk)
-        self.activation = str(metadata.get("activation", activation)).strip().lower()
+        meta_act = (
+            str(metadata["activation"]).strip().lower()
+            if "activation" in metadata and str(metadata["activation"]).strip()
+            else None
+        )
+        arg_act = str(activation).strip().lower() if activation is not None else None
+        if meta_act is not None and arg_act is not None and meta_act != arg_act:
+            raise ValueError(
+                f"Bvt33Pair8kNativeTPMoE activation conflict: metadata={meta_act!r} != arg={arg_act!r}"
+            )
+        self.activation = arg_act or meta_act or "silu"
         if self.activation not in SUPPORTED_ACTIVATIONS:
+            extra = (
+                " (ungated 'relu2' is not supported on Bvt33's 2*I gated W1 path; use 'gated_relu2')"
+                if self.activation == "relu2"
+                else ""
+            )
             raise ValueError(
                 f"Bvt33Pair8kNativeTPMoE supports activation in {sorted(SUPPORTED_ACTIVATIONS)}; "
-                f"got {self.activation!r}"
+                f"got {self.activation!r}{extra}"
             )
         self.swiglu_limit = float(swiglu_limit)
         if not math.isfinite(self.swiglu_limit) or self.swiglu_limit < 0.0:
@@ -668,12 +696,21 @@ class Bvt33Pair8kNativeTPMoE:
         self.m16_w2_ctas_per_sm = int(m16_w2_ctas_per_sm)
         self.m16_w2_max_regs = int(m16_w2_max_regs)
         self.regime0_max_r = int(regime0_max_r)
+        if not (0 <= self.regime0_max_r <= 128):
+            raise ValueError(
+                f"Bvt33Pair8kNativeTPMoE requires 0 <= regime0_max_r <= 128, got {self.regime0_max_r}"
+            )
         self.regime1_max_m = int(regime1_max_m)
         self.m16_w1_4w_min_m = int(m16_w1_4w_min_m)
         self.deterministic_prefill = bool(deterministic_prefill)
         self.apply_h128_in = bool(int(metadata.get("apply_h128_in", "1")))
         self.apply_h128_mid = bool(int(metadata.get("apply_h128_mid", "1")))
         self.w2_output_h512_fused = bool(int(metadata.get("w2_output_h512_fused", "0")))
+        if self.w2_output_h512_fused:
+            raise ValueError(
+                "Bvt33Pair8kNativeTPMoE does not support w2_output_h512_fused=True; "
+                "output H512 fusion is not implemented in bvt33 W2 kernels"
+            )
         self.sidecar_manifest_sha256: str = ""
 
         dev = self.device
@@ -716,13 +753,23 @@ class Bvt33Pair8kNativeTPMoE:
             raw_lut_meta = metadata["lut"]
             if isinstance(raw_lut_meta, Mapping):
                 lut_meta = dict(raw_lut_meta)
-            elif isinstance(raw_lut_meta, str) and raw_lut_meta.strip():
-                try:
-                    parsed = json.loads(raw_lut_meta)
-                except json.JSONDecodeError as exc:
-                    raise ValueError(f"Invalid JSON in metadata['lut']: {exc}") from exc
-                if isinstance(parsed, Mapping):
+            elif isinstance(raw_lut_meta, str):
+                if raw_lut_meta.strip():
+                    try:
+                        parsed = json.loads(raw_lut_meta)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(
+                            f"Invalid JSON in metadata['lut']: {exc}"
+                        ) from exc
+                    if not isinstance(parsed, Mapping):
+                        raise ValueError(
+                            f"metadata['lut'] JSON must decode to a mapping; got {type(parsed).__name__}"
+                        )
                     lut_meta = dict(parsed)
+            elif raw_lut_meta is not None:
+                raise ValueError(
+                    f"metadata['lut'] must be a mapping or JSON object string; got {type(raw_lut_meta).__name__}"
+                )
 
         resolved_xor = (
             (
@@ -772,7 +819,9 @@ class Bvt33Pair8kNativeTPMoE:
         self.lut_entries = int(lut_entries)
         self.num_luts = int(num_luts)
         self.per_rate_lut = self.num_luts > 1
-        self.codebook_lut_sha256 = codebook_lut_sha256(lut_2d)
+        self.codebook_lut_sha256 = codebook_lut_sha256(
+            lut_2d, active_rate_ids=active_rates
+        )
         self.pair8k_lut_sha256 = self.codebook_lut_sha256
         if "sha256" in lut_meta and str(lut_meta["sha256"]).strip():
             expected_sha = str(lut_meta["sha256"]).strip().lower()
@@ -782,13 +831,22 @@ class Bvt33Pair8kNativeTPMoE:
                     f"tensor={self.codebook_lut_sha256}"
                 )
 
-        # Enforce SM120 99 KiB SMEM ceiling across all regimes before compilation.
-        lut_bytes = self.lut_entries * 2
-        max_smem_bytes = max(
-            (self.hidden + self.hidden // 32) + lut_bytes,
-            (self.hidden * 2 + 256) + lut_bytes,
-            (self.intermediate * 2 + 256) + lut_bytes,
-            (8464 * 4) + lut_bytes,
+        # Enforce SM120 99 KiB SMEM ceiling derived from the exact kernel SMEM layouts.
+        lut_u32 = self.lut_entries // 2
+        max_smem_bytes = (
+            max(
+                dec_w1_n8_smem_u32(self.hidden, self.lut_entries),
+                dec_w1_n16_smem_u32(
+                    self.hidden, self.lut_entries, self.dec_w1_pre_expand_x
+                ),
+                dec_w2_smem_u32(self.intermediate, self.lut_entries),
+                M16_W1_4W_BASE_SMEM_U32 + lut_u32,
+                M16_W1_8W_BASE_SMEM_U32 + lut_u32,
+                M16_W2_BASE_SMEM_U32 + lut_u32,
+                WS_FC1_BASE_SMEM_U32 + lut_u32,
+                WS_FC2_BASE_SMEM_U32 + lut_u32,
+            )
+            * 4
         )
         if max_smem_bytes > _SM120_MAX_SMEM_BYTES:
             raise ValueError(
@@ -806,7 +864,7 @@ class Bvt33Pair8kNativeTPMoE:
 
         self.gate_up_suh = torch.ones((self.hidden,), dtype=torch.float16, device=dev)
         self.down_svh = torch.ones((self.hidden,), dtype=torch.float16, device=dev)
-        self.rate_set = ("r150", "r200", "r250", "r300", "r350", "r400")
+        self.rate_set = tuple(PAIR8K_RATE_ID_NAMES[r] for r in active_rates)
         self._compiled: Bvt33CompiledPrograms | None = None
         self._compiled_max_tokens: int = 0
 
@@ -951,14 +1009,7 @@ class Bvt33Pair8kNativeTPMoE:
         force_m16_w1: str = "",
         force_dec_n_rep: int = 0,
     ) -> torch.Tensor:
-        if (
-            isinstance(reserve_sms, bool)
-            or not isinstance(reserve_sms, int)
-            or reserve_sms < 0
-        ):
-            raise ValueError(
-                f"reserve_sms must be a non-negative integer; got {reserve_sms!r}"
-            )
+        validate_reserve_sms(reserve_sms)
         M = int(topk_ids.shape[0])
         R = M * self.topk
         regime = int(force_regime)
@@ -971,6 +1022,10 @@ class Bvt33Pair8kNativeTPMoE:
                 regime = 2
         if regime not in (0, 1, 2):
             raise ValueError(f"Invalid Bvt33 regime={regime}; expected 0, 1, or 2")
+        if regime == 0 and R > 128:
+            raise ValueError(
+                f"Bvt33 Regime 0 scratch (d_act_raw) supports R <= 128; got R={R} (M={M}, topk={self.topk})"
+            )
         if regime == 2 and per_route_out:
             raise ValueError(
                 "Bvt33 Regime 2 uses fused FP32 scatter and does not support per_route_out=True"
@@ -1004,10 +1059,7 @@ class Bvt33Pair8kNativeTPMoE:
 
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
-            eff_sms = max(
-                1,
-                int(get_active_sm_count(self.device, stream=stream)) - int(reserve_sms),
-            )
+            eff_sms = effective_cooperative_sms(self.device, reserve_sms, stream=stream)
             p_pa = _ptr(v("packed_a"))
             p_sf = _ptr(v("scale_flat"))
             p_lut = _ptr(self.pair8k_lut_u8)
@@ -1312,6 +1364,50 @@ class Bvt33Pair8kNativeTPMoE:
             reducer(p_rt, p_ids, _ptr(wts_c), _ptr(out_bf16), Int32(M), stream)
             return out_bf16
 
+    @staticmethod
+    def _has_real_storage(t: torch.Tensor) -> bool:
+        return (
+            not isinstance(t, torch._subclasses.fake_tensor.FakeTensor)
+            and t.untyped_storage().data_ptr() != 0
+        )
+
+    @classmethod
+    def _validate_real_storage_guards(
+        cls,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        out: torch.Tensor,
+        scratch: torch.Tensor,
+    ) -> None:
+        """Validate 16B alignment and scratch disjointness on real storage (safe under FakeTensorMode)."""
+        if cls._has_real_storage(x):
+            if not x.is_contiguous() or x.data_ptr() % 16 != 0:
+                raise ValueError(
+                    "Bvt33Pair8kNativeTPMoE input x must be contiguous and 16-byte aligned"
+                )
+        if cls._has_real_storage(out):
+            if not out.is_contiguous() or out.data_ptr() % 16 != 0:
+                raise ValueError(
+                    "Bvt33Pair8kNativeTPMoE output must be contiguous and 16-byte aligned"
+                )
+        if cls._has_real_storage(scratch):
+            s_lo = scratch.data_ptr()
+            s_hi = s_lo + scratch.numel() * scratch.element_size()
+            for label, tensor in (
+                ("input x", x),
+                ("topk_ids", topk_ids),
+                ("topk_weights", topk_weights),
+                ("output", out),
+            ):
+                if cls._has_real_storage(tensor) and tensor.numel() > 0:
+                    t_lo = tensor.data_ptr()
+                    t_hi = t_lo + tensor.numel() * tensor.element_size()
+                    if t_lo < s_hi and s_lo < t_hi:
+                        raise ValueError(
+                            f"Bvt33Pair8kNativeTPMoE {label} tensor must not alias scratch arena"
+                        )
+
     def run_routed_fc1_fc2(
         self,
         topk_weights: torch.Tensor,
@@ -1319,10 +1415,12 @@ class Bvt33Pair8kNativeTPMoE:
         *,
         scratch: torch.Tensor,
         config=None,
+        reserve_sms: int = 0,
         prepacked_input: bool = True,
     ) -> tuple[torch.Tensor, bool]:
         """Stage-2 entry for persistent_decode (returns FP16 [M, topk, H] route_output, True)."""
         del config, topk_weights
+        validate_reserve_sms(reserve_sms)
         route_buf = self._run_chunk(
             None,
             topk_ids,
@@ -1331,6 +1429,7 @@ class Bvt33Pair8kNativeTPMoE:
             scratch=scratch,
             prepacked_input=prepacked_input,
             per_route_out=True,
+            reserve_sms=reserve_sms,
         )
         return route_buf, True
 
@@ -1350,14 +1449,7 @@ class Bvt33Pair8kNativeTPMoE:
         force_dec_n_rep: int = 0,
     ) -> torch.Tensor:
         del config
-        if (
-            isinstance(reserve_sms, bool)
-            or not isinstance(reserve_sms, int)
-            or reserve_sms < 0
-        ):
-            raise ValueError(
-                f"reserve_sms must be a non-negative integer; got {reserve_sms!r}"
-            )
+        validate_reserve_sms(reserve_sms)
         M = int(x.shape[0])
         acc = bool(skip_zero_scatter)
         if acc and output is None:
@@ -1371,27 +1463,7 @@ class Bvt33Pair8kNativeTPMoE:
         )
         if M == 0:
             return out
-        # Host alignment & disjointness guards on real CUDA storage (skip under FakeTensorMode).
-        if (
-            not isinstance(x, torch._subclasses.fake_tensor.FakeTensor)
-            and x.untyped_storage().data_ptr() != 0
-        ):
-            if not x.is_contiguous() or x.data_ptr() % 16 != 0:
-                raise ValueError(
-                    "Bvt33Pair8kNativeTPMoE input x must be contiguous and 16-byte aligned"
-                )
-            if not out.is_contiguous() or out.data_ptr() % 16 != 0:
-                raise ValueError(
-                    "Bvt33Pair8kNativeTPMoE output must be contiguous and 16-byte aligned"
-                )
-            o_lo = out.data_ptr()
-            o_hi = o_lo + out.numel() * out.element_size()
-            s_lo = scratch.data_ptr()
-            s_hi = s_lo + scratch.numel() * scratch.element_size()
-            if o_lo < s_hi and s_lo < o_hi:
-                raise ValueError(
-                    "Bvt33Pair8kNativeTPMoE output tensor must not alias scratch arena"
-                )
+        self._validate_real_storage_guards(x, topk_ids, topk_weights, out, scratch)
         chunk_tokens = (
             min(self.regime1_max_m, BVT32_PREFILL_CHUNK_TOKENS)
             if (self.deterministic_prefill and force_regime != 2)

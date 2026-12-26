@@ -12,6 +12,8 @@ from typing import Iterable
 import numpy as np
 import torch
 
+from b12x.moe._shared.kernels.activations import GATED_RELU2
+
 _BVT3_KMIX = 0x9E3779B1
 _BVT3_KADD = 0x85EBCA6B
 
@@ -20,7 +22,7 @@ MIN_LUT_ENTRIES = 16
 MAX_LUT_ENTRIES = 16384
 MAX_LUT_BYTES = MAX_LUT_ENTRIES * 2  # 32 KiB
 SIGN_XOR_MODES: frozenset[str] = frozenset({"pair_msb", "none"})
-SUPPORTED_ACTIVATIONS: frozenset[str] = frozenset({"silu", "relu2"})
+SUPPORTED_ACTIVATIONS: frozenset[str] = frozenset({"silu", GATED_RELU2})
 
 PAIR8K_RATE_ID_NAMES: dict[int, str] = {
     0: "r150",
@@ -164,23 +166,14 @@ def validate_codebook_lut_u16(
     return arr2d, num_luts, lut_entries
 
 
-def validate_pair8k_lut_u16(lut: torch.Tensor | np.ndarray) -> np.ndarray:
-    """Validate a canonical 8 KiB single-table PAIR8K LUT (`uint16[4096]`, zero E4M3 NaN/Inf)."""
-    arr2d, num_luts, lut_entries = validate_codebook_lut_u16(lut)
-    if num_luts != 1 or lut_entries != 4096:
-        raise ValueError(
-            f"pair8k_lut_u16 must be uint16[4096] (or uint8[8192]); got shape=({num_luts}, {lut_entries})"
-        )
-    return arr2d[0]
-
-
-def codebook_lut_sha256(lut: torch.Tensor | np.ndarray) -> str:
+def codebook_lut_sha256(
+    lut: torch.Tensor | np.ndarray,
+    *,
+    active_rate_ids: Iterable[int] | None = None,
+) -> str:
     """Return canonical SHA-256 hex digest of a validated codebook LUT."""
-    arr2d, _, _ = validate_codebook_lut_u16(lut)
+    arr2d, _, _ = validate_codebook_lut_u16(lut, active_rate_ids=active_rate_ids)
     return hashlib.sha256(arr2d.tobytes()).hexdigest()
-
-
-pair8k_lut_sha256 = codebook_lut_sha256
 
 
 def validate_pair8k_expert_rates(

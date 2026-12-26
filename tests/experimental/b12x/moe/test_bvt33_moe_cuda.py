@@ -14,9 +14,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     PAIR8K_RESERVED_RATE_IDS,
     build_canonical_pair8k_u16,
     codebook_lut_sha256,
-    pair8k_lut_sha256,
     validate_codebook_lut_u16,
-    validate_pair8k_lut_u16,
 )
 from b12x.moe._shared.p8.bvt33.runtime import (
     Bvt33Pair8kNativeTPMoE,
@@ -393,19 +391,20 @@ def test_bvt33_lut_validation_reserved_rates_cache_key_and_host_guards():
 
     cpu = torch.device("cpu")
     base_lut = build_canonical_pair8k_u16().copy()
-    assert validate_pair8k_lut_u16(base_lut).shape == (4096,)
+    arr_base, n_luts_base, n_ent_base = validate_codebook_lut_u16(base_lut)
+    assert arr_base.shape == (1, 4096) and n_luts_base == 1 and n_ent_base == 4096
 
     # Reject bad shape/dtype and OCP FP8 E4M3 NaN/Inf bytes (0x7F / 0xFF).
-    with pytest.raises(ValueError, match=r"uint16\[4096\]"):
-        validate_pair8k_lut_u16(np.zeros((1024,), dtype=np.uint16))
+    with pytest.raises(ValueError, match="power of 2"):
+        validate_codebook_lut_u16(np.zeros((1000,), dtype=np.uint16))
     bad_lo = base_lut.copy()
     bad_lo[0] = np.uint16(0x007F)
     with pytest.raises(ValueError, match="NaN/Inf"):
-        validate_pair8k_lut_u16(bad_lo)
+        validate_codebook_lut_u16(bad_lo)
     bad_hi = base_lut.copy()
     bad_hi[3] = np.uint16(0xFF00)
     with pytest.raises(ValueError, match="NaN/Inf"):
-        validate_pair8k_lut_u16(bad_hi)
+        validate_codebook_lut_u16(bad_hi)
 
     def _base_tensors(rate: int = 1, lut_np=None):
         t = {
@@ -440,7 +439,7 @@ def test_bvt33_lut_validation_reserved_rates_cache_key_and_host_guards():
     # Distinct LUT or metadata produces distinct TrellisMxP8Contract computation digest.
     alt_lut = base_lut.copy()
     alt_lut[0] = np.uint16(0x0000)
-    assert pair8k_lut_sha256(alt_lut) != pair8k_lut_sha256(base_lut)
+    assert codebook_lut_sha256(alt_lut) != codebook_lut_sha256(base_lut)
     rt_a = Bvt33Pair8kNativeTPMoE(
         _base_tensors(1, base_lut),
         {"num_experts": "8", "tp_size": "2", "rank": "0", "layer": "0"},
@@ -503,11 +502,38 @@ def test_bvt33_lut_validation_reserved_rates_cache_key_and_host_guards():
         fi = torch.empty((0, 4), dtype=torch.int32)
         fout = rt_a(fx, fw, fi, scratch=dummy_scratch)
         assert fout.shape == (0, 512)
+        # M > 0 guard path must not dereference FakeTensor data_ptr() on x/out/scratch/routing.
+        fx_nz = torch.empty((4, 512), dtype=torch.bfloat16)
+        fw_nz = torch.empty((4, 4), dtype=torch.float32)
+        fi_nz = torch.empty((4, 4), dtype=torch.int32)
+        fout_nz = torch.empty((4, 512), dtype=torch.bfloat16)
+        fscratch_nz = torch.empty((4096,), dtype=torch.uint8)
+        rt_a._validate_real_storage_guards(fx_nz, fi_nz, fw_nz, fout_nz, fscratch_nz)
+
+    # Real-storage scratch overlap guards cover x, topk_ids, topk_weights, and output.
+    arena = torch.zeros((4096,), dtype=torch.uint8)
+    x_ok = torch.zeros((2, 512), dtype=torch.bfloat16)
+    ids_ok = torch.zeros((2, 4), dtype=torch.int32)
+    wts_ok = torch.zeros((2, 4), dtype=torch.float32)
+    out_ok = torch.zeros((2, 512), dtype=torch.bfloat16)
+    x_alias = arena[: 2 * 512 * 2].view(torch.bfloat16).view(2, 512)
+    with pytest.raises(ValueError, match="input x.*alias scratch"):
+        rt_a._validate_real_storage_guards(x_alias, ids_ok, wts_ok, out_ok, arena)
+    ids_alias = arena[: 2 * 4 * 4].view(torch.int32).view(2, 4)
+    with pytest.raises(ValueError, match="topk_ids.*alias scratch"):
+        rt_a._validate_real_storage_guards(x_ok, ids_alias, wts_ok, out_ok, arena)
+    wts_alias = arena[: 2 * 4 * 4].view(torch.float32).view(2, 4)
+    with pytest.raises(ValueError, match="topk_weights.*alias scratch"):
+        rt_a._validate_real_storage_guards(x_ok, ids_ok, wts_alias, out_ok, arena)
+    out_alias = arena[: 2 * 512 * 2].view(torch.bfloat16).view(2, 512)
+    with pytest.raises(ValueError, match="output.*alias scratch"):
+        rt_a._validate_real_storage_guards(x_ok, ids_ok, wts_ok, out_alias, arena)
 
 
 @pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
-def test_bvt33_sm_portability_40sms_reserve_sms_and_glm54_unclamped_cuda():
-    from b12x._lib.utils.device import limit_active_sm_count
+def test_bvt33_sm_portability_40sms_reserve_sms_and_glm54_unclamped_cuda(monkeypatch):
+    import b12x.moe._shared.p8.bvt33.runtime as bvt33_rt
+    from b12x._lib.utils.device import get_active_sm_count, limit_active_sm_count
 
     dev = torch.device("cuda:0")
     # 1. SM-portability (full SMs vs limit_active_sm_count(40)) + reserve_sms=16 with ONE compiled bundle.
@@ -517,6 +543,15 @@ def test_bvt33_sm_portability_40sms_reserve_sms_and_glm54_unclamped_cuda():
     max_m = 384
     progs = compile_bvt33_programs(rt.program_spec, max_m, 0)
     rt.install_compiled_programs(progs, max_m, None)
+    compile_calls = 0
+    orig_compile = bvt33_rt.b12x_compile
+
+    def _counting_compile(*args, **kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+        return orig_compile(*args, **kwargs)
+
+    monkeypatch.setattr(bvt33_rt, "b12x_compile", _counting_compile)
     scratch = torch.empty(
         bvt33_capacity_scratch_nbytes(rt.program_spec, max_m),
         dtype=torch.uint8,
@@ -554,6 +589,22 @@ def test_bvt33_sm_portability_40sms_reserve_sms_and_glm54_unclamped_cuda():
         ).item()
         assert cos_resv > 0.9999, f"reserve_sms=16 mismatch reg={force_reg}: {cos_resv}"
         assert cos_sm40 > 0.9999, f"sm=40 mismatch reg={force_reg}: {cos_sm40}"
+    # Zero recompilations across reserve_sms and limit_active_sm_count(40).
+    assert compile_calls == 0
+    assert compile_bvt33_programs(rt.program_spec, max_m, 0) is progs
+    # reserve_sms >= active_sms raises ValueError (matches effective_cooperative_sms).
+    active_sms = get_active_sm_count(dev)
+    x_sm = torch.randn((4, 512), dtype=torch.bfloat16, device=dev) * 0.25
+    ids_sm = torch.randint(0, 10, (4, 4), dtype=torch.int32, device=dev)
+    wts_sm = torch.softmax(torch.randn((4, 4), dtype=torch.float32, device=dev), dim=-1)
+    with pytest.raises(ValueError, match="reserve_sms"):
+        rt(x_sm, wts_sm, ids_sm, scratch=scratch, reserve_sms=active_sms)
+    # Stage-2 persistent decode entry forwards reserve_sms cleanly.
+    route_buf, is_fp16 = rt.run_routed_fc1_fc2(
+        wts_sm, ids_sm, scratch=scratch, reserve_sms=16, prepacked_input=True
+    )
+    torch.cuda.synchronize()
+    assert is_fp16 is True and route_buf.shape == (4, 4, 512)
 
     # 2. GLM-5.4 shape (H=6144, I=640, swiglu_limit=0.0 unclamped) across Regimes 0/1/2.
     rt_glm, meta_glm = _make_synthetic_bvt33_runtime(
@@ -664,7 +715,7 @@ def test_bvt33_general_codebook_contracts_cpu():
         inter=256,
         topk=2,
         device=cpu,
-        activation="relu2",
+        activation="gated_relu2",
         swiglu_limit=16.0,
         lut_tensor=torch.from_numpy(per_rate.copy()),
         sign_xor_mode="pair_msb",
@@ -684,8 +735,117 @@ def test_bvt33_general_codebook_contracts_cpu():
         and c2["num_luts"] == 8
         and c2["sign_xor_mode"] == "pair_msb"
     )
-    assert c2["activation"] == "relu2" and c2["swiglu_limit"] == 16.0
+    assert c2["activation"] == "gated_relu2" and c2["swiglu_limit"] == 16.0
     assert c1["lut_sha256"] != c2["lut_sha256"]
+
+    # Shared b12x activation contract: gated_relu2 is gated (2*I), relu2 stays ungated (1*I) & rejected by Bvt33.
+    from b12x.moe._shared.kernels.activations import (
+        GATED_RELU2,
+        is_gated_moe_activation,
+        moe_activation_w1_rows,
+    )
+
+    assert is_gated_moe_activation(GATED_RELU2) is True
+    assert moe_activation_w1_rows(GATED_RELU2, 128) == 256
+    assert is_gated_moe_activation("relu2") is False
+    with pytest.raises(ValueError, match="gated_relu2"):
+        _make_synthetic_bvt33_runtime(
+            experts=6, hidden=512, inter=256, topk=2, device=cpu, activation="relu2"
+        )
+
+    # Distinct active rate subsets produce distinct rate_set and contract digests.
+    rt_r0, meta_r0 = _make_synthetic_bvt33_runtime(
+        experts=4, hidden=512, inter=128, topk=2, device=cpu, rates_list=[0, 0, 1, 1]
+    )
+    rt_r7, meta_r7 = _make_synthetic_bvt33_runtime(
+        experts=4, hidden=512, inter=128, topk=2, device=cpu, rates_list=[5, 5, 7, 7]
+    )
+    assert rt_r0.rate_set == ("r150", "r200")
+    assert rt_r7.rate_set == ("r300", "r400")
+    assert (
+        trellismx_p8_attachment(
+            prepare_trellismx_bvt32_experts(rt_r0, meta_r0, top_k=2)
+        ).contract.computation()
+        != trellismx_p8_attachment(
+            prepare_trellismx_bvt32_experts(rt_r7, meta_r7, top_k=2)
+        ).contract.computation()
+    )
+
+    # Inactive reserved 2D LUT row (row 2) with 0x7F/0xFF is allowed when inactive; active row is rejected.
+    per_rate_unused_nan = per_rate.copy()
+    per_rate_unused_nan[2, 0] = np.uint16(0x007F)
+    rt_unused, _ = _make_synthetic_bvt33_runtime(
+        experts=6,
+        hidden=512,
+        inter=128,
+        topk=2,
+        device=cpu,
+        lut_tensor=torch.from_numpy(per_rate_unused_nan),
+        rates_list=[0, 1, 3, 5, 6, 7],
+    )
+    assert len(rt_unused.codebook_lut_sha256) == 64
+
+    # Fail-closed metadata & config guards: w2_output_h512_fused, regime0_max_r > 128, activation conflict, bad metadata['lut'].
+    base_t = {
+        "w1_codes": rt_r0.w1_codes,
+        "w1_expert_offsets": rt_r0.w1_expert_offsets,
+        "w1_expert_rates": rt_r0.w1_expert_rates,
+        "w1_row_scales": rt_r0.w1_row_scales,
+        "w2_codes": rt_r0.w2_codes,
+        "w2_expert_offsets": rt_r0.w2_expert_offsets,
+        "w2_expert_rates": rt_r0.w2_expert_rates,
+        "w2_row_scales": rt_r0.w2_row_scales,
+    }
+    with pytest.raises(ValueError, match="w2_output_h512_fused"):
+        Bvt33Pair8kNativeTPMoE(
+            base_t,
+            {**meta_r0, "w2_output_h512_fused": "1"},
+            layer=0,
+            tp_rank=0,
+            world_size=2,
+            device=cpu,
+            topk=2,
+            hidden=512,
+            intermediate=128,
+        )
+    with pytest.raises(ValueError, match="regime0_max_r"):
+        Bvt33Pair8kNativeTPMoE(
+            base_t,
+            meta_r0,
+            layer=0,
+            tp_rank=0,
+            world_size=2,
+            device=cpu,
+            topk=2,
+            hidden=512,
+            intermediate=128,
+            regime0_max_r=129,
+        )
+    with pytest.raises(ValueError, match="activation conflict"):
+        Bvt33Pair8kNativeTPMoE(
+            base_t,
+            {**meta_r0, "activation": "silu"},
+            layer=0,
+            tp_rank=0,
+            world_size=2,
+            device=cpu,
+            topk=2,
+            hidden=512,
+            intermediate=128,
+            activation="gated_relu2",
+        )
+    with pytest.raises(ValueError, match=r"metadata\['lut'\]"):
+        Bvt33Pair8kNativeTPMoE(
+            base_t,
+            {**meta_r0, "lut": "[1, 2, 3]"},
+            layer=0,
+            tp_rank=0,
+            world_size=2,
+            device=cpu,
+            topk=2,
+            hidden=512,
+            intermediate=128,
+        )
 
     # 3. plan_execution + _TrellisMxP8State.bind() propagate non-10.0 swiglu_limit and activation end-to-end.
     from b12x.moe import fused_moe
@@ -696,7 +856,7 @@ def test_bvt33_general_codebook_contracts_cpu():
         _scratch_specs,
     )
 
-    for act_name, lim_val in (("silu", 0.0), ("relu2", 16.0)):
+    for act_name, lim_val in (("silu", 0.0), ("gated_relu2", 16.0)):
         rt_p, meta_p = _make_synthetic_bvt33_runtime(
             experts=6,
             hidden=512,
@@ -731,8 +891,8 @@ def test_bvt33_general_codebook_contracts_cpu():
 
 
 @pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
-def test_bvt33_coalition_spec_r150_per_rate_lut_variable_size_relu2_cuda():
-    """SM120/SM121 cross-regime verification for R150, per-rate LUTs, lut_entries in {256, 16384}, sign_xor=none, relu2+cap16, and 0x7F scratch poisoning."""
+def test_bvt33_coalition_spec_r150_per_rate_lut_variable_size_gated_relu2_cuda():
+    """SM120/SM121 cross-regime verification for R150, per-rate LUTs, lut_entries in {256, 16384}, sign_xor=none, gated_relu2+cap16, hidden%512!=0, and 0x7F scratch poisoning."""
     import numpy as np
 
     dev = torch.device("cuda:0")
@@ -748,7 +908,7 @@ def test_bvt33_coalition_spec_r150_per_rate_lut_variable_size_relu2_cuda():
         inter=256,
         topk=4,
         device=dev,
-        activation="relu2",
+        activation="gated_relu2",
         swiglu_limit=16.0,
         sign_xor_mode="pair_msb",
         lut_tensor=torch.from_numpy(per_rate.copy()),
@@ -896,39 +1056,465 @@ def test_bvt33_coalition_spec_r150_per_rate_lut_variable_size_relu2_cuda():
         > 0.998
     )
 
-    # Case D: hidden % 512 != 0 (hidden=640) with dec_w1_pre_expand_x=True (verifies no tail truncation in DecW1N16)
-    rt_h640, _ = _make_synthetic_bvt33_runtime(
-        experts=6,
-        hidden=640,
-        inter=256,
-        topk=4,
-        device=dev,
-        activation="silu",
-        swiglu_limit=0.0,
-        dec_w1_pre_expand_x=True,
-        use_pdl=True,
-        regime1_max_m=128,
+    # Case D: hidden % 512 != 0 (hidden=640) across BOTH dec_w1_pre_expand_x=False (DecW1N8 R=8 & DecW1N16 R=24)
+    # and dec_w1_pre_expand_x=True (DecW1N16 R=24), verifying 16B LUT SMEM alignment and zero tail truncation.
+    for pre_expand in (False, True):
+        rt_h640, _ = _make_synthetic_bvt33_runtime(
+            experts=6,
+            hidden=640,
+            inter=256,
+            topk=4,
+            device=dev,
+            activation="silu",
+            swiglu_limit=0.0,
+            dec_w1_pre_expand_x=pre_expand,
+            use_pdl=True,
+            regime1_max_m=128,
+        )
+        progs_h640 = compile_bvt33_programs(rt_h640.program_spec, 64, 0)
+        rt_h640.install_compiled_programs(progs_h640, 64, None)
+        scratch_h640 = torch.empty(
+            bvt33_capacity_scratch_nbytes(rt_h640.program_spec, 64),
+            dtype=torch.uint8,
+            device=dev,
+        )
+        # M=2 (R=8 <= 16 -> DecW1N8) and M=6 (R=24 > 16 -> DecW1N16)
+        for m_h640 in (2, 6):
+            x640 = torch.randn((m_h640, 640), dtype=torch.bfloat16, device=dev) * 0.5
+            ids640 = torch.randint(0, 6, (m_h640, 4), dtype=torch.int32, device=dev)
+            wts640 = torch.softmax(
+                torch.randn((m_h640, 4), dtype=torch.float32, device=dev), dim=-1
+            )
+            h0 = torch.empty((m_h640, 640), dtype=torch.bfloat16, device=dev)
+            h1 = torch.empty((m_h640, 640), dtype=torch.bfloat16, device=dev)
+            rt_h640(x640, wts640, ids640, h0, scratch=scratch_h640, force_regime=0)
+            rt_h640(x640, wts640, ids640, h1, scratch=scratch_h640, force_regime=1)
+            torch.cuda.synchronize()
+            assert torch.isfinite(h0).all() and torch.isfinite(h1).all()
+            assert (
+                torch.nn.functional.cosine_similarity(
+                    h0.float().flatten(), h1.float().flatten(), dim=0
+                ).item()
+                > 0.998
+            )
+
+
+def _e4m3_byte_to_f32_table():
+    import numpy as np
+
+    tbl = np.zeros(256, dtype=np.float32)
+    for b in range(256):
+        s = -1.0 if (b & 0x80) else 1.0
+        exp = (b >> 3) & 0xF
+        man = b & 0x7
+        if exp == 0xF and man == 0x7:
+            tbl[b] = np.nan
+        elif exp == 0:
+            tbl[b] = s * (man / 8.0) * (2.0**-6)
+        else:
+            tbl[b] = s * (1.0 + man / 8.0) * (2.0 ** (exp - 7))
+    return tbl
+
+
+def _h128_matrix_f32():
+    import math
+    import numpy as np
+
+    h = np.array([[1.0]], dtype=np.float32)
+    for _ in range(7):
+        h = np.block([[h, h], [h, -h]])
+    return h / math.sqrt(128.0)
+
+
+def _decode_bvt33_expert_matrix_py(
+    codes_u8,
+    offset: int,
+    rate: int,
+    row_scales_f16,
+    lut_2d_u16,
+    *,
+    rows: int,
+    cols: int,
+    sign_xor_mode: str,
+):
+    """Independent pure-Python/NumPy golden decoder for a BVT33 PAIR8K expert weight matrix."""
+    import numpy as np
+    from b12x.moe._shared.p8.bvt33.ops import (
+        P8K_RATE_KSTEP,
+        P8K_RATE_LBITS,
+        P8K_RATE_SB_BYTES,
     )
-    progs_h640 = compile_bvt33_programs(rt_h640.program_spec, 64, 0)
-    rt_h640.install_compiled_programs(progs_h640, 64, None)
-    scratch_h640 = torch.empty(
-        bvt33_capacity_scratch_nbytes(rt_h640.program_spec, 64),
-        dtype=torch.uint8,
-        device=dev,
+
+    e4m3_tbl = _e4m3_byte_to_f32_table()
+    sb_bytes = P8K_RATE_SB_BYTES[rate]
+    k_step = P8K_RATE_KSTEP[rate]
+    l_bits = P8K_RATE_LBITS[rate]
+    num_luts, lut_entries = lut_2d_u16.shape
+    lut_row = lut_2d_u16[0 if num_luts == 1 else rate]
+    lut_bits = int(lut_entries).bit_length() - 1
+    eff_bits = min(l_bits, lut_bits)
+    idx_mask = (1 << eff_bits) - 1
+    do_sign = sign_xor_mode == "pair_msb" and l_bits > lut_bits
+    n_sign = 2 if (l_bits - lut_bits) >= 2 else 1
+
+    def _u32(buf, pos):
+        return int(np.frombuffer(buf[pos : pos + 4], dtype=np.uint32)[0])
+
+    def _u16(buf, pos):
+        return int(np.frombuffer(buf[pos : pos + 2], dtype=np.uint16)[0])
+
+    def _shf_r(lo, hi, s):
+        return ((lo >> s) | ((hi << (32 - s)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+    def _xor_sign(p, w):
+        if not do_sign:
+            return p
+        b0 = lut_bits
+        s0 = ((w >> (b0 - 7)) if b0 >= 7 else (w << (7 - b0))) & 0x80
+        if n_sign == 1:
+            return p ^ (s0 | (s0 << 8))
+        b1 = b0 + 1
+        s1 = ((w << (15 - b1)) if b1 <= 15 else (w >> (b1 - 15))) & 0x8000
+        return p ^ s0 ^ s1
+
+    n_n16 = rows // 16
+    n_k128 = cols // 128
+    out = np.zeros((rows, cols), dtype=np.float32)
+    raw_bytes = codes_u8.detach().cpu().numpy().tobytes()
+    scales = row_scales_f16.detach().cpu().numpy().astype(np.float32)
+
+    for n16 in range(n_n16):
+        for k128 in range(n_k128):
+            sbp = offset + (n16 * n_k128 + k128) * sb_bytes
+            for half in (0, 1):
+                for lane in range(32):
+                    r_in_8 = lane >> 2
+                    t_in_4 = lane & 3
+                    row_idx = n16 * 16 + half * 8 + r_in_8
+                    # Load raw half words matching bvt33_load_raw_half_const
+                    if rate == 0:
+                        a0 = _u32(raw_bytes, sbp + lane * 8 + half * 4)
+                        a1 = _u16(raw_bytes, sbp + 256 + lane * 4 + half * 2)
+                        a2 = a3 = 0
+                    elif rate == 1:
+                        a0 = _u32(raw_bytes, sbp + lane * 16 + half * 8)
+                        a1 = _u32(raw_bytes, sbp + lane * 16 + half * 8 + 4)
+                        a2 = a3 = 0
+                    elif rate == 3:
+                        a0 = _u32(raw_bytes, sbp + lane * 16 + half * 8)
+                        a1 = _u32(raw_bytes, sbp + lane * 16 + half * 8 + 4)
+                        a2 = _u16(raw_bytes, sbp + 512 + lane * 4 + half * 2)
+                        a3 = 0
+                    elif rate == 5:
+                        a0 = _u32(raw_bytes, sbp + lane * 16 + half * 8)
+                        a1 = _u32(raw_bytes, sbp + lane * 16 + half * 8 + 4)
+                        a2 = _u32(raw_bytes, sbp + 512 + lane * 8 + half * 4)
+                        a3 = 0
+                    elif rate == 6:
+                        a0 = _u32(raw_bytes, sbp + lane * 16 + half * 8)
+                        a1 = _u32(raw_bytes, sbp + lane * 16 + half * 8 + 4)
+                        a2 = _u32(raw_bytes, sbp + 512 + lane * 8 + half * 4)
+                        a3 = _u16(raw_bytes, sbp + 768 + lane * 4 + half * 2)
+                    else:
+                        a0 = _u32(raw_bytes, sbp + lane * 16 + half * 8)
+                        a1 = _u32(raw_bytes, sbp + lane * 16 + half * 8 + 4)
+                        a2 = _u32(raw_bytes, sbp + 512 + lane * 16 + half * 8)
+                        a3 = _u32(raw_bytes, sbp + 512 + lane * 16 + half * 8 + 4)
+
+                    for ks in range(4):
+                        if rate == 0:
+                            if ks == 0:
+                                w_lo = a0
+                            elif ks == 1:
+                                w_lo = _shf_r(a0, a1, 12)
+                            elif ks == 2:
+                                w_lo = _shf_r(a0, a1, 24)
+                            else:
+                                w_lo = ((a1 >> 4) & 0xFFF) | ((a0 << 12) & 0xFFFFFFFF)
+                            w_s3 = w_lo >> 9
+                        elif rate == 1:
+                            if ks == 0:
+                                w_lo = a0
+                            elif ks == 1:
+                                w_lo = _shf_r(a0, a1, 16)
+                            elif ks == 2:
+                                w_lo = a1
+                            else:
+                                w_lo = _shf_r(a1, a0, 16)
+                            w_s3 = w_lo >> 12
+                        elif rate == 3:
+                            if ks == 0:
+                                w_lo = a0
+                            elif ks == 1:
+                                w_lo = _shf_r(a0, a1, 20)
+                            elif ks == 2:
+                                w_lo = _shf_r(a1, a2, 8)
+                            else:
+                                w_lo = (
+                                    (a1 >> 28)
+                                    | ((a2 << 4) & 0xFFFFFFFF)
+                                    | ((a0 << 20) & 0xFFFFFFFF)
+                                )
+                            w_s3 = w_lo >> 15
+                        elif rate == 5:
+                            if ks == 0:
+                                w_lo = a0
+                            elif ks == 1:
+                                w_lo = _shf_r(a0, a1, 24)
+                            elif ks == 2:
+                                w_lo = _shf_r(a1, a2, 16)
+                            else:
+                                w_lo = _shf_r(a2, a0, 8)
+                            w_s3 = w_lo >> 18
+                        elif rate == 6:
+                            if ks == 0:
+                                w_lo, w_s3 = a0, _shf_r(a0, a1, 21)
+                            elif ks == 1:
+                                w_lo, w_s3 = _shf_r(a0, a1, 28), _shf_r(a1, a2, 17)
+                            elif ks == 2:
+                                w_lo, w_s3 = _shf_r(a1, a2, 24), a2 >> 13
+                            else:
+                                w_lo = (a2 >> 20) | ((a3 << 12) & 0xFFFFFFFF)
+                                w_s3 = ((a3 >> 9) & 0x7F) | ((a0 & 0x7F) << 7)
+                        else:
+                            if ks == 0:
+                                w_lo, w_s3 = a0, _shf_r(a0, a1, 24)
+                            elif ks == 1:
+                                w_lo, w_s3 = a1, _shf_r(a1, a2, 24)
+                            elif ks == 2:
+                                w_lo, w_s3 = a2, _shf_r(a2, a3, 24)
+                            else:
+                                w_lo, w_s3 = a3, _shf_r(a3, a0, 24)
+
+                        ws = (w_lo, w_lo >> k_step, w_lo >> (2 * k_step), w_s3)
+                        pairs = [_xor_sign(int(lut_row[w & idx_mask]), w) for w in ws]
+                        k32 = k128 * 4 + ks
+                        xb_lo = k32 * 32 + t_in_4 * 4
+                        xb_hi = xb_lo + 16
+                        out[row_idx, xb_lo + 0] = e4m3_tbl[pairs[0] & 0xFF]
+                        out[row_idx, xb_lo + 1] = e4m3_tbl[(pairs[0] >> 8) & 0xFF]
+                        out[row_idx, xb_lo + 2] = e4m3_tbl[pairs[1] & 0xFF]
+                        out[row_idx, xb_lo + 3] = e4m3_tbl[(pairs[1] >> 8) & 0xFF]
+                        out[row_idx, xb_hi + 0] = e4m3_tbl[pairs[2] & 0xFF]
+                        out[row_idx, xb_hi + 1] = e4m3_tbl[(pairs[2] >> 8) & 0xFF]
+                        out[row_idx, xb_hi + 2] = e4m3_tbl[pairs[3] & 0xFF]
+                        out[row_idx, xb_hi + 3] = e4m3_tbl[(pairs[3] >> 8) & 0xFF]
+
+    return out * scales[:, None]
+
+
+def _k32_perm_128(arr):
+    import numpy as np
+
+    v = arr.reshape(*arr.shape[:-1], 32, 4)
+    out = np.empty_like(v)
+    for lane in range(32):
+        block = lane >> 3
+        word = lane & 7
+        src_lo = (block << 3) | (word & 4) | ((word & 1) ^ ((word >> 2) & 1))
+        src_hi = src_lo | 2
+        if (word & 2) == 0:
+            out[..., lane, 0] = v[..., src_lo, 0]
+            out[..., lane, 1] = v[..., src_lo, 1]
+            out[..., lane, 2] = v[..., src_hi, 0]
+            out[..., lane, 3] = v[..., src_hi, 1]
+        else:
+            out[..., lane, 0] = v[..., src_lo, 2]
+            out[..., lane, 1] = v[..., src_lo, 3]
+            out[..., lane, 2] = v[..., src_hi, 2]
+            out[..., lane, 3] = v[..., src_hi, 3]
+    return out.reshape(arr.shape)
+
+
+def _golden_bvt33_forward_py(
+    rt: Bvt33Pair8kNativeTPMoE, x_bf16, topk_weights, topk_ids
+):
+    """Independent Python/NumPy golden forward reference for Bvt33Pair8kNativeTPMoE."""
+    import numpy as np
+
+    h128 = _h128_matrix_f32()
+    x = x_bf16.detach().cpu().float().numpy()
+    if rt.apply_h128_in:
+        x = (x.reshape(x.shape[0], -1, 128) @ h128).reshape(x.shape)
+    x = _k32_perm_128(x.reshape(x.shape[0], -1, 128)).reshape(x.shape)
+
+    lut_2d = (
+        rt.pair8k_lut_u8.detach()
+        .cpu()
+        .numpy()
+        .view(np.uint16)
+        .reshape(rt.num_luts, rt.lut_entries)
     )
-    # R = 6 * 4 = 24 > 16 triggers DecW1N16 (pre_expand_x=True) in Regime 0
-    x640 = torch.randn((6, 640), dtype=torch.bfloat16, device=dev) * 0.5
-    ids640 = torch.randint(0, 6, (6, 4), dtype=torch.int32, device=dev)
-    wts640 = torch.softmax(torch.randn((6, 4), dtype=torch.float32, device=dev), dim=-1)
-    h0 = torch.empty((6, 640), dtype=torch.bfloat16, device=dev)
-    h1 = torch.empty((6, 640), dtype=torch.bfloat16, device=dev)
-    rt_h640(x640, wts640, ids640, h0, scratch=scratch_h640, force_regime=0)
-    rt_h640(x640, wts640, ids640, h1, scratch=scratch_h640, force_regime=1)
-    torch.cuda.synchronize()
-    assert torch.isfinite(h0).all() and torch.isfinite(h1).all()
-    assert (
-        torch.nn.functional.cosine_similarity(
-            h0.float().flatten(), h1.float().flatten(), dim=0
-        ).item()
-        > 0.998
-    )
+    w1_rates = rt.w1_expert_rates.detach().cpu().numpy()
+    w2_rates = rt.w2_expert_rates.detach().cpu().numpy()
+    w1_offs = rt.w1_expert_offsets.detach().cpu().numpy()
+    w2_offs = rt.w2_expert_offsets.detach().cpu().numpy()
+
+    ids = topk_ids.detach().cpu().numpy()
+    wts = topk_weights.detach().cpu().float().numpy()
+    active_e = sorted({int(e) for e in ids.ravel() if 0 <= int(e) < rt.experts})
+    w1_mats = {
+        e: _decode_bvt33_expert_matrix_py(
+            rt.w1_codes,
+            int(w1_offs[e]),
+            int(w1_rates[e]),
+            rt.w1_row_scales[e],
+            lut_2d,
+            rows=2 * rt.intermediate,
+            cols=rt.hidden,
+            sign_xor_mode=rt.sign_xor_mode,
+        )
+        for e in active_e
+    }
+    w2_mats = {
+        e: _decode_bvt33_expert_matrix_py(
+            rt.w2_codes,
+            int(w2_offs[e]),
+            int(w2_rates[e]),
+            rt.w2_row_scales[e],
+            lut_2d,
+            rows=rt.hidden,
+            cols=rt.intermediate,
+            sign_xor_mode=rt.sign_xor_mode,
+        )
+        for e in active_e
+    }
+
+    M = x.shape[0]
+    out = np.zeros((M, rt.hidden), dtype=np.float32)
+    lim = float(rt.clamp_scale)
+    for m in range(M):
+        for k in range(rt.topk):
+            e = int(ids[m, k])
+            if e < 0 or e >= rt.experts:
+                continue
+            gu = w1_mats[e] @ x[m]
+            g = gu[: rt.intermediate]
+            u = gu[rt.intermediate :]
+            if lim > 0.0:
+                gc = np.minimum(g, lim)
+                uc = np.clip(u, -lim, lim)
+            else:
+                gc = g
+                uc = u
+            if rt.activation == "silu":
+                act = (gc / (1.0 + np.exp(-gc))) * uc
+            else:
+                r = np.maximum(gc, 0.0)
+                act = (r * r) * uc
+            if rt.apply_h128_mid:
+                act = (act.reshape(-1, 128) @ h128).reshape(-1)
+            act = _k32_perm_128(act.reshape(-1, 128)).reshape(-1)
+            y = w2_mats[e] @ act
+            out[m] += float(wts[m, k]) * y
+    return torch.from_numpy(out)
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+def test_bvt33_golden_python_reference_cuda():
+    """Verify all 3 GPU regimes against an independent Python/NumPy golden decoder across rates, LUT sizes, sign_xor modes, and activations."""
+    import numpy as np
+
+    dev = torch.device("cuda:0")
+    base_lut = build_canonical_pair8k_u16()
+
+    # Covers 1-bit pair_msb sign-XOR across lut_entries in {1024 (R150), 2048 (R200), 4096 (R250), 8192 (R300/350/400)},
+    # 2-bit pair_msb sign-XOR, sign_xor_mode="none" (lut_entries=256), per-rate 2D LUT, silu (cap0 & cap10), and gated_relu2 (cap16).
+    per_rate_1k = np.zeros((8, 1024), dtype=np.uint16)
+    for rid in (0, 1, 3, 5, 6, 7):
+        per_rate_1k[rid] = np.roll(base_lut, rid * 53)[:1024]
+
+    cases = [
+        (
+            "all6_lut4096_silu0",
+            base_lut.copy(),
+            [0, 1, 3, 5, 6, 7],
+            "pair_msb",
+            "silu",
+            0.0,
+        ),
+        (
+            "r150_lut1024_1bit_xor",
+            base_lut[:1024].copy(),
+            [0, 0, 1, 3, 5, 7],
+            "pair_msb",
+            "silu",
+            10.0,
+        ),
+        (
+            "r200_lut2048_1bit_xor",
+            base_lut[:2048].copy(),
+            [1, 1, 3, 5, 6, 7],
+            "pair_msb",
+            "silu",
+            0.0,
+        ),
+        (
+            "r300_lut8192_1bit_xor",
+            np.tile(base_lut, 2).copy(),
+            [0, 1, 3, 5, 6, 7],
+            "pair_msb",
+            "silu",
+            10.0,
+        ),
+        (
+            "per_rate_1k_gated_relu2",
+            per_rate_1k,
+            [0, 1, 3, 5, 6, 7],
+            "pair_msb",
+            "gated_relu2",
+            16.0,
+        ),
+        (
+            "lut256_none_silu0",
+            base_lut[:256].copy(),
+            [0, 1, 3, 5, 6, 7],
+            "none",
+            "silu",
+            0.0,
+        ),
+    ]
+
+    for name, lut_np, rates, xor_mode, act_name, lim in cases:
+        rt, _ = _make_synthetic_bvt33_runtime(
+            experts=6,
+            hidden=512,
+            inter=128,
+            topk=2,
+            device=dev,
+            activation=act_name,
+            swiglu_limit=lim,
+            sign_xor_mode=xor_mode,
+            lut_tensor=torch.from_numpy(lut_np.copy()),
+            rates_list=rates,
+            use_pdl=True,
+            regime1_max_m=128,
+        )
+        progs = compile_bvt33_programs(rt.program_spec, 16, 0)
+        rt.install_compiled_programs(progs, 16, None)
+        scratch = torch.empty(
+            bvt33_capacity_scratch_nbytes(rt.program_spec, 16),
+            dtype=torch.uint8,
+            device=dev,
+        )
+        torch.manual_seed(9001)
+        x = torch.randn((4, 512), dtype=torch.bfloat16, device=dev) * 0.5
+        ids = torch.tensor(
+            [[0, 1], [2, 3], [4, 5], [0, 5]], dtype=torch.int32, device=dev
+        )
+        wts = torch.tensor(
+            [[0.6, 0.4], [0.3, 0.7], [0.5, 0.5], [0.8, 0.2]],
+            dtype=torch.float32,
+            device=dev,
+        )
+        ref = _golden_bvt33_forward_py(rt, x, wts, ids)
+        assert torch.isfinite(ref).all(), f"{name}: non-finite golden ref"
+        for reg in (0, 1, 2):
+            out = torch.empty((4, 512), dtype=torch.bfloat16, device=dev)
+            rt(x, wts, ids, out, scratch=scratch, force_regime=reg)
+            torch.cuda.synchronize()
+            assert torch.isfinite(out).all(), f"{name} reg={reg}: non-finite output"
+            cos = torch.nn.functional.cosine_similarity(
+                out.cpu().float().flatten(), ref.flatten(), dim=0
+            ).item()
+            assert cos > 0.995, f"{name} reg={reg} golden mismatch: cos={cos:.6f}"
