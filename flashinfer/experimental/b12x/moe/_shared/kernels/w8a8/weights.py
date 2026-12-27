@@ -197,6 +197,8 @@ def prepare_w8a8_mxfp8_weights(
     hidden_size: int,
     intermediate_size: int,
     activation: str = "silu",
+    allocate=None,
+    scale_allocate=None,
 ) -> PreparedW8A8MXFP8Weights:
     """Prepare W8A8 MXFP8 expert weights for the fused MoE kernel.
 
@@ -275,6 +277,9 @@ def prepare_w8a8_mxfp8_weights(
         k=intermediate_size,
     )
 
+    alloc = torch.empty if allocate is None else allocate
+    scale_alloc = alloc if scale_allocate is None else scale_allocate
+
     w13_scale_2 = _validate_expert_scalars(
         w13_scale_2, name="w13_scale_2", num_experts=num_experts
     )
@@ -291,21 +296,25 @@ def prepare_w8a8_mxfp8_weights(
         w2_scale_2 = torch.ones(
             num_experts, dtype=torch.float32, device=w2_values.device
         )
+    w13_alpha = alloc(
+        w13_scale_2.shape, dtype=torch.float32, device=w13_values.device
+    )
     if a1_gscale is None:
-        w13_alpha = w13_scale_2.clone()
+        w13_alpha.copy_(w13_scale_2)
     else:
         a1 = _validate_expert_scalars(
             a1_gscale, name="a1_gscale", num_experts=num_experts
         )
-        w13_alpha = torch.empty_like(w13_scale_2)
         torch.div(w13_scale_2, a1, out=w13_alpha)
+    w2_alpha = alloc(
+        w2_scale_2.shape, dtype=torch.float32, device=w2_values.device
+    )
     if a2_gscale is None:
-        w2_alpha = w2_scale_2.clone()
+        w2_alpha.copy_(w2_scale_2)
     else:
         a2 = _validate_expert_scalars(
             a2_gscale, name="a2_gscale", num_experts=num_experts
         )
-        w2_alpha = torch.empty_like(w2_scale_2)
         torch.div(w2_scale_2, a2, out=w2_alpha)
     for name, alpha in (("w13", w13_alpha), ("w2", w2_alpha)):
         if not bool(torch.isfinite(alpha).all().item()):
@@ -318,7 +327,7 @@ def prepare_w8a8_mxfp8_weights(
     if is_gated and w13_split_halves(intermediate_size):
         # The gate half begins mid-atom; swizzle each half on its own so both
         # FC1 TMA descriptors address 128-row atoms from row zero.
-        w13_sf_swizzled = torch.stack(
+        w13_swizzled_tmp = torch.stack(
             [
                 swizzle_block_scale(half.contiguous().view(torch.float8_e8m0fnu))
                 for half in (
@@ -326,16 +335,39 @@ def prepare_w8a8_mxfp8_weights(
                     w13_grid[:, intermediate_size:],
                 )
             ]
-        )
+        ).view(torch.uint8).contiguous()
     else:
-        w13_sf_swizzled = swizzle_block_scale(w13_grid.view(torch.float8_e8m0fnu))
-    w2_sf_swizzled = swizzle_block_scale(w2_grid.view(torch.float8_e8m0fnu))
+        w13_swizzled_tmp = swizzle_block_scale(
+            w13_grid.view(torch.float8_e8m0fnu)
+        ).view(torch.uint8).contiguous()
+    w2_swizzled_tmp = swizzle_block_scale(
+        w2_grid.view(torch.float8_e8m0fnu)
+    ).view(torch.uint8).contiguous()
+
+    if allocate is None and scale_allocate is None:
+        w13_sf_swizzled = w13_swizzled_tmp
+        w2_sf_swizzled = w2_swizzled_tmp
+    else:
+        w13_sf_swizzled = scale_alloc(
+            w13_swizzled_tmp.shape,
+            dtype=torch.uint8,
+            device=w13_swizzled_tmp.device,
+        )
+        w13_sf_swizzled.copy_(w13_swizzled_tmp)
+        del w13_swizzled_tmp
+        w2_sf_swizzled = scale_alloc(
+            w2_swizzled_tmp.shape,
+            dtype=torch.uint8,
+            device=w2_swizzled_tmp.device,
+        )
+        w2_sf_swizzled.copy_(w2_swizzled_tmp)
+        del w2_swizzled_tmp
 
     return PreparedW8A8MXFP8Weights(
         w13_values=w13_values,
         w2_values=w2_values,
-        w13_sf_swizzled=w13_sf_swizzled.view(torch.uint8).contiguous(),
-        w2_sf_swizzled=w2_sf_swizzled.view(torch.uint8).contiguous(),
+        w13_sf_swizzled=w13_sf_swizzled,
+        w2_sf_swizzled=w2_sf_swizzled,
         w13_alpha=w13_alpha,
         w2_alpha=w2_alpha,
         num_experts=num_experts,

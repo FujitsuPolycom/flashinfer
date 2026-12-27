@@ -15,7 +15,7 @@ from pathlib import Path
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass
-from threading import Lock
+from threading import Lock, RLock
 from typing import Any
 from types import FunctionType, ModuleType
 
@@ -57,7 +57,7 @@ _TRITON_HOOK_LOCK = Lock()
 _TRITON_JIT_COMPILE_LOCK = Lock()
 _RESIDENT_PROGRAMS = weakref.WeakValueDictionary()
 _LIVE_RETAINED_PROGRAMS = weakref.WeakSet()
-_LIVE_PROGRAMS_LOCK = Lock()
+_LIVE_PROGRAMS_LOCK = RLock()
 _LIVE_DEFERRED_KERNELS: dict[ProgramKey, dict[int, weakref.ref[Any]]] = {}
 _LIVE_TRITON_KERNELS: dict[ProgramKey, dict[int, weakref.ref[Any]]] = {}
 _NATIVE_JITS = weakref.WeakSet()

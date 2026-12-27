@@ -1075,10 +1075,10 @@ class TPMoEScratchCaps:
         if type(self.swiglu_clamp_after_silu) is not bool:
             raise TypeError("swiglu_clamp_after_silu must be a boolean")
         if self.swiglu_clamp_after_silu and (
-            quant_mode not in {"nvfp4", "w4a16"} or self.activation != "silu"
+            quant_mode not in {"nvfp4", "w4a16", "w8a8_mx"} or self.activation != "silu"
         ):
             raise ValueError(
-                "post-SiLU clamping requires SiLU with A4 or A16 activations"
+                "post-SiLU clamping requires SiLU with A4, A8 (w8a8_mx), or A16 activations"
             )
         if self.core_token_counts is not None:
             object.__setattr__(
@@ -9481,6 +9481,8 @@ def _prepare_w8a8_from_mxfp8_source(
     num_experts: int,
     hidden_size: int,
     intermediate_size: int,
+    allocate=None,
+    scale_allocate=None,
 ):
     """Prepare MXFP8 experts and resolve their dynamic-launch views.
 
@@ -9532,6 +9534,8 @@ def _prepare_w8a8_from_mxfp8_source(
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         activation=activation,
+        allocate=allocate,
+        scale_allocate=scale_allocate,
     )
     # Geometry and pointer resolution happen here, once per prepared layer;
     # the launch path reads launch_views directly.
@@ -9813,9 +9817,13 @@ def prepare_b12x_fp4_moe_weights(
             "non-Trellis weight preparation is missing: " + ", ".join(missing)
         )
     if unit_alpha_recipe and a1_gscale is None:
-        a1_gscale = torch.ones((), dtype=torch.float32, device=w1_fp4.device)
+        a1_gscale = (torch.empty if allocate is None else allocate)(
+            (), dtype=torch.float32, device=w1_fp4.device
+        ).fill_(1)
     if unit_alpha_recipe and a2_gscale is None:
-        a2_gscale = torch.ones((), dtype=torch.float32, device=w1_fp4.device)
+        a2_gscale = (torch.empty if allocate is None else allocate)(
+            (), dtype=torch.float32, device=w1_fp4.device
+        ).fill_(1)
     assert w1_blockscale is not None and w2_blockscale is not None
 
     if int(w1_fp4.shape[0]) != plan.num_experts:
@@ -10004,6 +10012,8 @@ def prepare_b12x_fp4_moe_weights(
             num_experts=plan.num_experts,
             hidden_size=plan.hidden_size,
             intermediate_size=plan.intermediate_size,
+            allocate=allocate,
+            scale_allocate=scale_allocate,
         )
         representation = _PreparedWeightRepresentation(
             quant_mode="w8a8_mx",
