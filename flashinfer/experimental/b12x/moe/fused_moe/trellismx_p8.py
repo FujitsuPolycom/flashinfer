@@ -1538,12 +1538,16 @@ def _check_activation(
 ) -> None:
     activation = experts.plan.activation
     if allow_general_bvt:
-        lim = activation.swiglu_limit
+        lim = (
+            activation.relu2_clamp_scale
+            if activation.nonlinearity == "clamped_relu2"
+            else activation.swiglu_limit
+        )
         valid_limit = (
             lim is not None and math.isfinite(float(lim)) and float(lim) >= 0.0
         )
         _require(
-            activation.nonlinearity in ("silu", "gated_relu2")
+            activation.nonlinearity in ("silu", "gated_relu2", "clamped_relu2")
             and valid_limit
             and not activation.swiglu_clamp_after_silu
             and activation.swiglu_alpha in (None, 1.0)
@@ -1637,7 +1641,7 @@ def attach_trellismx_p8_runtime(
     rt_activation = str(getattr(runtime, "activation", "silu"))
     if is_general_bvt:
         _require(
-            rt_activation in ("silu", "gated_relu2")
+            rt_activation in ("silu", "gated_relu2", "clamped_relu2")
             and rt_activation == experts.plan.activation.nonlinearity,
             f"the P8 runtime's activation={rt_activation!r} does not match the "
             f"bundle's {experts.plan.activation.nonlinearity!r}",
@@ -2067,13 +2071,24 @@ def prepare_trellismx_bvt32_experts(
         or outer_plan.activation.swiglu_limit != rt_swiglu_lim
         or outer_plan._impl is not impl_plan
     ):
-        outer_plan = replace(
-            outer_plan,
-            activation=replace(
+        if rt_activation == "clamped_relu2":
+            new_act = replace(
+                outer_plan.activation,
+                nonlinearity=rt_activation,
+                swiglu_limit=None,
+                swiglu_alpha=None,
+                swiglu_beta=None,
+                relu2_clamp_scale=rt_swiglu_lim,
+            )
+        else:
+            new_act = replace(
                 outer_plan.activation,
                 nonlinearity=rt_activation,
                 swiglu_limit=rt_swiglu_lim,
-            ),
+            )
+        outer_plan = replace(
+            outer_plan,
+            activation=new_act,
             _impl=impl_plan,
         )
     dev = torch.device(runtime.device)
@@ -3086,9 +3101,14 @@ def plan_p8_execution(
             "the P8 runtime's arithmetic is fixed; fast_math=False cannot be honored"
         )
     activation = experts.plan.activation
+    act_lim = (
+        activation.relu2_clamp_scale
+        if activation.nonlinearity == "clamped_relu2"
+        else activation.swiglu_limit
+    )
     if (
         activation.nonlinearity != contract.activation
-        or activation.swiglu_limit != contract.swiglu_limit
+        or act_lim != contract.swiglu_limit
         or activation.swiglu_clamp_after_silu != contract.swiglu_clamp_after_silu
         or activation.swiglu_alpha not in (None, 1.0)
         or activation.swiglu_beta not in (None, 0.0)

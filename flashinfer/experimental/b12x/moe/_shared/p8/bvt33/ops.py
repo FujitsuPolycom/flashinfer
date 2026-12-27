@@ -995,6 +995,40 @@ def b3_act_gate(
     return r * r
 
 
+@dsl_user_op
+def b3_tanh_approx(x: Float32, *, loc=None, ip=None) -> Float32:
+    """Fast SM120 FP32 tanh via hardware MUFU tanh.approx.f32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(x).ir_value(loc=loc, ip=ip)],
+            "tanh.approx.f32 $0, $1;",
+            "=f,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def b3_act_ungated(
+    x: Float32,
+    activation: cutlass.Constexpr[str],
+    clamp_scale: cutlass.Constexpr[float],
+) -> Float32:
+    """Ungated activation: clamped_relu2 = relu(c * tanh(x / c))^2 or relu2 = relu(x)^2."""
+    lim = float(clamp_scale)
+    z = Float32(0.0)
+    if cutlass.const_expr(str(activation) == "clamped_relu2" and lim > 0.0):
+        v = Float32(lim) * b3_tanh_approx(x * Float32(1.0 / lim))
+        r = v if v > z else z
+        return r * r
+    if cutlass.const_expr(str(activation) == "silu"):
+        return b3_silu_uncapped(x)
+    r = x if x > z else z
+    return r * r
+
+
 @cute.jit
 def b3_act_gated(
     g: Float32,
@@ -1052,6 +1086,8 @@ __all__ = [
     "RATE_400_RAW",
     "b3_act_gate",
     "b3_act_gated",
+    "b3_act_ungated",
+    "b3_tanh_approx",
     "b3_act_up",
     "b3_silu_uncapped",
     "b3_swiglu_uncapped",

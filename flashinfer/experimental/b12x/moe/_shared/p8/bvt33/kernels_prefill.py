@@ -68,6 +68,7 @@ from b12x.moe._shared.p8.bvt33.ops import (
     P8K_RATE_SB_BYTES,
     b3_act_gate,
     b3_act_gated,
+    b3_act_ungated,
     b3_act_up,
     b33_mma_4x_e4m3_sfb127,
     b33_red_add_f32,
@@ -188,6 +189,7 @@ def _p8k_fc1_prod_loop_rate(
     use_noalloc: cutlass.Constexpr[bool],
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
+    gated: cutlass.Constexpr[bool] = True,
 ):
     n_k32 = Int32(hidden // 32)
     n_k128 = Int32(hidden // 128)
@@ -216,8 +218,8 @@ def _p8k_fc1_prod_loop_rate(
         )
         cg0 = bvt33_load_raw_const(ag0, lane, rate, l2_policy, use_noalloc)
         cg1 = bvt33_load_raw_const(ag1, lane, rate, l2_policy, use_noalloc)
-        cu0 = bvt33_load_raw_const(au0, lane, rate, l2_policy, use_noalloc)
-        cu1 = bvt33_load_raw_const(au1, lane, rate, l2_policy, use_noalloc)
+        cu0 = bvt33_load_raw_const(au0, lane, rate, l2_policy, use_noalloc) if cutlass.const_expr(gated) else cg0
+        cu1 = bvt33_load_raw_const(au1, lane, rate, l2_policy, use_noalloc) if cutlass.const_expr(gated) else cg1
         for ks in cutlass.range_constexpr(4):
             k32 = (k128 << Int32(2)) + Int32(ks)
             b_stg = ks & 1
@@ -242,8 +244,7 @@ def _p8k_fc1_prod_loop_rate(
             b_off = Uint32(b_stg * 4096) + Uint32((n8_0 * Int32(32) + lane) << Int32(3))
             g00, g01 = bvt33_extract_ks_pair8k_const(cg0, ks, rate)
             g10, g11 = bvt33_extract_ks_pair8k_const(cg1, ks, rate)
-            u00, u01 = bvt33_extract_ks_pair8k_const(cu0, ks, rate)
-            u10, u11 = bvt33_extract_ks_pair8k_const(cu1, ks, rate)
+
             p0, p1 = bvt33_unpack_qmma_pair8k(
                 g00, s_pair, rate, lut_entries, sign_xor_mode
             )
@@ -260,22 +261,25 @@ def _p8k_fc1_prod_loop_rate(
                 g11, s_pair, rate, lut_entries, sign_xor_mode
             )
             b33_st_shared_v2_u32(s_bg + b_off + Uint32(3 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(
-                u00, s_pair, rate, lut_entries, sign_xor_mode
-            )
-            b33_st_shared_v2_u32(s_bu + b_off + Uint32(0 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(
-                u01, s_pair, rate, lut_entries, sign_xor_mode
-            )
-            b33_st_shared_v2_u32(s_bu + b_off + Uint32(1 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(
-                u10, s_pair, rate, lut_entries, sign_xor_mode
-            )
-            b33_st_shared_v2_u32(s_bu + b_off + Uint32(2 * 256), p0, p1)
-            p0, p1 = bvt33_unpack_qmma_pair8k(
-                u11, s_pair, rate, lut_entries, sign_xor_mode
-            )
-            b33_st_shared_v2_u32(s_bu + b_off + Uint32(3 * 256), p0, p1)
+            if cutlass.const_expr(gated):
+                u00, u01 = bvt33_extract_ks_pair8k_const(cu0, ks, rate)
+                u10, u11 = bvt33_extract_ks_pair8k_const(cu1, ks, rate)
+                p0, p1 = bvt33_unpack_qmma_pair8k(
+                    u00, s_pair, rate, lut_entries, sign_xor_mode
+                )
+                b33_st_shared_v2_u32(s_bu + b_off + Uint32(0 * 256), p0, p1)
+                p0, p1 = bvt33_unpack_qmma_pair8k(
+                    u01, s_pair, rate, lut_entries, sign_xor_mode
+                )
+                b33_st_shared_v2_u32(s_bu + b_off + Uint32(1 * 256), p0, p1)
+                p0, p1 = bvt33_unpack_qmma_pair8k(
+                    u10, s_pair, rate, lut_entries, sign_xor_mode
+                )
+                b33_st_shared_v2_u32(s_bu + b_off + Uint32(2 * 256), p0, p1)
+                p0, p1 = bvt33_unpack_qmma_pair8k(
+                    u11, s_pair, rate, lut_entries, sign_xor_mode
+                )
+                b33_st_shared_v2_u32(s_bu + b_off + Uint32(3 * 256), p0, p1)
             if k32 + Int32(1) < n_k32:
                 b3_cp_async_wait(1)
             else:
@@ -363,6 +367,7 @@ class Bvt33WsFc1M128SiluKernel:
         hidden: int = 5120,
         inter: int = 1152,
         apply_h128: bool = True,
+        gated: bool = True,
         activation: str = "silu",
         clamp_scale: float = 10.0,
         lut_entries: int = 4096,
@@ -375,6 +380,7 @@ class Bvt33WsFc1M128SiluKernel:
         self.hidden = int(hidden)
         self.inter = int(inter)
         self.apply_h128 = bool(apply_h128)
+        self.gated = bool(gated)
         self.activation = str(activation)
         self.clamp_scale = float(clamp_scale)
         self.lut_entries = int(lut_entries)
@@ -583,6 +589,7 @@ class Bvt33WsFc1M128SiluKernel:
                             self.use_noalloc,
                             self.lut_entries,
                             self.sign_xor_mode,
+                            self.gated,
                         )
                     elif rate_m == Int32(1):
                         _p8k_fc1_prod_loop_rate(
@@ -607,6 +614,7 @@ class Bvt33WsFc1M128SiluKernel:
                             self.use_noalloc,
                             self.lut_entries,
                             self.sign_xor_mode,
+                            self.gated,
                         )
                     elif rate_m == Int32(3):
                         _p8k_fc1_prod_loop_rate(
@@ -631,6 +639,7 @@ class Bvt33WsFc1M128SiluKernel:
                             self.use_noalloc,
                             self.lut_entries,
                             self.sign_xor_mode,
+                            self.gated,
                         )
                     elif rate_m == Int32(5):
                         _p8k_fc1_prod_loop_rate(
@@ -655,6 +664,7 @@ class Bvt33WsFc1M128SiluKernel:
                             self.use_noalloc,
                             self.lut_entries,
                             self.sign_xor_mode,
+                            self.gated,
                         )
                     elif rate_m == Int32(6):
                         _p8k_fc1_prod_loop_rate(
@@ -679,6 +689,7 @@ class Bvt33WsFc1M128SiluKernel:
                             self.use_noalloc,
                             self.lut_entries,
                             self.sign_xor_mode,
+                            self.gated,
                         )
                     else:
                         _p8k_fc1_prod_loop_rate(
@@ -703,6 +714,7 @@ class Bvt33WsFc1M128SiluKernel:
                             self.use_noalloc,
                             self.lut_entries,
                             self.sign_xor_mode,
+                            self.gated,
                         )
                     b3_bar_arrive(5, 384)
                 else:
@@ -718,12 +730,12 @@ class Bvt33WsFc1M128SiluKernel:
                         u_acc[ii] = Float32(0.0)
 
                     rsg_base = Int64(w1_scales_ptr.toint()) + (
-                        Int64(eid_m) * Int64(2 * self.inter) + Int64(n128_m << Int32(7))
+                        Int64(eid_m) * Int64(2 * self.inter if cutlass.const_expr(self.gated) else self.inter) + Int64(n128_m << Int32(7))
                     ) * Int64(2)
                     rsu_base = rsg_base + Int64(self.inter * 2)
 
-                    if is_m64 != Int32(0):
-                        s_b_my = s_bg if m_grp == Int32(0) else s_bu
+                    if cutlass.const_expr(self.gated) and is_m64 != Int32(0):
+                        s_b_my = s_bg if (m_grp == Int32(0) or not cutlass.const_expr(self.gated)) else s_bu
                         k32 = Int32(0)
                         while k32 < n_k32:
                             b_stg = k32 & Int32(1)
@@ -732,20 +744,21 @@ class Bvt33WsFc1M128SiluKernel:
                                 b3_bar_sync(1, 384)
                             else:
                                 b3_bar_sync(2, 384)
-                            _p8k_fc1_cons_k32_4m(
-                                g_acc,
-                                s_a,
-                                s_sfa,
-                                s_b_my,
-                                a_cur,
-                                b_stg,
-                                Int32(0),
-                                n8_base,
-                                lane,
-                                ld_r_loc,
-                                ld_c_hi,
-                                sfa_off,
-                            )
+                            if cutlass.const_expr(self.gated) or m_grp == Int32(0):
+                                _p8k_fc1_cons_k32_4m(
+                                    g_acc,
+                                    s_a,
+                                    s_sfa,
+                                    s_b_my,
+                                    a_cur,
+                                    b_stg,
+                                    Int32(0),
+                                    n8_base,
+                                    lane,
+                                    ld_r_loc,
+                                    ld_c_hi,
+                                    sfa_off,
+                                )
                             if k32 + Int32(2) < n_k32:
                                 if b_stg == Int32(0):
                                     b3_bar_arrive(3, 384)
@@ -755,53 +768,52 @@ class Bvt33WsFc1M128SiluKernel:
                         b3_bar_sync(5, 384)
                         c_base = n_grp * Int32(32) + t_id * Int32(2)
                         row_off = m_grp * Int32(64)
-                        my_rs_base = rsg_base if m_grp == Int32(0) else rsu_base
-                        rs0 = cute.make_rmem_tensor((4,), Float32)
-                        rs1 = cute.make_rmem_tensor((4,), Float32)
-                        for ni in cutlass.range_constexpr(4):
-                            c = c_base + Int32(ni * 8)
-                            rs0[ni] = b3_ld_nc_f16_as_f32(
-                                my_rs_base + Int64(c) * Int64(2)
-                            )
-                            rs1[ni] = b3_ld_nc_f16_as_f32(
-                                my_rs_base + Int64(c + Int32(1)) * Int64(2)
-                            )
-                        for mi in cutlass.range_constexpr(4):
-                            r0 = row_off + Int32(mi * 16) + g_id
-                            r1 = r0 + Int32(8)
+                        if cutlass.const_expr(self.gated) or m_grp == Int32(0):
+                            my_rs_base = rsg_base if (m_grp == Int32(0) or not cutlass.const_expr(self.gated)) else rsu_base
+                            rs0 = cute.make_rmem_tensor((4,), Float32)
+                            rs1 = cute.make_rmem_tensor((4,), Float32)
                             for ni in cutlass.range_constexpr(4):
                                 c = c_base + Int32(ni * 8)
-                                o = mi * 16 + ni * 4
-                                v0 = g_acc[o + 0] * rs0[ni]
-                                v1 = g_acc[o + 1] * rs1[ni]
-                                v2 = g_acc[o + 2] * rs0[ni]
-                                v3 = g_acc[o + 3] * rs1[ni]
-                                if m_grp == Int32(0):
-                                    v0 = b3_act_gate(
-                                        v0, self.activation, self.clamp_scale
-                                    )
-                                    v1 = b3_act_gate(
-                                        v1, self.activation, self.clamp_scale
-                                    )
-                                    v2 = b3_act_gate(
-                                        v2, self.activation, self.clamp_scale
-                                    )
-                                    v3 = b3_act_gate(
-                                        v3, self.activation, self.clamp_scale
-                                    )
-                                else:
-                                    v0 = b3_act_up(v0, self.clamp_scale)
-                                    v1 = b3_act_up(v1, self.clamp_scale)
-                                    v2 = b3_act_up(v2, self.clamp_scale)
-                                    v3 = b3_act_up(v3, self.clamp_scale)
-                                b3_st_shared_u32(
-                                    s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
-                                    b3_pack_f32x2_to_h2(v0, v1),
+                                rs0[ni] = b3_ld_nc_f16_as_f32(
+                                    my_rs_base + Int64(c) * Int64(2)
                                 )
-                                b3_st_shared_u32(
-                                    s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
-                                    b3_pack_f32x2_to_h2(v2, v3),
+                                rs1[ni] = b3_ld_nc_f16_as_f32(
+                                    my_rs_base + Int64(c + Int32(1)) * Int64(2)
                                 )
+                            for mi in cutlass.range_constexpr(4):
+                                r0 = row_off + Int32(mi * 16) + g_id
+                                r1 = r0 + Int32(8)
+                                for ni in cutlass.range_constexpr(4):
+                                    c = c_base + Int32(ni * 8)
+                                    o = mi * 16 + ni * 4
+                                    v0 = g_acc[o + 0] * rs0[ni]
+                                    v1 = g_acc[o + 1] * rs1[ni]
+                                    v2 = g_acc[o + 2] * rs0[ni]
+                                    v3 = g_acc[o + 3] * rs1[ni]
+                                    if cutlass.const_expr(self.gated):
+                                        if m_grp == Int32(0):
+                                            v0 = b3_act_gate(v0, self.activation, self.clamp_scale)
+                                            v1 = b3_act_gate(v1, self.activation, self.clamp_scale)
+                                            v2 = b3_act_gate(v2, self.activation, self.clamp_scale)
+                                            v3 = b3_act_gate(v3, self.activation, self.clamp_scale)
+                                        else:
+                                            v0 = b3_act_up(v0, self.clamp_scale)
+                                            v1 = b3_act_up(v1, self.clamp_scale)
+                                            v2 = b3_act_up(v2, self.clamp_scale)
+                                            v3 = b3_act_up(v3, self.clamp_scale)
+                                    else:
+                                        v0 = b3_act_ungated(v0, self.activation, self.clamp_scale)
+                                        v1 = b3_act_ungated(v1, self.activation, self.clamp_scale)
+                                        v2 = b3_act_ungated(v2, self.activation, self.clamp_scale)
+                                        v3 = b3_act_ungated(v3, self.activation, self.clamp_scale)
+                                    b3_st_shared_u32(
+                                        s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
+                                        b3_pack_f32x2_to_h2(v0, v1),
+                                    )
+                                    b3_st_shared_u32(
+                                        s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
+                                        b3_pack_f32x2_to_h2(v2, v3),
+                                    )
                     else:
                         k32 = Int32(0)
                         while k32 < n_k32:
@@ -825,20 +837,21 @@ class Bvt33WsFc1M128SiluKernel:
                                 ld_c_hi,
                                 sfa_off,
                             )
-                            _p8k_fc1_cons_k32_4m(
-                                u_acc,
-                                s_a,
-                                s_sfa,
-                                s_bu,
-                                a_cur,
-                                b_stg,
-                                m_base,
-                                n8_base,
-                                lane,
-                                ld_r_loc,
-                                ld_c_hi,
-                                sfa_off,
-                            )
+                            if cutlass.const_expr(self.gated):
+                                _p8k_fc1_cons_k32_4m(
+                                    u_acc,
+                                    s_a,
+                                    s_sfa,
+                                    s_bu,
+                                    a_cur,
+                                    b_stg,
+                                    m_base,
+                                    n8_base,
+                                    lane,
+                                    ld_r_loc,
+                                    ld_c_hi,
+                                    sfa_off,
+                                )
                             if k32 + Int32(2) < n_k32:
                                 if b_stg == Int32(0):
                                     b3_bar_arrive(3, 384)
@@ -859,46 +872,37 @@ class Bvt33WsFc1M128SiluKernel:
                             sg1[ni] = b3_ld_nc_f16_as_f32(
                                 rsg_base + Int64(c + Int32(1)) * Int64(2)
                             )
-                            su0[ni] = b3_ld_nc_f16_as_f32(
-                                rsu_base + Int64(c) * Int64(2)
-                            )
-                            su1[ni] = b3_ld_nc_f16_as_f32(
-                                rsu_base + Int64(c + Int32(1)) * Int64(2)
-                            )
+                            if cutlass.const_expr(self.gated):
+                                su0[ni] = b3_ld_nc_f16_as_f32(
+                                    rsu_base + Int64(c) * Int64(2)
+                                )
+                                su1[ni] = b3_ld_nc_f16_as_f32(
+                                    rsu_base + Int64(c + Int32(1)) * Int64(2)
+                                )
                         for mi in cutlass.range_constexpr(4):
                             r0 = m_base + Int32(mi * 16) + g_id
                             r1 = r0 + Int32(8)
                             for ni in cutlass.range_constexpr(4):
                                 c = c_base + Int32(ni * 8)
                                 o = mi * 16 + ni * 4
-                                h_r0 = b3_pack_f32x2_to_h2(
-                                    b3_act_gated(
-                                        g_acc[o + 0] * sg0[ni],
-                                        u_acc[o + 0] * su0[ni],
-                                        self.activation,
-                                        self.clamp_scale,
-                                    ),
-                                    b3_act_gated(
-                                        g_acc[o + 1] * sg1[ni],
-                                        u_acc[o + 1] * su1[ni],
-                                        self.activation,
-                                        self.clamp_scale,
-                                    ),
-                                )
-                                h_r1 = b3_pack_f32x2_to_h2(
-                                    b3_act_gated(
-                                        g_acc[o + 2] * sg0[ni],
-                                        u_acc[o + 2] * su0[ni],
-                                        self.activation,
-                                        self.clamp_scale,
-                                    ),
-                                    b3_act_gated(
-                                        g_acc[o + 3] * sg1[ni],
-                                        u_acc[o + 3] * su1[ni],
-                                        self.activation,
-                                        self.clamp_scale,
-                                    ),
-                                )
+                                if cutlass.const_expr(self.gated):
+                                    h_r0 = b3_pack_f32x2_to_h2(
+                                        b3_act_gated(g_acc[o + 0] * sg0[ni], u_acc[o + 0] * su0[ni], self.activation, self.clamp_scale),
+                                        b3_act_gated(g_acc[o + 1] * sg1[ni], u_acc[o + 1] * su1[ni], self.activation, self.clamp_scale),
+                                    )
+                                    h_r1 = b3_pack_f32x2_to_h2(
+                                        b3_act_gated(g_acc[o + 2] * sg0[ni], u_acc[o + 2] * su0[ni], self.activation, self.clamp_scale),
+                                        b3_act_gated(g_acc[o + 3] * sg1[ni], u_acc[o + 3] * su1[ni], self.activation, self.clamp_scale),
+                                    )
+                                else:
+                                    h_r0 = b3_pack_f32x2_to_h2(
+                                        b3_act_ungated(g_acc[o + 0] * sg0[ni], self.activation, self.clamp_scale),
+                                        b3_act_ungated(g_acc[o + 1] * sg1[ni], self.activation, self.clamp_scale),
+                                    )
+                                    h_r1 = b3_pack_f32x2_to_h2(
+                                        b3_act_ungated(g_acc[o + 2] * sg0[ni], self.activation, self.clamp_scale),
+                                        b3_act_ungated(g_acc[o + 3] * sg1[ni], self.activation, self.clamp_scale),
+                                    )
                                 b3_st_shared_u32(
                                     s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
                                     h_r0,
@@ -919,7 +923,7 @@ class Bvt33WsFc1M128SiluKernel:
                     v1 = Float32(0.0)
                     v2 = Float32(0.0)
                     v3 = Float32(0.0)
-                    if is_m64 != Int32(0):
+                    if cutlass.const_expr(self.gated) and is_m64 != Int32(0):
                         rg0, rg1 = b3_ld_shared_v2_u32(
                             s_a + Uint32((rr * Int32(128) + col) * Int32(2))
                         )

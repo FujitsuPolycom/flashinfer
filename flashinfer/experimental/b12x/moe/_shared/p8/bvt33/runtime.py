@@ -93,6 +93,7 @@ class Bvt33ProgramSpec:
     topk: int
     apply_h128_in: bool = True
     apply_h128_mid: bool = True
+    gated: bool = True
     activation: str = "silu"
     clamp_scale: float = 10.0
     lut_entries: int = 4096
@@ -145,6 +146,7 @@ def _compile_bvt33_bundle(
     topk: int,
     apply_h128_in: bool,
     apply_h128_mid: bool,
+    gated: bool,
     activation: str,
     clamp_scale: float,
     lut_entries: int,
@@ -167,6 +169,7 @@ def _compile_bvt33_bundle(
             topk,
             apply_h128_in,
             apply_h128_mid,
+            bool(gated),
             activation,
             float(clamp_scale),
             int(lut_entries),
@@ -226,6 +229,7 @@ def _compile_bvt33_bundle(
                 topk=topk,
                 hidden=hidden,
                 inter=intermediate,
+                gated=gated,
                 activation=activation,
                 clamp_scale=clamp_scale,
                 lut_entries=lut_entries,
@@ -244,6 +248,7 @@ def _compile_bvt33_bundle(
                 topk=topk,
                 hidden=hidden,
                 inter=intermediate,
+                gated=gated,
                 activation=activation,
                 clamp_scale=clamp_scale,
                 lut_entries=lut_entries,
@@ -316,6 +321,7 @@ def _compile_bvt33_bundle(
                 hidden=hidden,
                 inter=intermediate,
                 apply_h128=apply_h128_mid,
+                gated=gated,
                 activation=activation,
                 clamp_scale=clamp_scale,
                 lut_entries=lut_entries,
@@ -411,7 +417,8 @@ def _compile_bvt33_bundle(
                     hidden=hidden,
                     inter=intermediate,
                     apply_h128=apply_h128_mid,
-                    activation=activation,
+                    gated=gated,
+                activation=activation,
                     clamp_scale=clamp_scale,
                     lut_entries=lut_entries,
                     per_rate_lut=per_rate_lut,
@@ -499,6 +506,7 @@ def compile_bvt33_programs(
         spec.topk,
         spec.apply_h128_in,
         spec.apply_h128_mid,
+        spec.gated,
         spec.activation,
         spec.clamp_scale,
         spec.lut_entries,
@@ -608,6 +616,7 @@ class Bvt33Pair8kNativeTPMoE:
         topk: int,
         hidden: int,
         intermediate: int,
+        gated: bool | None = None,
         activation: str | None = None,
         swiglu_limit: float = 10.0,
         sign_xor_mode: str | None = None,
@@ -645,6 +654,19 @@ class Bvt33Pair8kNativeTPMoE:
                 f"Bvt33Pair8kNativeTPMoE activation conflict: metadata={meta_act!r} != arg={arg_act!r}"
             )
         self.activation = arg_act or meta_act or "silu"
+        if gated is not None:
+            self.gated = bool(gated)
+        elif "gated" in metadata:
+            self.gated = str(metadata["gated"]).strip().lower() not in (
+                "0",
+                "false",
+                "no",
+            )
+        elif self.activation == "clamped_relu2":
+            self.gated = False
+        else:
+            w1s = tensors["w1_row_scales"]
+            self.gated = int(w1s.shape[-1]) != int(intermediate)
         if self.activation not in SUPPORTED_ACTIVATIONS:
             extra = (
                 " (ungated 'relu2' is not supported on Bvt33's 2*I gated W1 path; use 'gated_relu2')"
@@ -877,6 +899,7 @@ class Bvt33Pair8kNativeTPMoE:
             topk=self.topk,
             apply_h128_in=self.apply_h128_in,
             apply_h128_mid=self.apply_h128_mid,
+            gated=self.gated,
             activation=self.activation,
             clamp_scale=self.clamp_scale,
             lut_entries=self.lut_entries,
@@ -1194,7 +1217,7 @@ class Bvt33Pair8kNativeTPMoE:
                     stream,
                 )
                 # Empirically optimal GB202 schedule: 8W beats 4W on M=16..24; 4W wins on M=8..15 & M>=32 (96-100.6% GDDR7 peak)
-                use_4w = (force_m16_w1 == "4w") or (
+                use_4w = (not self.gated) or (force_m16_w1 == "4w") or (
                     force_m16_w1 == "" and (M < 16 or M >= self.m16_w1_4w_min_m)
                 )
                 if use_4w:
