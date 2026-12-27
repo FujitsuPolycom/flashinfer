@@ -17,8 +17,9 @@ supported. K/V may have different head dimensions.
 
 Every int64 slot-map entry is `page * page_size + offset`. Negative and
 out-of-capacity destinations are skipped. Source storage must remain valid
-even for skipped rows. Live destinations must be unique, and sources must not
-overlap destination elements. FP8 uses independent positive finite float32
+even for skipped rows. Live destinations must be unique, sources must not
+overlap destination elements, and destination buffers must be disjoint on
+every shared page index. FP8 uses independent positive finite float32
 K/V scales and stores saturating `E4M3(source / scale)`. BF16 copies are exact.
 
 The caller retains all tensors and the prepared plan until captured graphs

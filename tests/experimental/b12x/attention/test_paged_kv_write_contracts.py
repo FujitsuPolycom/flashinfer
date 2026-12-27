@@ -955,6 +955,397 @@ def test_fake_ops_validate_unprepared_plans_meta_symint_and_autograd_on_cpu():
         paged_kv_write.run(plan_bf16, **meta_bf16)
 
 
+def test_fake_ops_accept_symbolic_plan_handle_and_unbacked_tokens_under_compile():
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    class _Holder:
+        def __init__(self, plan):
+            self.plan = plan
+
+    plan_bf16 = paged_kv_write.plan(
+        paged_kv_write.Caps(
+            device="cuda:0",
+            num_kv_heads=2,
+            head_dim_k=32,
+            head_dim_v=32,
+            page_size=16,
+            kv_dtype=torch.bfloat16,
+        )
+    )
+    plan_fp8 = paged_kv_write.plan(
+        paged_kv_write.Caps(
+            device="cuda:0",
+            num_kv_heads=2,
+            head_dim_k=128,
+            head_dim_v=128,
+            page_size=128,
+            kv_dtype=torch.float8_e4m3fn,
+        )
+    )
+    plan_nvfp4 = paged_kv_write.plan(
+        paged_kv_write.Caps(
+            device="cuda:0",
+            num_kv_heads=2,
+            head_dim_k=32,
+            head_dim_v=32,
+            page_size=16,
+            kv_dtype="nvfp4_4o6kv",
+        )
+    )
+
+    # 1. Ignition aot_forward patches unbacked_sources to keep *.handle symbolic;
+    # both _write_op (BF16/FP8) and _write_scaled_op (NVFP4) must trace under
+    # torch.compile(..., fullgraph=True) without GuardOnDataDependentSymNode.
+    unbacked_handle_sources = (
+        r".*\.(?:[A-Za-z0-9_]*handle|launch_order|"
+        r"(?:[A-Za-z0-9_]*handles|plans|quantizers)\[\d+\])$"
+    )
+    with torch.compiler.config.patch(unbacked_sources=unbacked_handle_sources):
+
+        @torch.compile(backend="eager", fullgraph=True, dynamic=False)
+        def _compile_fp8_unbacked_handle(holder, key, value, kc, vc, sm, ks, vs):
+            paged_kv_write.run(
+                holder.plan,
+                key=key,
+                value=value,
+                k_cache=kc,
+                v_cache=vc,
+                slot_mapping=sm,
+                k_scale=ks,
+                v_scale=vs,
+            )
+
+        @torch.compile(backend="eager", fullgraph=True, dynamic=False)
+        def _compile_nvfp4_unbacked_handle(holder, key, value, kc, vc, ks, vs, sm):
+            paged_kv_write.run(
+                holder.plan,
+                key=key,
+                value=value,
+                k_cache=kc,
+                v_cache=vc,
+                k_scales=ks,
+                v_scales=vs,
+                slot_mapping=sm,
+            )
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def _compile_unbacked_tokens_bf16(holder, n_tok, k_buf, v_buf, kc, vc, sm_buf):
+            t = n_tok.item()
+            torch._check(t >= 0)
+            torch._check(t <= 8)
+            paged_kv_write.run(
+                holder.plan,
+                key=k_buf[:t],
+                value=v_buf[:t],
+                k_cache=kc,
+                v_cache=vc,
+                slot_mapping=sm_buf[:t],
+            )
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def _compile_unbacked_tokens_nvfp4(
+            holder, n_tok, k_buf, v_buf, kc, vc, ks, vs, sm_buf
+        ):
+            t = n_tok.item()
+            torch._check(t >= 0)
+            torch._check(t <= 8)
+            paged_kv_write.run(
+                holder.plan,
+                key=k_buf[:t],
+                value=v_buf[:t],
+                k_cache=kc,
+                v_cache=vc,
+                k_scales=ks,
+                v_scales=vs,
+                slot_mapping=sm_buf[:t],
+            )
+
+        with FakeTensorMode():
+            fp8_key = torch.zeros((4, 2, 128), dtype=torch.bfloat16, device="cuda:0")
+            fp8_val = torch.zeros((4, 2, 128), dtype=torch.bfloat16, device="cuda:0")
+            fp8_kc = torch.zeros(
+                (2, 128, 2, 128), dtype=torch.float8_e4m3fn, device="cuda:0"
+            )
+            fp8_vc = torch.zeros(
+                (2, 128, 2, 128), dtype=torch.float8_e4m3fn, device="cuda:0"
+            )
+            fp8_sm = torch.zeros((4,), dtype=torch.int64, device="cuda:0")
+            fp8_ks = torch.ones((1,), dtype=torch.float32, device="cuda:0")
+            fp8_vs = torch.ones((1,), dtype=torch.float32, device="cuda:0")
+            _compile_fp8_unbacked_handle(
+                _Holder(plan_fp8),
+                fp8_key,
+                fp8_val,
+                fp8_kc,
+                fp8_vc,
+                fp8_sm,
+                fp8_ks,
+                fp8_vs,
+            )
+
+            nv_f = _make_nvfp4_args(device="cuda:0", tokens=8)
+            _compile_nvfp4_unbacked_handle(
+                _Holder(plan_nvfp4),
+                nv_f["key"],
+                nv_f["value"],
+                nv_f["k_cache"],
+                nv_f["v_cache"],
+                nv_f["k_scales"],
+                nv_f["v_scales"],
+                nv_f["slot_mapping"],
+            )
+
+            n_tok = torch.tensor(4, dtype=torch.int64, device="cpu")
+            bf16_f = _make_bf16_args(device="cuda:0", tokens=8)
+            _compile_unbacked_tokens_bf16(
+                _Holder(plan_bf16),
+                n_tok,
+                bf16_f["key"],
+                bf16_f["value"],
+                bf16_f["k_cache"],
+                bf16_f["v_cache"],
+                bf16_f["slot_mapping"],
+            )
+            _compile_unbacked_tokens_nvfp4(
+                _Holder(plan_nvfp4),
+                n_tok,
+                nv_f["key"],
+                nv_f["value"],
+                nv_f["k_cache"],
+                nv_f["v_cache"],
+                nv_f["k_scales"],
+                nv_f["v_scales"],
+                nv_f["slot_mapping"],
+            )
+
+    for p in (plan_bf16, plan_fp8, plan_nvfp4):
+        assert p._prepared is None
+
+    # 2. Direct unbacked SymInt plan_handle in FakeTensorMode must neither specialize the
+    # handle nor weaken plan-independent static validation (device, dtype, shapes, autograd).
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        sym_handle = shape_env.create_unbacked_symint()
+        bf16_f = _make_bf16_args(device="cuda:0")
+        nv_f = _make_nvfp4_args(device="cuda:0")
+        scale_f = torch.ones((1,), dtype=torch.float32, device="cuda:0")
+
+        torch.ops.b12x.paged_kv_write(
+            sym_handle,
+            bf16_f["key"],
+            bf16_f["value"],
+            bf16_f["k_cache"],
+            bf16_f["v_cache"],
+            bf16_f["slot_mapping"],
+            None,
+            None,
+            None,
+        )
+        torch.ops.b12x.paged_kv_write_scaled(
+            sym_handle,
+            nv_f["key"],
+            nv_f["value"],
+            nv_f["k_cache"],
+            nv_f["k_scales"],
+            nv_f["v_cache"],
+            nv_f["v_scales"],
+            nv_f["slot_mapping"],
+        )
+        assert sym_handle.node.expr not in shape_env.replacements
+
+        # Plan-independent checks remain enforced with symbolic handles.
+        with pytest.raises(ValueError, match="CUDA device"):
+            torch.ops.b12x.paged_kv_write(
+                sym_handle,
+                bf16_f["key"].to("cpu"),
+                bf16_f["value"].to("cpu"),
+                bf16_f["k_cache"].to("cpu"),
+                bf16_f["v_cache"].to("cpu"),
+                bf16_f["slot_mapping"].to("cpu"),
+                None,
+                None,
+                None,
+            )
+        with pytest.raises(ValueError, match="fewer rows"):
+            torch.ops.b12x.paged_kv_write(
+                sym_handle,
+                bf16_f["key"][:2],
+                bf16_f["value"],
+                bf16_f["k_cache"],
+                bf16_f["v_cache"],
+                bf16_f["slot_mapping"],
+                None,
+                None,
+                None,
+            )
+        with pytest.raises(ValueError, match="BF16 KV writes do not accept"):
+            torch.ops.b12x.paged_kv_write(
+                sym_handle,
+                bf16_f["key"],
+                bf16_f["value"],
+                bf16_f["k_cache"],
+                bf16_f["v_cache"],
+                bf16_f["slot_mapping"],
+                scale_f,
+                scale_f,
+                None,
+            )
+        with pytest.raises(ValueError, match="geometry differs"):
+            torch.ops.b12x.paged_kv_write_scaled(
+                sym_handle,
+                nv_f["key"],
+                nv_f["value"],
+                nv_f["k_cache"],
+                nv_f["k_scales"][..., :1],
+                nv_f["v_cache"],
+                nv_f["v_scales"],
+                nv_f["slot_mapping"],
+            )
+        with pytest.raises(
+            RuntimeError, match="destination k_cache must not require grad"
+        ):
+            with torch.no_grad():
+                torch.ops.b12x.paged_kv_write(
+                    sym_handle,
+                    bf16_f["key"],
+                    bf16_f["value"],
+                    bf16_f["k_cache"].clone().requires_grad_(True),
+                    bf16_f["v_cache"],
+                    bf16_f["slot_mapping"],
+                    None,
+                    None,
+                    None,
+                )
+        with pytest.raises(TypeError, match="plan handle must be an integer"):
+            paged_kv_write.api._resolve_fake_plan(True, scaled=False)
+
+
+def test_sparse_page_continuation_views_pass_and_same_page_overlaps_fail_on_cpu(
+    monkeypatch,
+):
+    # 1. Exact muse_glimmer / muse_spark / ergo / inkling2 sliding-window continuation
+    # layout: reserved_backing holds per-row circular K and V windows side by side, and
+    # window_pages() exposes them as contiguous 4D page views shifted by win_pages.
+    page_tokens = 128
+    heads = 2
+    dim = 128
+    win_pages = 16  # 2048-token sliding window
+    row_pages = 64  # >= 2 * win_pages (continuation row stride in pages)
+    n_rows = 4
+    page_bytes = page_tokens * heads * dim
+    pages = (n_rows - 1) * row_pages + win_pages
+    reserved_backing = torch.zeros((n_rows, row_pages * page_bytes), dtype=torch.uint8)
+    k_win = reserved_backing.view(torch.float8_e4m3fn).as_strided(
+        (pages, page_tokens, heads, dim),
+        (page_bytes, heads * dim, dim, 1),
+        storage_offset=0,
+    )
+    v_win = reserved_backing.view(torch.float8_e4m3fn).as_strided(
+        (pages, page_tokens, heads, dim),
+        (page_bytes, heads * dim, dim, 1),
+        storage_offset=win_pages * page_bytes,
+    )
+    # Confirm the two views share storage across distinct page indices (k_win[16] == v_win[0]),
+    # while remaining disjoint on every shared page index p.
+    assert k_win[win_pages].data_ptr() == v_win[0].data_ptr()
+    prep._require_disjoint_operands(
+        mutable=(("k_cache", k_win), ("v_cache", v_win)),
+        read_only=(),
+    )
+
+    # Also verify full PreparedPagedKVWrite.run() acceptance with FP8 window_pages() layout.
+    seen = []
+
+    class _Operand:
+        def mark_layout_dynamic(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(prep, "from_dlpack", lambda tensor, **kwargs: _Operand())
+    monkeypatch.setattr(prep, "run_compiled", lambda prog, args: seen.append(args))
+    monkeypatch.setattr(prep, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    st_fp8 = prep.PreparedPagedKVWrite(
+        PagedKVWriteQuery(
+            num_kv_heads=heads,
+            head_dim_k=dim,
+            head_dim_v=dim,
+            page_size=page_tokens,
+            kv_dtype="float8_e4m3fn",
+        ),
+        torch.device("cpu"),
+        object(),
+        None,
+    )
+    key = torch.zeros((2, heads, dim), dtype=torch.bfloat16)
+    value = torch.zeros((2, heads, dim), dtype=torch.bfloat16)
+    slots = torch.tensor([0, row_pages * page_tokens], dtype=torch.int64)
+    one = torch.ones((1,), dtype=torch.float32)
+    st_fp8.run(
+        key=key,
+        value=value,
+        k_cache=k_win,
+        v_cache=v_win,
+        slot_mapping=slots,
+        k_scale=one,
+        v_scale=one,
+    )
+    assert len(seen) == 1
+
+    # 2. muse_glimmer pool.cache() layouts: SWA reserved_region and global per-layer pages.
+    win_bytes = win_pages * page_bytes
+    k_region = (
+        reserved_backing[:, 0:win_bytes]
+        .view(torch.float8_e4m3fn)
+        .view(n_rows, win_pages * page_tokens, heads, dim)
+    )
+    v_region = (
+        reserved_backing[:, win_bytes : 2 * win_bytes]
+        .view(torch.float8_e4m3fn)
+        .view(n_rows, win_pages * page_tokens, heads, dim)
+    )
+    prep._require_disjoint_operands(
+        mutable=(("k_cache", k_region), ("v_cache", v_region)),
+        read_only=(),
+    )
+
+    # 3. Genuine overlapping mutable buffers MUST still raise ValueError:
+    # (a) Identical k_cache and v_cache.
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("k_cache", k_win), ("v_cache", k_win)),
+            read_only=(),
+        )
+    # (b) Intra-page shifted overlap (shifted by half a page -> k[p] and v[p] overlap).
+    v_half_page = reserved_backing.view(torch.float8_e4m3fn).as_strided(
+        (pages, page_tokens, heads, dim),
+        (page_bytes, heads * dim, dim, 1),
+        storage_offset=(page_tokens // 2) * heads * dim,
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("k_cache", k_win), ("v_cache", v_half_page)),
+            read_only=(),
+        )
+    # (c) Diagonal page-stride collision: disjoint at p=0, colliding at p=1.
+    diag_buf = torch.zeros((4, 16, 2, 32), dtype=torch.bfloat16)
+    p_elems = 16 * 2 * 32
+    k_diag = diag_buf.as_strided((2, 16, 2, 32), (2 * p_elems, 64, 32, 1), 0)
+    v_diag = diag_buf.as_strided((2, 16, 2, 32), (p_elems, 64, 32, 1), p_elems)
+    assert k_diag[0].data_ptr() != v_diag[0].data_ptr()
+    assert k_diag[1].data_ptr() == v_diag[1].data_ptr()
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("k_cache", k_diag), ("v_cache", v_diag)),
+            read_only=(),
+        )
+    # (d) Mutable cache overlapping a read-only operand anywhere in its span still fails.
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("k_cache", k_win), ("v_cache", v_win)),
+            read_only=(("key", k_win[1, :2]),),
+        )
+
+
 @contextmanager
 def _prepare_cuda(caps: paged_kv_write.Caps, args: dict):
     decl = paged_kv_write.plan(caps)

@@ -61,7 +61,9 @@ def run(
     ``page * page_size + offset``. Negative and out-of-capacity destinations
     are skipped; live destinations must be distinct. Padded source rows must
     still have valid storage. Source and destination storage must not overlap,
-    and K/V destination elements must be disjoint.
+    and mutable destination buffers must be disjoint on every shared page index
+    (supporting sparse-page continuation views such as sliding-window pools
+    whose live pages never alias across K and V).
 
     FP8 caches store saturating E4M3 ``x / scale`` with one device float32
     scale per K/V cache. Scales must be finite and positive. Their values and
@@ -131,7 +133,17 @@ def run(
 
 
 def _resolve_fake_plan(plan_handle: int, *, scaled: bool):
-    plan = plan_from_handle(int(plan_handle))
+    if isinstance(plan_handle, bool) or not isinstance(
+        plan_handle, (int, torch.SymInt)
+    ):
+        raise TypeError(
+            f"plan handle must be an integer, got {type(plan_handle).__name__}"
+        )
+    # Symbolic plan handles (e.g. unbacked AOT handles under torch.compiler.config
+    # unbacked_sources) must never be specialized or guarded during fake tracing.
+    if isinstance(plan_handle, torch.SymInt):
+        return None
+    plan = plan_from_handle(plan_handle)
     if not isinstance(plan, Plan):
         raise TypeError(
             f"attention.paged_kv_write requires a Plan, got {type(plan).__name__}"
@@ -209,9 +221,25 @@ def _write_fake(
 ) -> None:
     from ._preparation import validate_static_operands
 
-    plan, device, has_fallback_dummy, fallback_dummy_requires_grad = _resolve_fake_plan(
-        plan_handle, scaled=False
-    )
+    resolved = _resolve_fake_plan(plan_handle, scaled=False)
+    if resolved is None:
+        validate_static_operands(
+            None,
+            None,
+            key=key,
+            value=value,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            slot_mapping=slot_mapping,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            dummy_scale=dummy_scale,
+            scaled=False,
+            allow_meta=True,
+            check_ptr=False,
+        )
+        return
+    plan, device, has_fallback_dummy, fallback_dummy_requires_grad = resolved
     validate_static_operands(
         plan.query,
         device,
@@ -269,7 +297,24 @@ def _write_scaled_fake(
 ) -> None:
     from ._preparation import validate_static_operands
 
-    plan, device, _, _ = _resolve_fake_plan(plan_handle, scaled=True)
+    resolved = _resolve_fake_plan(plan_handle, scaled=True)
+    if resolved is None:
+        validate_static_operands(
+            None,
+            None,
+            key=key,
+            value=value,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            slot_mapping=slot_mapping,
+            k_scales=k_scales,
+            v_scales=v_scales,
+            scaled=True,
+            allow_meta=True,
+            check_ptr=False,
+        )
+        return
+    plan, device, _, _ = resolved
     validate_static_operands(
         plan.query,
         device,
