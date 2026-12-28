@@ -2096,12 +2096,16 @@ def prepare_trellismx_bvt32_experts(
     gate_suh = runtime.gate_up_suh
     down_svh = runtime.down_svh
     plan_bits = int(impl_plan.trellis_bits)
-    boundary = TrellisMxBoundaryOps(
-        hidden_size=hidden,
-        intermediate_size=local,
-        bits=plan_bits,
-        gate_up_suh=gate_suh,
-        down_svh=down_svh,
+    boundary = (
+        TrellisMxBoundaryOps(
+            hidden_size=hidden,
+            intermediate_size=local,
+            bits=plan_bits,
+            gate_up_suh=gate_suh,
+            down_svh=down_svh,
+        )
+        if hidden % 512 == 0
+        else None
     )
     contract = TrellisMxP8Contract(
         device=dev,
