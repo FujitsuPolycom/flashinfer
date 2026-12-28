@@ -11,14 +11,25 @@ import pytest
 import torch
 
 from b12x.moe import fused_moe
+from b12x.moe._shared.p8.bvt32.kernels_decode import Bvt32RouteGroupKernel
 from b12x.moe._shared.p8.bvt33.kernels_prefill import (
     WS_FC1_BASE_SMEM_U32,
+    WS_FC1_UNGATED_M96_BASE_SMEM_U32,
+    WS_FC1_UNGATED_M192_BASE_SMEM_U32,
     WS_FC2_BASE_SMEM_U32,
+    WS_FC2_M96_BASE_SMEM_U32,
+    WS_FC2_M192_BASE_SMEM_U32,
     Bvt33WsFc1M128SiluKernel,
+    Bvt33WsFc1UngatedKernel,
     Bvt33WsFc2M128Kernel,
+    Bvt33WsFc2UngatedKernel,
 )
 from b12x.moe._shared.p8.bvt33.lut import CODEC_CONTRACT_PAIR_E4M3_V1
-from b12x.moe._shared.p8.bvt33.ops import P8K_RATE_SB_BYTES, b33_st_na_evict_v2_u32
+from b12x.moe._shared.p8.bvt33.ops import (
+    P8K_RATE_SB_BYTES,
+    b33_st_na_evict_u32,
+    b33_st_na_evict_v2_u32,
+)
 from b12x.moe._shared.p8.bvt33.runtime import (
     Bvt33Pair8kNativeTPMoE,
     Bvt33ProgramSpec,
@@ -108,7 +119,12 @@ def test_bvt33_ws_fc1_and_ws_fc2_smem_reg_and_race_contracts():
     assert fc2_bytes * 2 <= sm12x_max_smem
 
     k_ungated = Bvt33WsFc1M128SiluKernel(
-        hidden=1536, inter=3584, gated=False, activation="clamped_relu2", clamp_scale=16.0, max_rregcount=128
+        hidden=1536,
+        inter=3584,
+        gated=False,
+        activation="clamped_relu2",
+        clamp_scale=16.0,
+        max_rregcount=128,
     )
     assert k_ungated.max_rregcount == 128
     assert k_ungated.gated is False
@@ -127,7 +143,9 @@ def test_bvt33_ws_fc1_and_ws_fc2_smem_reg_and_race_contracts():
     assert "st.global.L1::no_allocate.L2::cache_hint.v2.b32" in inspect.getsource(
         b33_st_na_evict_v2_u32
     )
-    assert "b33_st_na_evict_v2_u32" in inspect.getsource(Bvt33WsFc2M128Kernel.kernel) or (
+    assert "b33_st_na_evict_v2_u32" in inspect.getsource(
+        Bvt33WsFc2M128Kernel.kernel
+    ) or (
         "b33_st_na_evict_v2_u32"
         in inspect.getsource(
             __import__(
@@ -136,6 +154,48 @@ def test_bvt33_ws_fc1_and_ws_fc2_smem_reg_and_race_contracts():
             )._p8k_fc2_drain_row
         )
     )
+
+    # Ungated producer-balanced M96 (2 CTAs/SM) and M192 (8P+8C 1 CTA/SM) contracts.
+    assert (
+        (WS_FC1_UNGATED_M96_BASE_SMEM_U32 + lut_u32) * 4 + 1024
+    ) * 2 <= sm12x_max_smem
+    assert ((WS_FC2_M96_BASE_SMEM_U32 + lut_u32) * 4 + 1024) * 2 <= sm12x_max_smem
+    assert (WS_FC1_UNGATED_M192_BASE_SMEM_U32 + lut_u32) * 4 + 1024 <= sm12x_max_smem
+    assert (WS_FC2_M192_BASE_SMEM_U32 + lut_u32) * 4 + 1024 <= sm12x_max_smem
+    for tile_m in (96, 192):
+        k1 = Bvt33WsFc1UngatedKernel(tile_m=tile_m)
+        k2 = Bvt33WsFc2UngatedKernel(tile_m=tile_m)
+        assert k1.max_rregcount == 128 and k1.tile_m == tile_m
+        assert k2.max_rregcount == 128 and k2.tile_m == tile_m
+    with pytest.raises(ValueError, match="tile_m"):
+        Bvt33WsFc1UngatedKernel(tile_m=128)
+    with pytest.raises(ValueError, match="tile_m"):
+        Bvt33WsFc2UngatedKernel(tile_m=256)
+    assert "st.global.L1::no_allocate.L2::cache_hint.b32" in inspect.getsource(
+        b33_st_na_evict_u32
+    )
+    rg96 = Bvt32RouteGroupKernel(experts=512, topk=10, hidden=1536, tile_m=96)
+    rg192 = Bvt32RouteGroupKernel(experts=512, topk=10, hidden=1536, tile_m=192)
+    rg128 = Bvt32RouteGroupKernel(experts=512, topk=10, hidden=1536, tile_m_shift=7)
+    rg64_explicit = Bvt32RouteGroupKernel(experts=512, topk=10, hidden=1536, tile_m=64)
+    rg128_explicit = Bvt32RouteGroupKernel(
+        experts=512, topk=10, hidden=1536, tile_m=128
+    )
+    assert rg96.tile_m == 96 and not rg96.tile_m_is_pow2
+    assert rg192.tile_m == 192 and not rg192.tile_m_is_pow2
+    assert rg128.tile_m == 128 and rg128.tile_m_is_pow2 and rg128.tile_m_shift == 7
+    assert (
+        rg64_explicit.tile_m == 64
+        and rg64_explicit.tile_m_is_pow2
+        and rg64_explicit.tile_m_shift == 6
+    )
+    assert (
+        rg128_explicit.tile_m == 128
+        and rg128_explicit.tile_m_is_pow2
+        and rg128_explicit.tile_m_shift == 7
+    )
+    with pytest.raises(ValueError, match="tile_m"):
+        Bvt32RouteGroupKernel(experts=512, topk=10, hidden=1536, tile_m=-1)
 
 
 def test_bvt33_ws_fp16_scratch_and_bundle_key_contracts():
@@ -156,7 +216,14 @@ def test_bvt33_ws_fp16_scratch_and_bundle_key_contracts():
     assert _bvt33_bundle_key(spec_f32, 0) != _bvt33_bundle_key(spec_fp16, 0)
 
     offs_f32, nb_f32 = _bvt33_scratch_layout(
-        512, 1536, 3584, 10, 4096, regime1_max_m=1024, route_out_fp16=False, arm="ws_f32"
+        512,
+        1536,
+        3584,
+        10,
+        4096,
+        regime1_max_m=1024,
+        route_out_fp16=False,
+        arm="ws_f32",
     )
     offs_fp16, nb_fp16 = _bvt33_scratch_layout(
         512,
@@ -237,7 +304,13 @@ def test_bvt33_tuning_ungated_and_gated_contracts():
 
     # End-to-end plan_execution wires BVT33_TUNING with gated=False and clamped_relu2.
     rt, meta = _make_cpu_runtime(
-        experts=16, hidden=1536, inter=3584, topk=10, gated=False, activation="clamped_relu2", swiglu_limit=16.0
+        experts=16,
+        hidden=1536,
+        inter=3584,
+        topk=10,
+        gated=False,
+        activation="clamped_relu2",
+        swiglu_limit=16.0,
     )
     bundle = prepare_trellismx_bvt32_experts(rt, meta, top_k=10)
     plan = fused_moe.plan_execution(
@@ -282,3 +355,173 @@ def test_bvt33_compile_bvt33_programs_dispatches_ws_fp16(monkeypatch):
     compile_bvt33_programs(spec, 512, ordinal=0)
     assert seen == [(False, True, True)]
     assert len(P8K_RATE_SB_BYTES) == 8
+
+
+def test_bvt33_ungated_m96_m192_dispatch_threshold_and_gated_preservation(monkeypatch):
+    """Verify Regime 2 ungated dispatches M96 (avg_m<=96) vs M192 (avg_m>96) while gated keeps M128."""
+    import b12x.moe._shared.p8.bvt33.runtime as bvt33_rt_mod
+
+    calls: list[tuple[str, int]] = []
+
+    def _rec(name: str):
+        def _fn(*args):
+            # Capture grid_ctas for ws_fc1/ws_fc2 calls (second-to-last arg before stream)
+            grid = int(args[-2]) if name.startswith("ws_fc") else 0
+            calls.append((name, grid))
+
+        return _fn
+
+    fake_progs = SimpleNamespace(
+        prep_a=_rec("prep_a"),
+        route_grp_128=_rec("route_grp_128"),
+        route_grp_96=_rec("route_grp_96"),
+        route_grp_192=_rec("route_grp_192"),
+        ws_fc1=_rec("ws_fc1"),
+        ws_fc2=_rec("ws_fc2"),
+        ws_fc1_m96=_rec("ws_fc1_m96"),
+        ws_fc2_m96=_rec("ws_fc2_m96"),
+        ws_fc1_m192=_rec("ws_fc1_m192"),
+        ws_fc2_m192=_rec("ws_fc2_m192"),
+        zero_f32=_rec("zero_f32"),
+        cast_f32=_rec("cast_f32"),
+        cast_f32_accum=_rec("cast_f32_accum"),
+        reduce_topk=_rec("reduce_topk"),
+        reduce_topk_accum=_rec("reduce_topk_accum"),
+    )
+
+    class _NullCtx:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: _NullCtx())
+    monkeypatch.setattr(bvt33_rt_mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(
+        bvt33_rt_mod, "effective_cooperative_sms", lambda _d, _r, stream=None: 48
+    )
+
+    # Ungated E=16, K=10 -> threshold is M * 10 <= 16 * 96 => M <= 153 (M96) vs M >= 154 (M192).
+    for route_fp16, arm in ((True, "ws_fp16"), (False, "ws_f32")):
+        rt_u, _ = _make_cpu_runtime(
+            experts=16,
+            hidden=1536,
+            inter=3584,
+            topk=10,
+            gated=False,
+            route_out_fp16=route_fp16,
+        )
+        monkeypatch.setattr(rt_u, "_require_programs", lambda *a, **kw: fake_progs)
+
+        for m, expected in [
+            (153, [("route_grp_96", 0), ("ws_fc1_m96", 96), ("ws_fc2_m96", 96)]),
+            (154, [("route_grp_192", 0), ("ws_fc1_m192", 48), ("ws_fc2_m192", 48)]),
+        ]:
+            calls.clear()
+            _, req = _bvt33_scratch_layout(
+                16,
+                1536,
+                3584,
+                10,
+                m,
+                regime1_max_m=1024,
+                route_out_fp16=route_fp16,
+                arm=arm,
+            )
+            scr = torch.empty((req,), dtype=torch.uint8)
+            rt_u(
+                torch.zeros((m, 1536), dtype=torch.bfloat16),
+                torch.ones((m, 10), dtype=torch.float32),
+                torch.zeros((m, 10), dtype=torch.int32),
+                scratch=scr,
+                force_regime=2,
+            )
+            ws_calls = [c for c in calls if c[0].startswith(("route_grp_", "ws_fc"))]
+            assert ws_calls == expected
+
+    # Gated E=16, K=10 keeps M128 path regardless of M.
+    rt_g, _ = _make_cpu_runtime(
+        experts=16,
+        hidden=1536,
+        inter=1024,
+        topk=10,
+        gated=True,
+        activation="silu",
+        swiglu_limit=10.0,
+        route_out_fp16=True,
+    )
+    monkeypatch.setattr(rt_g, "_require_programs", lambda *a, **kw: fake_progs)
+    calls.clear()
+    _, req = _bvt33_scratch_layout(
+        16, 1536, 1024, 10, 200, regime1_max_m=1024, route_out_fp16=True, arm="ws_fp16"
+    )
+    scr = torch.empty((req,), dtype=torch.uint8)
+    rt_g(
+        torch.zeros((200, 1536), dtype=torch.bfloat16),
+        torch.ones((200, 10), dtype=torch.float32),
+        torch.zeros((200, 10), dtype=torch.int32),
+        scratch=scr,
+        force_regime=2,
+    )
+    ws_calls = [c for c in calls if c[0].startswith(("route_grp_", "ws_fc"))]
+    assert ws_calls == [("route_grp_128", 0), ("ws_fc1", 48), ("ws_fc2", 96)]
+
+
+def test_bvt33_ungated_install_compiled_programs_cache_hit_and_no_clobber(monkeypatch):
+    """Unmocked regression test for B1: ungated prefill bundle (ws_fc1=None) hits cache & resists decode clobber."""
+    import b12x.moe._shared.p8.bvt33.runtime as bvt33_rt_mod
+    from b12x.moe._shared.p8.bvt33.runtime import Bvt33CompiledPrograms
+
+    def _bundle(*, has_ungated_prefill: bool) -> Bvt33CompiledPrograms:
+        sentinel = object() if has_ungated_prefill else None
+        return Bvt33CompiledPrograms(
+            prep_a=object(),
+            route_grp_16=object(),
+            route_grp_16_zero=object(),
+            route_grp_128=None,
+            dec_w1_n8=object(),
+            dec_w1_n16=object(),
+            dec_w2_64=object(),
+            dec_w2_32=object(),
+            m16_w1_8w=object(),
+            m16_w1_4w=object(),
+            m16_w2=object(),
+            ws_fc1=None,
+            ws_fc2=None,
+            zero_f32=sentinel,
+            cast_f32=sentinel,
+            cast_f32_accum=sentinel,
+            reduce_topk=object(),
+            reduce_topk_accum=object(),
+            route_grp_96=sentinel,
+            route_grp_192=sentinel,
+            ws_fc1_m96=sentinel,
+            ws_fc2_m96=sentinel,
+            ws_fc1_m192=sentinel,
+            ws_fc2_m192=sentinel,
+        )
+
+    rt_u, _ = _make_cpu_runtime(
+        experts=16, hidden=1536, inter=3584, topk=10, gated=False, route_out_fp16=True
+    )
+    prefill_bundle = _bundle(has_ungated_prefill=True)
+    decode_bundle = _bundle(has_ungated_prefill=False)
+    assert prefill_bundle.has_prefill is True
+    assert decode_bundle.has_prefill is False
+
+    compile_calls = 0
+
+    def _fail_compile(*args, **kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+        raise AssertionError("compile_bvt33_programs should not be called on cache hit")
+
+    monkeypatch.setattr(bvt33_rt_mod, "compile_bvt33_programs", _fail_compile)
+
+    # Installing prefill bundle, then decode-only bundle, must preserve prefill bundle and hit cache.
+    rt_u.install_compiled_programs(prefill_bundle, tokens=4096)
+    rt_u.install_compiled_programs(decode_bundle, tokens=16)
+    got = rt_u._require_programs(4096, force_prefill=True)
+    assert got is prefill_bundle
+    assert compile_calls == 0
