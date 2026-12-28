@@ -70,8 +70,9 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_codebook_lut_u16,
     validate_pair8k_expert_rates,
 )
+from b12x.moe._shared.p8.bvt33.tuning import bvt33_launch_spec
 
-BVT33_COMPILE_VERSION = 17
+BVT33_COMPILE_VERSION = 25
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -107,6 +108,9 @@ class Bvt33ProgramSpec:
     regime0_max_r: int = 48
     regime1_max_m: int = 1024
     m16_w1_4w_min_m: int = 32
+    route_out_fp16: bool = False
+    deterministic_prefill: bool = False
+    arm: str = "auto"
     is_v9_e2m1: bool = True
     is_bvt32: bool = True
     is_bvt33_pair8k: bool = True
@@ -121,6 +125,7 @@ class Bvt33ProgramSpec:
 class Bvt33CompiledPrograms:
     prep_a: object
     route_grp_16: object
+    route_grp_16_zero: object
     route_grp_128: object
     dec_w1_n8: object
     dec_w1_n16: object
@@ -158,6 +163,7 @@ def _compile_bvt33_bundle(
     m16_w2_max_regs: int,
     need_prefill: bool,
     ordinal: int = 0,
+    route_out_fp16: bool = False,
 ) -> Bvt33CompiledPrograms:
     dev_idx = int(ordinal)
     with torch.cuda.device(dev_idx):
@@ -179,6 +185,7 @@ def _compile_bvt33_bundle(
             use_noalloc,
             dec_w1_pre_expand_x,
             m16_w2_max_regs,
+            bool(route_out_fp16),
         )
 
         def _c(name: str, kern, n_ptrs: int, n_i32: int = 0):
@@ -210,6 +217,20 @@ def _compile_bvt33_bundle(
         )
         route_grp_16 = _c(
             "route_grp_16",
+            Bvt32RouteGroupKernel(
+                experts=experts,
+                topk=topk,
+                hidden=hidden,
+                tile_m_shift=4,
+                zero_invalid_routes=False,
+                route_is_fp16=True,
+                use_pdl=use_pdl,
+            ),
+            9,
+            1,
+        )
+        route_grp_16_zero = _c(
+            "route_grp_16_zero",
             Bvt32RouteGroupKernel(
                 experts=experts,
                 topk=topk,
@@ -297,23 +318,27 @@ def _compile_bvt33_bundle(
             8,
             2,
         )
-        m16_w1_8w = _c(
-            "m16_w1_8w",
-            Bvt33M16W1Fused8WarpKernel(
-                hidden=hidden,
-                inter=intermediate,
-                apply_h128=apply_h128_mid,
-                activation=activation,
-                clamp_scale=clamp_scale,
-                lut_entries=lut_entries,
-                per_rate_lut=per_rate_lut,
-                sign_xor_mode=sign_xor_mode,
-                use_noalloc=use_noalloc,
-                use_pdl=use_pdl,
-                max_rregcount=128,
-            ),
-            14,
-            1,
+        m16_w1_8w = (
+            _c(
+                "m16_w1_8w",
+                Bvt33M16W1Fused8WarpKernel(
+                    hidden=hidden,
+                    inter=intermediate,
+                    apply_h128=apply_h128_mid,
+                    activation=activation,
+                    clamp_scale=clamp_scale,
+                    lut_entries=lut_entries,
+                    per_rate_lut=per_rate_lut,
+                    sign_xor_mode=sign_xor_mode,
+                    use_noalloc=use_noalloc,
+                    use_pdl=use_pdl,
+                    max_rregcount=128,
+                ),
+                14,
+                1,
+            )
+            if gated
+            else None
         )
         m16_w1_4w = _c(
             "m16_w1_4w",
@@ -378,17 +403,22 @@ def _compile_bvt33_bundle(
         )
 
         progs = [
-            prep_a,
-            route_grp_16,
-            dec_w1_n8,
-            dec_w1_n16,
-            dec_w2_64,
-            dec_w2_32,
-            m16_w1_8w,
-            m16_w1_4w,
-            m16_w2,
-            reduce_topk,
-            reduce_topk_accum,
+            p
+            for p in (
+                prep_a,
+                route_grp_16,
+                route_grp_16_zero,
+                dec_w1_n8,
+                dec_w1_n16,
+                dec_w2_64,
+                dec_w2_32,
+                m16_w1_8w,
+                m16_w1_4w,
+                m16_w2,
+                reduce_topk,
+                reduce_topk_accum,
+            )
+            if p is not None
         ]
         route_grp_128 = None
         ws_fc1 = None
@@ -412,19 +442,20 @@ def _compile_bvt33_bundle(
                 1,
             )
             ws_fc1 = _c(
-                "ws_fc1",
+                "ws_fc1" if gated else "ws_fc1_ungated",
                 Bvt33WsFc1M128SiluKernel(
                     hidden=hidden,
                     inter=intermediate,
                     apply_h128=apply_h128_mid,
                     gated=gated,
-                activation=activation,
+                    activation=activation,
                     clamp_scale=clamp_scale,
                     lut_entries=lut_entries,
                     per_rate_lut=per_rate_lut,
                     sign_xor_mode=sign_xor_mode,
                     use_noalloc=use_noalloc,
                     use_pdl=use_pdl,
+                    max_rregcount=168 if gated else 128,
                 ),
                 14,
                 1,
@@ -440,6 +471,7 @@ def _compile_bvt33_bundle(
                     sign_xor_mode=sign_xor_mode,
                     use_noalloc=use_noalloc,
                     use_pdl=use_pdl,
+                    route_out_fp16=bool(route_out_fp16),
                 ),
                 14,
                 1,
@@ -477,6 +509,7 @@ def _compile_bvt33_bundle(
     bundle = Bvt33CompiledPrograms(
         prep_a=prep_a,
         route_grp_16=route_grp_16,
+        route_grp_16_zero=route_grp_16_zero,
         route_grp_128=route_grp_128,
         dec_w1_n8=dec_w1_n8,
         dec_w1_n16=dec_w1_n16,
@@ -496,9 +529,46 @@ def _compile_bvt33_bundle(
     return attach_programs(bundle, *progs)
 
 
+def _bvt33_bundle_key(spec: Bvt33ProgramSpec, ordinal: int) -> tuple:
+    return (
+        int(ordinal),
+        spec.experts,
+        spec.hidden,
+        spec.intermediate,
+        spec.topk,
+        spec.apply_h128_in,
+        spec.apply_h128_mid,
+        bool(spec.gated),
+        spec.activation,
+        float(spec.clamp_scale),
+        int(spec.lut_entries),
+        bool(spec.per_rate_lut),
+        str(spec.sign_xor_mode),
+        spec.use_pdl,
+        spec.use_noalloc,
+        spec.dec_w1_pre_expand_x,
+        spec.m16_w2_ctas_per_sm,
+        spec.m16_w2_max_regs,
+        bool(spec.route_out_fp16),
+    )
+
+
+def _needs_full_route_out(route_out_fp16: bool, arm: str) -> bool:
+    return bool(route_out_fp16) or (arm in ("m16_8w", "m16_4w"))
+
+
 def compile_bvt33_programs(
-    spec: Bvt33ProgramSpec, tokens: int, ordinal: int = 0
+    spec: Bvt33ProgramSpec,
+    tokens: int,
+    ordinal: int = 0,
+    *,
+    force_prefill: bool = False,
 ) -> Bvt33CompiledPrograms:
+    need_prefill = (
+        bool(force_prefill)
+        or (spec.arm in ("ws_fp16", "ws_f32"))
+        or (spec.arm == "auto" and int(tokens) > int(spec.regime1_max_m))
+    )
     return _compile_bvt33_bundle(
         spec.experts,
         spec.hidden,
@@ -516,8 +586,9 @@ def compile_bvt33_programs(
         spec.use_noalloc,
         spec.dec_w1_pre_expand_x,
         spec.m16_w2_max_regs,
-        need_prefill=(int(tokens) > int(spec.regime1_max_m)),
+        need_prefill=need_prefill,
         ordinal=int(ordinal),
+        route_out_fp16=bool(spec.route_out_fp16),
     )
 
 
@@ -529,6 +600,8 @@ def _bvt33_scratch_layout(
     tokens: int,
     *,
     regime1_max_m: int = 1024,
+    route_out_fp16: bool = False,
+    arm: str = "auto",
 ) -> tuple[dict[str, tuple[int, int]], int]:
     M = max(1, int(tokens))
     R = M * topk
@@ -558,7 +631,8 @@ def _bvt33_scratch_layout(
     # Output union: Regime 0/1 (M <= regime1_max_m) uses FP16 per-route buffer,
     # while Regime 2 (M > regime1_max_m) uses L2-resident FP32 fused scatter buffer (M*H*4)
     # instead of 240-480 MiB route_output, saving 160-320 MiB/GPU of retained scratch VRAM.
-    ro_tokens = min(M, max(1, int(regime1_max_m)))
+    needs_full_route_out = _needs_full_route_out(route_out_fp16, arm)
+    ro_tokens = M if needs_full_route_out else min(M, max(1, int(regime1_max_m)))
     ro_nb = ro_tokens * topk * H * 2
     acc_nb = M * H * 4
     out_base = cur
@@ -584,6 +658,8 @@ def bvt33_capacity_scratch_nbytes(spec: Bvt33ProgramSpec, tokens: int) -> int:
         spec.topk,
         eff,
         regime1_max_m=spec.regime1_max_m,
+        route_out_fp16=spec.route_out_fp16,
+        arm=spec.arm,
     )[1]
 
 
@@ -629,6 +705,7 @@ class Bvt33Pair8kNativeTPMoE:
         regime1_max_m: int = 1024,
         m16_w1_4w_min_m: int = 32,
         deterministic_prefill: bool = False,
+        route_out_fp16: bool | None = None,
     ):
         self.layer = int(layer)
         self.tp_rank = int(tp_rank)
@@ -725,6 +802,16 @@ class Bvt33Pair8kNativeTPMoE:
         self.regime1_max_m = int(regime1_max_m)
         self.m16_w1_4w_min_m = int(m16_w1_4w_min_m)
         self.deterministic_prefill = bool(deterministic_prefill)
+        l2_bytes = (
+            int(torch.cuda.get_device_properties(self.device).L2_cache_size)
+            if self.device.type == "cuda"
+            else 0
+        )
+        self.route_out_fp16 = (
+            (l2_bytes > 0 and l2_bytes <= 32 * 1024 * 1024)
+            if route_out_fp16 is None
+            else bool(route_out_fp16)
+        )
         self.apply_h128_in = bool(int(metadata.get("apply_h128_in", "1")))
         self.apply_h128_mid = bool(int(metadata.get("apply_h128_mid", "1")))
         self.w2_output_h512_fused = bool(int(metadata.get("w2_output_h512_fused", "0")))
@@ -888,8 +975,7 @@ class Bvt33Pair8kNativeTPMoE:
         self.gate_up_suh = torch.ones((self.hidden,), dtype=torch.float16, device=dev)
         self.down_svh = torch.ones((self.hidden,), dtype=torch.float16, device=dev)
         self.rate_set = tuple(PAIR8K_RATE_ID_NAMES[r] for r in active_rates)
-        self._compiled: Bvt33CompiledPrograms | None = None
-        self._compiled_max_tokens: int = 0
+        self._compiled_by_spec: dict[tuple, Bvt33CompiledPrograms] = {}
 
     @property
     def program_spec(self) -> Bvt33ProgramSpec:
@@ -914,6 +1000,8 @@ class Bvt33Pair8kNativeTPMoE:
             regime0_max_r=self.regime0_max_r,
             regime1_max_m=self.regime1_max_m,
             m16_w1_4w_min_m=self.m16_w1_4w_min_m,
+            route_out_fp16=self.route_out_fp16,
+            deterministic_prefill=self.deterministic_prefill,
         )
 
     @property
@@ -940,50 +1028,65 @@ class Bvt33Pair8kNativeTPMoE:
         )
 
     def scratch_specs(self, device: torch.device, tokens: int, config=None) -> tuple:
-        del config
+        eff_spec = self.launch_spec(config)
         return (
             scratch_buffer_spec(
                 "trellismx_p8",
-                nbytes=bvt33_capacity_scratch_nbytes(self.program_spec, int(tokens)),
+                nbytes=bvt33_capacity_scratch_nbytes(eff_spec, int(tokens)),
                 device=device,
                 alignment=BVT32_ARENA_ALIGNMENT,
             ),
         )
 
     def launch_spec(self, config=None) -> Bvt33ProgramSpec:
-        del config
-        return self.program_spec
+        return bvt33_launch_spec(self.program_spec, config)
 
     def install_compiled_programs(
         self, programs: Bvt33CompiledPrograms, tokens: int = 0, config=None
     ) -> None:
-        del config
-        self._compiled = programs
-        self._compiled_max_tokens = max(self._compiled_max_tokens, int(tokens))
+        del tokens
+        eff_spec = self.launch_spec(config)
+        ordinal = int(self.device.index) if self.device.index is not None else 0
+        key = _bvt33_bundle_key(eff_spec, ordinal)
+        prev = self._compiled_by_spec.get(key)
+        if prev is None or programs.ws_fc1 is not None or prev.ws_fc1 is None:
+            self._compiled_by_spec[key] = programs
 
     def _require_programs(
-        self, tokens: int, *, force_prefill: bool = False
+        self,
+        tokens: int,
+        *,
+        spec: Bvt33ProgramSpec | None = None,
+        force_prefill: bool = False,
     ) -> Bvt33CompiledPrograms:
-        need_prefill = bool(force_prefill) or (int(tokens) > self.regime1_max_m)
-        if self._compiled is None or (need_prefill and self._compiled.ws_fc1 is None):
-            ordinal = int(self.device.index) if self.device.index is not None else 0
-            req_toks = max(
-                int(tokens),
-                self._compiled_max_tokens,
-                self.regime1_max_m + 1 if need_prefill else 0,
+        eff_spec = self.program_spec if spec is None else spec
+        need_prefill = (
+            bool(force_prefill)
+            or (eff_spec.arm in ("ws_fp16", "ws_f32"))
+            or (eff_spec.arm == "auto" and int(tokens) > self.regime1_max_m)
+        )
+        ordinal = int(self.device.index) if self.device.index is not None else 0
+        key = _bvt33_bundle_key(eff_spec, ordinal)
+        progs = self._compiled_by_spec.get(key)
+        if progs is None or (need_prefill and progs.ws_fc1 is None):
+            req_toks = (
+                max(int(tokens), self.regime1_max_m + 1)
+                if need_prefill
+                else int(tokens)
             )
-            self._compiled = compile_bvt33_programs(
-                self.program_spec, req_toks, ordinal
+            progs = compile_bvt33_programs(
+                eff_spec, req_toks, ordinal, force_prefill=need_prefill
             )
-            self._compiled_max_tokens = max(self._compiled_max_tokens, req_toks)
-        return self._compiled
+            self._compiled_by_spec[key] = progs
+        return progs
 
     def scratch_views(
         self, tokens: int, scratch: torch.Tensor, config=None
     ) -> dict[str, torch.Tensor]:
-        del config
+        eff_spec = self.launch_spec(config)
         M = max(1, int(tokens))
-        if M > self.regime1_max_m:
+        needs_full_rt = _needs_full_route_out(eff_spec.route_out_fp16, eff_spec.arm)
+        if not needs_full_rt and M > self.regime1_max_m:
             raise ValueError(
                 f"Bvt33 scratch_views route_output requires M <= regime1_max_m ({self.regime1_max_m}), got M={M}"
             )
@@ -994,6 +1097,8 @@ class Bvt33Pair8kNativeTPMoE:
             self.topk,
             M,
             regime1_max_m=self.regime1_max_m,
+            route_out_fp16=eff_spec.route_out_fp16,
+            arm=eff_spec.arm,
         )
         if scratch.numel() * scratch.element_size() < req:
             raise ValueError(
@@ -1028,17 +1133,34 @@ class Bvt33Pair8kNativeTPMoE:
         prepacked_input: bool,
         per_route_out: bool,
         accumulate_output: bool = False,
+        config=None,
         reserve_sms: int = 0,
         force_regime: int = -1,
         force_m16_w1: str = "",
         force_dec_n_rep: int = 0,
     ) -> torch.Tensor:
         validate_reserve_sms(reserve_sms)
+        eff_spec = self.launch_spec(config)
+        arm = eff_spec.arm
+        route_out_fp16 = bool(eff_spec.route_out_fp16)
+        if not self.gated and arm == "m16_8w":
+            raise ValueError("Bvt33 arm 'm16_8w' requires gated=True")
+        if self.deterministic_prefill and arm == "ws_f32":
+            raise ValueError(
+                "Bvt33 arm 'ws_f32' uses non-deterministic FP32 atomic scatter "
+                "and cannot run when deterministic_prefill=True"
+            )
         M = int(topk_ids.shape[0])
         R = M * self.topk
         regime = int(force_regime)
         if regime < 0:
-            if M <= 128 and R <= self.regime0_max_r:
+            if arm in ("dec_n8", "dec_n16") and M <= 128 and R <= 128:
+                regime = 0
+            elif arm in ("m16_8w", "m16_4w"):
+                regime = 1
+            elif arm in ("ws_fp16", "ws_f32"):
+                regime = 1 if per_route_out else 2
+            elif M <= 128 and R <= self.regime0_max_r:
                 regime = 0
             elif M <= self.regime1_max_m or per_route_out:
                 regime = 1
@@ -1051,18 +1173,17 @@ class Bvt33Pair8kNativeTPMoE:
                 f"Bvt33 Regime 0 scratch (d_act_raw) supports R <= 128; got R={R} (M={M}, topk={self.topk})"
             )
         if regime == 2 and per_route_out:
-            raise ValueError(
-                "Bvt33 Regime 2 uses fused FP32 scatter and does not support per_route_out=True"
-            )
-        uses_internal_route_buf = regime < 2 and not (
+            raise ValueError("Bvt33 Regime 2 does not support per_route_out=True")
+        needs_full_rt = _needs_full_route_out(route_out_fp16, arm)
+        uses_internal_route_buf = (regime < 2 or route_out_fp16) and not (
             per_route_out and output is not None
         )
-        if uses_internal_route_buf and M > self.regime1_max_m:
+        if uses_internal_route_buf and not needs_full_rt and M > self.regime1_max_m:
             raise ValueError(
                 f"Bvt33 Regime {regime} internal route_output scratch requires "
                 f"M <= regime1_max_m ({self.regime1_max_m}), got M={M}"
             )
-        progs = self._require_programs(M, force_prefill=(regime == 2))
+        progs = self._require_programs(M, spec=eff_spec, force_prefill=(regime == 2))
         offs, req = _bvt33_scratch_layout(
             self.experts,
             self.hidden,
@@ -1070,6 +1191,8 @@ class Bvt33Pair8kNativeTPMoE:
             self.topk,
             M,
             regime1_max_m=self.regime1_max_m,
+            route_out_fp16=route_out_fp16,
+            arm=arm,
         )
         raw = scratch.view(torch.uint8)
         if raw.numel() < req:
@@ -1105,7 +1228,7 @@ class Bvt33Pair8kNativeTPMoE:
                     v("route_output")
                     .view(torch.float16)
                     .view(M, self.topk, self.hidden)
-                    if regime < 2
+                    if (regime < 2 or route_out_fp16)
                     else v("d_accum_f32")
                 )
             )
@@ -1127,8 +1250,18 @@ class Bvt33Pair8kNativeTPMoE:
 
             if regime == 0:
                 p_act = _ptr(v("d_act_raw"))
-                if force_dec_n_rep < 0 or (force_dec_n_rep == 0 and R <= 16):
-                    # M=1..2 (R<=16): N=8 maximizes CTA wave balance across mixed rates
+                max_n8_r = 32 if eff_sms <= 64 else 16
+                if force_dec_n_rep < 0:
+                    use_n8 = True
+                elif force_dec_n_rep > 0:
+                    use_n8 = False
+                elif arm == "dec_n8":
+                    use_n8 = True
+                elif arm == "dec_n16":
+                    use_n8 = False
+                else:
+                    use_n8 = R <= max_n8_r
+                if use_n8:
                     progs.dec_w1_n8(
                         p_w1c,
                         p_w1o,
@@ -1204,7 +1337,8 @@ class Bvt33Pair8kNativeTPMoE:
                     _ptr(v("d_meta")),
                 )
                 p_ia, p_isf = _ptr(v("d_inter_a")), _ptr(v("d_inter_sf"))
-                progs.route_grp_16(
+                rg16 = progs.route_grp_16_zero if per_route_out else progs.route_grp_16
+                rg16(
                     p_ids,
                     p_w1r,
                     p_stok,
@@ -1217,10 +1351,19 @@ class Bvt33Pair8kNativeTPMoE:
                     Int32(M),
                     stream,
                 )
-                # Empirically optimal GB202 schedule: 8W beats 4W on M=16..24; 4W wins on M=8..15 & M>=32 (96-100.6% GDDR7 peak)
-                use_4w = (not self.gated) or (force_m16_w1 == "4w") or (
-                    force_m16_w1 == "" and (M < 16 or M >= self.m16_w1_4w_min_m)
-                )
+                min_8w_m = 6 if eff_sms <= 64 else 16
+                if not self.gated:
+                    use_4w = True
+                elif force_m16_w1 == "4w":
+                    use_4w = True
+                elif force_m16_w1 == "8w":
+                    use_4w = False
+                elif arm == "m16_4w":
+                    use_4w = True
+                elif arm == "m16_8w":
+                    use_4w = False
+                else:
+                    use_4w = (M < min_8w_m) or (M >= self.m16_w1_4w_min_m)
                 if use_4w:
                     progs.m16_w1_4w(
                         p_w1c,
@@ -1273,7 +1416,7 @@ class Bvt33Pair8kNativeTPMoE:
                     p_tcnt,
                     p_meta,
                     p_rt,
-                    Int32(eff_sms * self.m16_w2_ctas_per_sm),
+                    Int32(eff_sms * eff_spec.m16_w2_ctas_per_sm),
                     stream,
                 )
             else:
@@ -1305,6 +1448,64 @@ class Bvt33Pair8kNativeTPMoE:
                     _ptr(v("d_meta")),
                 )
                 p_ia, p_isf = _ptr(v("d_inter_a")), _ptr(v("d_inter_sf"))
+                ws_fc1_ctas = Int32(eff_sms)
+                if route_out_fp16:
+                    progs.route_grp_128(
+                        p_ids,
+                        p_w1r,
+                        p_stok,
+                        p_srt,
+                        p_teid,
+                        p_toff,
+                        p_tcnt,
+                        p_meta,
+                        p_rt,
+                        Int32(M),
+                        stream,
+                    )
+                    progs.ws_fc1(
+                        p_w1c,
+                        p_w1o,
+                        p_w1r,
+                        p_w1s,
+                        p_lut,
+                        p_pa,
+                        p_sf,
+                        p_stok,
+                        p_teid,
+                        p_toff,
+                        p_tcnt,
+                        p_meta,
+                        p_ia,
+                        p_isf,
+                        ws_fc1_ctas,
+                        stream,
+                    )
+                    progs.ws_fc2(
+                        p_w2c,
+                        p_w2o,
+                        p_w2r,
+                        p_w2s,
+                        p_lut,
+                        p_ia,
+                        p_isf,
+                        p_srt,
+                        _ptr(wts_c),
+                        p_teid,
+                        p_toff,
+                        p_tcnt,
+                        p_meta,
+                        p_rt,
+                        Int32(eff_sms * 2),
+                        stream,
+                    )
+                    reducer = (
+                        progs.reduce_topk_accum
+                        if accumulate_output
+                        else progs.reduce_topk
+                    )
+                    reducer(p_rt, p_ids, _ptr(wts_c), _ptr(out_bf16), Int32(M), stream)
+                    return out_bf16
                 p_acc = _ptr(v("d_accum_f32"))
                 progs.route_grp_128(
                     p_ids,
@@ -1335,7 +1536,7 @@ class Bvt33Pair8kNativeTPMoE:
                     p_meta,
                     p_ia,
                     p_isf,
-                    Int32(eff_sms),
+                    ws_fc1_ctas,
                     stream,
                 )
                 progs.ws_fc2(
@@ -1443,7 +1644,7 @@ class Bvt33Pair8kNativeTPMoE:
         prepacked_input: bool = True,
     ) -> tuple[torch.Tensor, bool]:
         """Stage-2 entry for persistent_decode (returns FP16 [M, topk, H] route_output, True)."""
-        del config, topk_weights
+        del topk_weights
         validate_reserve_sms(reserve_sms)
         route_buf = self._run_chunk(
             None,
@@ -1453,6 +1654,7 @@ class Bvt33Pair8kNativeTPMoE:
             scratch=scratch,
             prepacked_input=prepacked_input,
             per_route_out=True,
+            config=config,
             reserve_sms=reserve_sms,
         )
         return route_buf, True
@@ -1472,7 +1674,6 @@ class Bvt33Pair8kNativeTPMoE:
         force_m16_w1: str = "",
         force_dec_n_rep: int = 0,
     ) -> torch.Tensor:
-        del config
         validate_reserve_sms(reserve_sms)
         M = int(x.shape[0])
         acc = bool(skip_zero_scatter)
@@ -1488,9 +1689,14 @@ class Bvt33Pair8kNativeTPMoE:
         if M == 0:
             return out
         self._validate_real_storage_guards(x, topk_ids, topk_weights, out, scratch)
+        eff_spec = self.launch_spec(config)
         chunk_tokens = (
             min(self.regime1_max_m, BVT32_PREFILL_CHUNK_TOKENS)
-            if (self.deterministic_prefill and force_regime != 2)
+            if (
+                self.deterministic_prefill
+                and not eff_spec.route_out_fp16
+                and force_regime != 2
+            )
             else BVT32_PREFILL_CHUNK_TOKENS
         )
         if M <= chunk_tokens:
@@ -1503,6 +1709,7 @@ class Bvt33Pair8kNativeTPMoE:
                 prepacked_input=False,
                 per_route_out=False,
                 accumulate_output=acc,
+                config=config,
                 reserve_sms=reserve_sms,
                 force_regime=force_regime,
                 force_m16_w1=force_m16_w1,
@@ -1519,6 +1726,7 @@ class Bvt33Pair8kNativeTPMoE:
                 prepacked_input=False,
                 per_route_out=False,
                 accumulate_output=acc,
+                config=config,
                 reserve_sms=reserve_sms,
                 force_regime=force_regime,
                 force_m16_w1=force_m16_w1,
