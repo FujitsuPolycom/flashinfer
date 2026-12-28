@@ -802,10 +802,12 @@ toolchain require a fresh race. Unrelated kernels retain their saved selections.
 The tuning contract's schema versions and `B12X_TUNING_CACHE_VERSION` remain
 explicit controls for changes to tuning semantics and manual retuning.
 Every b12x `Plan._materialize()` callback must load its compiled executable
-carriers through `load_programs(...)`, and materialized state or carrier types
-holding executables expose them via `__b12x_dependencies__`. `PreparationSession`
-also structurally loads materialized state before and after `prepare_call` and
-rejects any retained or live deferred carrier or unloaded Triton CUDA module
+carriers through `load_programs(...)` (forbidden inside offline `CompilePool`
+workers, where `offline_compile_worker_active()` is true), and materialized
+state or carrier types holding executables expose them via
+`__b12x_dependencies__`. `PreparationSession` also structurally loads
+materialized state before and after `prepare_call` and rejects any retained or
+live deferred carrier, unloaded Triton CUDA module, or unloaded CuTe executor
 before `freeze()`; on real CUDA devices (`device.ordinal` and `device.identity`
 present), it additionally rejects any expected program that lacks a resident
 loaded executable.

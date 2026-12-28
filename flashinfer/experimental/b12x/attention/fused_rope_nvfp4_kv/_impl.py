@@ -60,6 +60,7 @@ from b12x.preparation._tracing import safe_data_ptr, unwrap_tracing_tensor
 from b12x._lib.compile_plan import (
     DeferredCuTeKernel,
     load_programs,
+    offline_compile_worker_active,
     planning,
 )
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
@@ -902,7 +903,11 @@ def compile_fused_rope_nvfp4_kv_write(
                 ),
             ),
         )
-        if not planning() and not isinstance(program, DeferredCuTeKernel):
+        if (
+            not planning()
+            and not isinstance(program, DeferredCuTeKernel)
+            and not offline_compile_worker_active()
+        ):
             load_programs(program)
 
     if not planning() and not isinstance(program, DeferredCuTeKernel):

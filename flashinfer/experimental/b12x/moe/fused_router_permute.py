@@ -48,7 +48,12 @@ from cutlass import Float32, Int32, Uint32, const_expr
 from cutlass.cute.runtime import from_dlpack, make_fake_tensor
 import torch
 
-from b12x._lib.compile_plan import load_programs
+from b12x._lib.compile_plan import (
+    DeferredCuTeKernel,
+    load_programs,
+    offline_compile_worker_active,
+    planning,
+)
 from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.gating import default_is_supported
@@ -715,10 +720,16 @@ def compile_fused_router_permute(
                 ),
             ),
         )
-        load_programs(program)
+        if (
+            not planning()
+            and not isinstance(program, DeferredCuTeKernel)
+            and not offline_compile_worker_active()
+        ):
+            load_programs(program)
 
-    with _PROGRAM_CACHE_LOCK:
-        _PROGRAM_CACHE[key] = program
+    if not planning() and not isinstance(program, DeferredCuTeKernel):
+        with _PROGRAM_CACHE_LOCK:
+            _PROGRAM_CACHE[key] = program
     retain_program_carriers(program)
     return program
 

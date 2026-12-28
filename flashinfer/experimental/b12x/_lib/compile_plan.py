@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass
 from threading import Lock
 from typing import Any
-from types import FunctionType, ModuleType
+from types import FunctionType, MethodType, ModuleType
 
 
 @dataclass(frozen=True)
@@ -522,6 +522,83 @@ class DeferredTritonKernel:
         return self._load()[grid]
 
 
+_MISSING = object()
+
+
+def offline_compile_worker_active() -> bool:
+    """Return True inside offline CompilePool workers (no CUDA device loading)."""
+    from . import compiler
+
+    return compiler._OFFLINE_COMPILE_DEVICE_ORDINAL is not None
+
+
+def _cute_module_unloaded(executable: Any) -> bool:
+    jit_module = getattr(executable, "jit_module", None)
+    if jit_module is None:
+        return False
+    is_unloaded = getattr(jit_module, "is_unloaded", None)
+    if callable(is_unloaded):
+        return bool(is_unloaded())
+    return bool(getattr(jit_module, "_unloaded", False))
+
+
+def _cute_needs_device_load(item: CompiledCuTeProgram) -> bool:
+    executable = item.__dict__.get("_executable", _MISSING)
+    if executable is _MISSING:
+        return False
+    default_executor = getattr(executable, "_default_executor", _MISSING)
+    if default_executor is _MISSING:
+        return False
+    if not callable(getattr(executable, "to", None)):
+        return False
+    return default_executor is None or _cute_module_unloaded(executable)
+
+
+def _preload_cute_program(item: CompiledCuTeProgram) -> None:
+    """Eagerly load a CuTe executable's CUDA library and default executor.
+
+    CUTLASS defers ``cuda_load_to_device()`` / ``cuKernelSetAttribute()`` until
+    first invocation. Triggering that lazy load inside ``_StreamGate.hold()``
+    deadlocks because the CUDA driver waits for queued GPU work while the GPU
+    waits for the host to release the stream gate.
+
+    Lock invariants:
+    - ``executable._executor_lock`` must be re-entrant (``threading.RLock``,
+      matching CUTLASS ``JitCompiledFunction``) because ``to(None)`` re-acquires
+      it internally.
+    - Never acquire ``compiler._EXECUTOR_CACHE_LOCK`` inside
+      ``executable._executor_lock`` (global lock order is
+      ``_EXECUTOR_CACHE_LOCK -> _executor_lock -> runtime_control._STATE_LOCK``).
+    """
+    if not _cute_needs_device_load(item):
+        return
+    from .runtime_control import raise_if_kernel_resolution_frozen
+
+    executable = item.__dict__["_executable"]
+    lock = getattr(executable, "_executor_lock", None)
+    with lock if lock is not None else nullcontext():
+        if not _cute_needs_device_load(item):
+            return
+        program = item.__b12x_programs__[0]
+        raise_if_kernel_resolution_frozen(
+            "prepared CuTe module load", cache_key=program.key
+        )
+        to_method = executable.to
+        if isinstance(to_method, MethodType) and to_method.__self__ is executable:
+            try:
+                to_call = MethodType(to_method.__func__, weakref.proxy(executable))
+            except TypeError:
+                to_call = to_method
+        else:
+            to_call = to_method
+        executable._default_executor = to_call(None)
+        item.__dict__.pop("_default_executor", None)
+        item.__dict__.pop("_b12x_cached_default_executor", None)
+        exe_dict = getattr(executable, "__dict__", None)
+        if isinstance(exe_dict, dict):
+            exe_dict.pop("_b12x_cached_default_executor", None)
+
+
 def load_programs(value: Any) -> Any:
     """Load explicit executable dependencies before priming or graph capture.
 
@@ -530,6 +607,10 @@ def load_programs(value: Any) -> Any:
     """
     if planning() or compile_only_launches_enabled():
         raise RuntimeError("executable loading is not a metadata-only operation")
+    if offline_compile_worker_active():
+        raise RuntimeError(
+            "executable loading is forbidden inside offline compile workers"
+        )
     from triton.compiler.compiler import CompiledKernel
     from .runtime_control import raise_if_kernel_resolution_frozen
 
@@ -545,6 +626,7 @@ def load_programs(value: Any) -> Any:
         if isinstance(item, (DeferredCuTeKernel, DeferredTritonKernel)):
             load(item._load())
         elif isinstance(item, CompiledCuTeProgram):
+            _preload_cute_program(item)
             program = item.__b12x_programs__[0]
             if _RESIDENT_PROGRAMS.get(program) is not item:
                 _RESIDENT_PROGRAMS[program] = item
@@ -664,6 +746,10 @@ def load_materialized_programs(value: Any) -> Any:
     """
     if planning() or compile_only_launches_enabled():
         raise RuntimeError("executable loading is not a metadata-only operation")
+    if offline_compile_worker_active():
+        raise RuntimeError(
+            "executable loading is forbidden inside offline compile workers"
+        )
     _walk_carriers(value, load_programs, on_dependencies=load_programs)
     return value
 
@@ -690,11 +776,19 @@ def retain_program_carriers(value: Any) -> None:
     _walk_carriers(value, _retain)
 
 
+def _executable_unloaded(item: Any, compiled_kernel_cls: type) -> bool:
+    if isinstance(item, compiled_kernel_cls):
+        return item.module is None
+    if isinstance(item, CompiledCuTeProgram):
+        return _cute_needs_device_load(item)
+    return False
+
+
 def _resolved_loaded_executable(owner: Any, compiled_kernel_cls: type) -> Any:
     if isinstance(owner, (DeferredCuTeKernel, DeferredTritonKernel)):
         owner = owner._resolved
     if isinstance(owner, CompiledCuTeProgram):
-        return owner
+        return None if _cute_needs_device_load(owner) else owner
     if isinstance(owner, compiled_kernel_cls) and owner.module is not None:
         return owner
     return None
@@ -726,19 +820,25 @@ def unloaded_retained_programs(
             if owner._resolved is None:
                 add(owner.__b12x_programs__[0], "deferred")
                 continue
-        elif isinstance(owner, CompiledKernel) and owner.module is None:
-            add(ProgramKey("triton", owner.hash, owner.name), "module not loaded")
+            resolved = owner._resolved
+        else:
+            resolved = owner
+        if isinstance(resolved, CompiledKernel) and resolved.module is None:
+            add(ProgramKey("triton", resolved.hash, resolved.name), "module not loaded")
             continue
-        loaded = _resolved_loaded_executable(owner, CompiledKernel)
+        if isinstance(resolved, CompiledCuTeProgram) and _cute_needs_device_load(
+            resolved
+        ):
+            add(resolved.__b12x_programs__[0], "module not loaded")
+            continue
+        loaded = _resolved_loaded_executable(resolved, CompiledKernel)
         if loaded is not None:
             for program in program_keys(loaded):
                 local_loaded[program] = loaded
 
     def find_resident(program: ProgramKey) -> Any:
         resident = _RESIDENT_PROGRAMS.get(program)
-        if resident is not None and not (
-            isinstance(resident, CompiledKernel) and resident.module is None
-        ):
+        if resident is not None and not _executable_unloaded(resident, CompiledKernel):
             return resident
         owner = local_loaded.get(program)
         if owner is not None:
@@ -760,8 +860,8 @@ def unloaded_retained_programs(
     if checked_programs:
         for program in sorted(checked_programs, key=lambda p: (p.dialect, p.key)):
             resident = find_resident(program)
-            resident_loaded = resident is not None and not (
-                isinstance(resident, CompiledKernel) and resident.module is None
+            resident_loaded = resident is not None and not _executable_unloaded(
+                resident, CompiledKernel
             )
             if not resident_loaded:
                 for deferred in _live_kernels_for(_LIVE_DEFERRED_KERNELS, program):
@@ -774,7 +874,7 @@ def unloaded_retained_programs(
                         add(program, "module not loaded")
                     else:
                         _untrack_live_kernel(_LIVE_TRITON_KERNELS, program, kernel)
-            if isinstance(resident, CompiledKernel) and resident.module is None:
+            if resident is not None and _executable_unloaded(resident, CompiledKernel):
                 add(program, "module not loaded")
             elif resident is None and require_resident:
                 if not any(existing_prog == program for existing_prog, _ in seen):
@@ -988,6 +1088,7 @@ __all__ = [
     "launch_triton",
     "load_materialized_programs",
     "load_programs",
+    "offline_compile_worker_active",
     "plan_compilations",
     "planning",
     "program_keys",
