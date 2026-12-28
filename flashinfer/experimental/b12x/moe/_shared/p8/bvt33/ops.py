@@ -35,9 +35,14 @@ from b12x.moe._shared.p8.bvt32.ops import (
 )
 
 RATE_150 = 0
-P8K_RATE_SB_BYTES = {0: 384, 1: 512, 3: 640, 5: 768, 6: 896, 7: 1024}
+RATE_500_DUAL2 = 8
+RATE_450_DUAL2 = 12
+P8K_RATE_SB_BYTES = {0: 384, 1: 512, 3: 640, 5: 768, 6: 896, 7: 1024, 8: 1280, 12: 1152}
 P8K_RATE_KSTEP = {0: 3, 1: 4, 3: 5, 5: 6, 6: 7, 7: 8}
 P8K_RATE_LBITS = {0: 11, 1: 12, 3: 13, 5: 14, 6: 14, 7: 14}
+HYB_RATE_LBITS = {0: 12, 1: 13, 3: 14, 5: 15, 6: 16, 7: 16}
+HYB_HASH_M = 0x61C86A4D
+HYB_HASH_C = 0x85EBCA6B
 
 
 @cute.jit
@@ -54,6 +59,10 @@ def _p8k_sb_bytes_dyn(rate: Int32) -> Int64:
         res = Int64(768)
     elif rate == Int32(6):
         res = Int64(896)
+    elif rate == Int32(8):
+        res = Int64(1280)
+    elif rate == Int32(12):
+        res = Int64(1152)
     return res
 
 
@@ -512,6 +521,194 @@ def b33_mma_4x_e4m3_sfb127(
 # =============================================================================
 
 
+@dsl_user_op
+def b33_shfl_xor_u32(val: Uint32, mask: cutlass.Constexpr[int] = 1, *, loc=None, ip=None) -> Uint32:
+    """Warp butterfly shuffle (lane ^ mask) for D=32 cross-lane circular ring closure."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(val).ir_value(loc=loc, ip=ip)],
+            f"shfl.sync.bfly.b32 $0, $1, {int(mask)}, 0x1f, 0xffffffff;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b33_hyb_octant_decode_u16(
+    w_raw: Uint32,
+    s_lut: Uint32,
+    win_mask: cutlass.Constexpr[int],
+    shift_r: cutlass.Constexpr[int],
+    lut_bits: cutlass.Constexpr[int],
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Ultra-lean 3-reg HYB-E4M3 single-pair decode: 1-IMAD + 1-LDS + D4 swap + sign-XOR."""
+    wm = int(win_mask)
+    sr = int(shift_r)
+    lb = int(lut_bits)
+    asm = (
+        "{\n"
+        "  .reg .u32 t, h, a, sw;\n"
+        "  .reg .u16 q;\n"
+        "  .reg .pred psw;\n"
+        f"  and.b32 t, $1, {wm};\n"
+        "  mad.lo.u32 h, t, 0x61C86A4D, 0x85EBCA6B;\n"
+        f"  bfe.u32 t, h, {sr}, {lb};\n"
+        "  shl.b32 t, t, 1;\n"
+        "  add.u32 a, $2, t;\n"
+        "  ld.shared.u16 q, [a];\n"
+        "  cvt.u32.u16 a, q;\n"
+        "  and.b32 t, h, 0x20000000;\n"
+        "  setp.ne.u32 psw, t, 0;\n"
+        "  prmt.b32 sw, a, 0, 0x7701;\n"
+        "  selp.b32 a, sw, a, psw;\n"
+        "  shr.u32 t, h, 30;\n"
+        "  mul.lo.u32 t, t, 0x4080;\n"
+        "  lop3.b32 $0, a, t, 0x8080, 0x78;\n"
+        "}"
+    )
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(w_raw).ir_value(loc=loc, ip=ip), Uint32(s_lut).ir_value(loc=loc, ip=ip)],
+            asm,
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b33_hyb_unpack_2pairs_qmma(
+    w0: Uint32,
+    w1: Uint32,
+    s_lut: Uint32,
+    win_mask: cutlass.Constexpr[int],
+    shift_r_b: cutlass.Constexpr[int],
+    byte_mask: cutlass.Constexpr[int],
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Fused 2-pair HYB-E4M3 -> packed E4M3x4 u32 for QMMA: overlapped 2x LDS, shadow D4 sel+sign, 1 PRMT + 1 LOP3."""
+    wm = int(win_mask)
+    srb = int(shift_r_b)
+    bm = int(byte_mask)
+    asm = (
+        "{\n"
+        "  .reg .u32 h0, h1, t0, t1, p0, p1;\n"
+        "  .reg .s32 s0;\n"
+        "  .reg .u16 q0, q1;\n"
+        f"  and.b32 t0, $1, {wm};\n"
+        f"  and.b32 t1, $2, {wm};\n"
+        "  mad.lo.u32 h0, t0, 0x61C86A4D, 0x85EBCA6B;\n"
+        "  mad.lo.u32 h1, t1, 0x61C86A4D, 0x85EBCA6B;\n"
+        f"  shr.u32 t0, h0, {srb}; and.b32 t0, t0, {bm}; add.u32 t0, $3, t0;\n"
+        f"  shr.u32 t1, h1, {srb}; and.b32 t1, t1, {bm}; add.u32 t1, $3, t1;\n"
+        "  ld.shared.u16 q0, [t0];\n"
+        "  ld.shared.u16 q1, [t1];\n"
+        "  shl.b32 s0, h0, 2; shr.s32 s0, s0, 31;\n"
+        "  lop3.b32 t0, 0x5410, s0, 0x0011, 0x78;\n"
+        "  shl.b32 s0, h1, 2; shr.s32 s0, s0, 31;\n"
+        "  lop3.b32 t0, t0, s0, 0x1100, 0x78;\n"
+        "  shr.u32 h0, h0, 30; mul.lo.u32 t1, h0, 0x4080;\n"
+        "  shr.u32 h1, h1, 30; mad.lo.u32 t1, h1, 0x40800000, t1;\n"
+        "  cvt.u32.u16 p0, q0;\n"
+        "  cvt.u32.u16 p1, q1;\n"
+        "  prmt.b32 p0, p0, p1, t0;\n"
+        "  lop3.b32 $0, p0, t1, 0x80808080, 0x78;\n"
+        "}"
+    )
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(w0).ir_value(loc=loc, ip=ip),
+                Uint32(w1).ir_value(loc=loc, ip=ip),
+                Uint32(s_lut).ir_value(loc=loc, ip=ip),
+            ],
+            asm,
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b33_mma_4x_e4m3_sfb125(
+    d00: Float32, d01: Float32, d02: Float32, d03: Float32,
+    d10: Float32, d11: Float32, d12: Float32, d13: Float32,
+    d20: Float32, d21: Float32, d22: Float32, d23: Float32,
+    d30: Float32, d31: Float32, d32: Float32, d33: Float32,
+    a0: Uint32, a1: Uint32, a2: Uint32, a3: Uint32,
+    b00: Uint32, b01: Uint32,
+    b10: Uint32, b11: Uint32,
+    b20: Uint32, b21: Uint32,
+    b30: Uint32, b31: Uint32,
+    sfa: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Float32, ...]:
+    """Fused 4x SM120 block-scaled QMMA (e4m3 x e4m3) with Vernier UE8M0 sfb=125 (2^-2 = 0.25x)."""
+    asm = """
+        {
+            .reg .u32 sfb_c;
+            mov.u32 sfb_c, 125;
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$0, $1, $2, $3}, {$16, $17, $18, $19}, {$20, $21}, {$0, $1, $2, $3}, {$28}, {0, 0}, {sfb_c}, {0, 0};
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$4, $5, $6, $7}, {$16, $17, $18, $19}, {$22, $23}, {$4, $5, $6, $7}, {$28}, {0, 0}, {sfb_c}, {0, 0};
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$8, $9, $10, $11}, {$16, $17, $18, $19}, {$24, $25}, {$8, $9, $10, $11}, {$28}, {0, 0}, {sfb_c}, {0, 0};
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$12, $13, $14, $15}, {$16, $17, $18, $19}, {$26, $27}, {$12, $13, $14, $15}, {$28}, {0, 0}, {sfb_c}, {0, 0};
+        }
+        """
+    constraints = (
+        "=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,"
+        "r,r,r,r,r,r,r,r,r,r,r,r,r,"
+        "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+    )
+    operands = [
+        Uint32(v).ir_value(loc=loc, ip=ip)
+        for v in (a0, a1, a2, a3, b00, b01, b10, b11, b20, b21, b30, b31, sfa)
+    ] + [
+        Float32(v).ir_value(loc=loc, ip=ip)
+        for v in (d00, d01, d02, d03, d10, d11, d12, d13, d20, d21, d22, d23, d30, d31, d32, d33)
+    ]
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 16),
+        operands,
+        asm,
+        constraints,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(16)
+    )
+
+
 @cute.jit
 def bvt33_load_raw_const(
     sbp: Int64,
@@ -681,10 +878,16 @@ def _p8k_extract_one_row(
     a3: Uint32,
     ks: cutlass.Constexpr[int],
     rate: cutlass.Constexpr[int],
+    hyb_d32: cutlass.Constexpr[bool] = False,
 ):
-    """Return (w_lo, w_step3) for one row's 4 steps in chunk ks (bit-exact circular across all 6 rates)."""
+    """Return (w_lo, w_step3) for one row's 4 steps in chunk ks (D=16 PAIR8K or D=32 HYB-E4M3)."""
     r_i = int(rate)
     k_i = int(ks)
+    a0_w = (
+        b33_shfl_xor_u32(a0, 1)
+        if cutlass.const_expr(bool(hyb_d32) and (k_i == 3 or (r_i == RATE_300 and k_i == 2)))
+        else a0
+    )
     if cutlass.const_expr(r_i == RATE_150):
         if cutlass.const_expr(k_i == 0):
             w_lo = a0
@@ -693,7 +896,7 @@ def _p8k_extract_one_row(
         elif cutlass.const_expr(k_i == 2):
             w_lo = b3_shf_r(a0, a1, 24)
         else:
-            w_lo = ((a1 >> Uint32(4)) & Uint32(0xFFF)) | (a0 << Uint32(12))
+            w_lo = ((a1 >> Uint32(4)) & Uint32(0xFFF)) | (a0_w << Uint32(12))
         return w_lo, w_lo >> Uint32(9)
     elif cutlass.const_expr(r_i == RATE_200):
         if cutlass.const_expr(k_i == 0):
@@ -703,7 +906,7 @@ def _p8k_extract_one_row(
         elif cutlass.const_expr(k_i == 2):
             w_lo = a1
         else:
-            w_lo = b3_shf_r(a1, a0, 16)
+            w_lo = b3_shf_r(a1, a0_w, 16)
         return w_lo, w_lo >> Uint32(12)
     elif cutlass.const_expr(r_i == RATE_250):
         if cutlass.const_expr(k_i == 0):
@@ -713,18 +916,28 @@ def _p8k_extract_one_row(
         elif cutlass.const_expr(k_i == 2):
             w_lo = b3_shf_r(a1, a2, 8)
         else:
-            w_lo = (a1 >> Uint32(28)) | (a2 << Uint32(4)) | (a0 << Uint32(20))
+            w_lo = (a1 >> Uint32(28)) | (a2 << Uint32(4)) | (a0_w << Uint32(20))
         return w_lo, w_lo >> Uint32(15)
     elif cutlass.const_expr(r_i == RATE_300):
-        if cutlass.const_expr(k_i == 0):
-            w_lo = a0
-        elif cutlass.const_expr(k_i == 1):
-            w_lo = b3_shf_r(a0, a1, 24)
-        elif cutlass.const_expr(k_i == 2):
-            w_lo = b3_shf_r(a1, a2, 16)
+        if cutlass.const_expr(bool(hyb_d32)):
+            if cutlass.const_expr(k_i == 0):
+                return a0, b3_shf_r(a0, a1, 18)
+            elif cutlass.const_expr(k_i == 1):
+                return b3_shf_r(a0, a1, 24), b3_shf_r(a1, a2, 10)
+            elif cutlass.const_expr(k_i == 2):
+                return b3_shf_r(a1, a2, 16), b3_shf_r(a2, a0_w, 2)
+            else:
+                return b3_shf_r(a2, a0_w, 8), b3_shf_r(a2, a0_w, 26)
         else:
-            w_lo = b3_shf_r(a2, a0, 8)
-        return w_lo, w_lo >> Uint32(18)
+            if cutlass.const_expr(k_i == 0):
+                w_lo = a0
+            elif cutlass.const_expr(k_i == 1):
+                w_lo = b3_shf_r(a0, a1, 24)
+            elif cutlass.const_expr(k_i == 2):
+                w_lo = b3_shf_r(a1, a2, 16)
+            else:
+                w_lo = b3_shf_r(a2, a0, 8)
+            return w_lo, w_lo >> Uint32(18)
     elif cutlass.const_expr(r_i == RATE_350):
         if cutlass.const_expr(k_i == 0):
             return a0, b3_shf_r(a0, a1, 21)
@@ -733,10 +946,16 @@ def _p8k_extract_one_row(
         elif cutlass.const_expr(k_i == 2):
             return b3_shf_r(a1, a2, 24), a2 >> Uint32(13)
         else:
-            w_lo = (a2 >> Uint32(20)) | (a3 << Uint32(12))
-            w_s3 = ((a3 >> Uint32(9)) & Uint32(0x7F)) | (
-                (a0 & Uint32(0x7F)) << Uint32(7)
-            )
+            if cutlass.const_expr(bool(hyb_d32)):
+                w_lo = (a2 >> Uint32(20)) | (a3 << Uint32(12)) | (a0_w << Uint32(28))
+                w_s3 = ((a3 >> Uint32(9)) & Uint32(0x7F)) | (
+                    (a0_w & Uint32(0x1FF)) << Uint32(7)
+                )
+            else:
+                w_lo = (a2 >> Uint32(20)) | (a3 << Uint32(12))
+                w_s3 = ((a3 >> Uint32(9)) & Uint32(0x7F)) | (
+                    (a0 & Uint32(0x7F)) << Uint32(7)
+                )
             return w_lo, w_s3
     else:
         if cutlass.const_expr(k_i == 0):
@@ -746,82 +965,90 @@ def _p8k_extract_one_row(
         elif cutlass.const_expr(k_i == 2):
             return a2, b3_shf_r(a2, a3, 24)
         else:
-            return a3, b3_shf_r(a3, a0, 24)
+            return a3, b3_shf_r(a3, a0_w, 24)
 
 
 @cute.jit
 def bvt33_extract_ks_pair8k_const(
-    raw, ks: cutlass.Constexpr[int], rate: cutlass.Constexpr[int]
+    raw,
+    ks: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     """Extract ((w0_lo, w0_s3), (w1_lo, w1_s3)) for both n8 halves."""
     r_i = int(rate)
+    hd = str(sign_xor_mode) in ("hyb_octant", "hyb_octant_dual2")
     if cutlass.const_expr(r_i == RATE_150):
         a0, b0, m16 = raw
         a1 = m16 & Uint32(0xFFFF)
         b1 = m16 >> Uint32(16)
         z = Uint32(0)
-        return _p8k_extract_one_row(a0, a1, z, z, ks, rate), _p8k_extract_one_row(
-            b0, b1, z, z, ks, rate
+        return _p8k_extract_one_row(a0, a1, z, z, ks, rate, hd), _p8k_extract_one_row(
+            b0, b1, z, z, ks, rate, hd
         )
     elif cutlass.const_expr(r_i == RATE_200):
         a0, a1, b0, b1 = raw
         z = Uint32(0)
-        return _p8k_extract_one_row(a0, a1, z, z, ks, rate), _p8k_extract_one_row(
-            b0, b1, z, z, ks, rate
+        return _p8k_extract_one_row(a0, a1, z, z, ks, rate, hd), _p8k_extract_one_row(
+            b0, b1, z, z, ks, rate, hd
         )
     elif cutlass.const_expr(r_i == RATE_250):
         a0, a1, b0, b1, e16 = raw
         a2 = e16 & Uint32(0xFFFF)
         b2 = e16 >> Uint32(16)
         z = Uint32(0)
-        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate), _p8k_extract_one_row(
-            b0, b1, b2, z, ks, rate
+        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate, hd), _p8k_extract_one_row(
+            b0, b1, b2, z, ks, rate, hd
         )
     elif cutlass.const_expr(r_i == RATE_300):
         a0, a1, b0, b1, a2, b2 = raw
         z = Uint32(0)
-        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate), _p8k_extract_one_row(
-            b0, b1, b2, z, ks, rate
+        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate, hd), _p8k_extract_one_row(
+            b0, b1, b2, z, ks, rate, hd
         )
     elif cutlass.const_expr(r_i == RATE_350):
         a0, a1, b0, b1, a2, b2, h16 = raw
         a3 = h16 & Uint32(0xFFFF)
         b3 = h16 >> Uint32(16)
-        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate), _p8k_extract_one_row(
-            b0, b1, b2, b3, ks, rate
+        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate, hd), _p8k_extract_one_row(
+            b0, b1, b2, b3, ks, rate, hd
         )
     else:
         a0, a1, b0, b1, a2, a3, b2, b3 = raw
-        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate), _p8k_extract_one_row(
-            b0, b1, b2, b3, ks, rate
+        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate, hd), _p8k_extract_one_row(
+            b0, b1, b2, b3, ks, rate, hd
         )
 
 
 @cute.jit
 def bvt33_extract_ks_half_pair8k_const(
-    raw, ks: cutlass.Constexpr[int], rate: cutlass.Constexpr[int]
+    raw,
+    ks: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     """Extract (w_lo, w_s3) for a single n8 half."""
     r_i = int(rate)
+    hd = str(sign_xor_mode) in ("hyb_octant", "hyb_octant_dual2")
     z = Uint32(0)
     if cutlass.const_expr(r_i == RATE_150):
         a0, a1 = raw
-        return _p8k_extract_one_row(a0, a1, z, z, ks, rate)
+        return _p8k_extract_one_row(a0, a1, z, z, ks, rate, hd)
     elif cutlass.const_expr(r_i == RATE_200):
         a0, a1 = raw
-        return _p8k_extract_one_row(a0, a1, z, z, ks, rate)
+        return _p8k_extract_one_row(a0, a1, z, z, ks, rate, hd)
     elif cutlass.const_expr(r_i == RATE_250):
         a0, a1, a2 = raw
-        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate)
+        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate, hd)
     elif cutlass.const_expr(r_i == RATE_300):
         a0, a1, a2 = raw
-        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate)
+        return _p8k_extract_one_row(a0, a1, a2, z, ks, rate, hd)
     elif cutlass.const_expr(r_i == RATE_350):
         a0, a1, a2, a3 = raw
-        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate)
+        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate, hd)
     else:
         a0, a1, a2, a3 = raw
-        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate)
+        return _p8k_extract_one_row(a0, a1, a2, a3, ks, rate, hd)
 
 
 @cute.jit
@@ -842,7 +1069,6 @@ def _p8k_xor_sign_generic(
     else:
         s0 = (w << Uint32(7 - b0)) & Uint32(0x80)
     if cutlass.const_expr(int(n_sign_bits) == 1):
-        # 1-bit pair_msb sign flips BOTH elements in the E4M3x2 pair (0x8080), matching b33_xor_sign13.
         return p ^ (s0 | (s0 << Uint32(8)))
     out = p ^ s0
     b1 = b0 + 1
@@ -862,13 +1088,23 @@ def _p8k_unpack_4pairs(
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
-    """Unpack 4 x e4m3x2 u16 pairs from (w_lo, w_s3) via variable SMEM LUT + optional LOP3 sign XOR.
-
-    Indexes the low ``min(l_bits, log2(lut_entries))`` bits of each trellis state word into
-    ``s_pair``; when ``sign_xor_mode == "pair_msb"`` and ``l_bits > log2(lut_entries)``,
-    folds up to 2 sign bits immediately above ``log2(lut_entries)`` into E4M3x2 sign bits.
-    """
+    """Unpack 4 x e4m3x2 u16 pairs via PAIR8K or HYB-E4M3 D4-folded octant LUT."""
     k_step = P8K_RATE_KSTEP[int(rate)]
+    if cutlass.const_expr(str(sign_xor_mode) in ("hyb_octant", "hyb_octant_dual2")):
+        hyb_l = HYB_RATE_LBITS[int(rate)]
+        win_mask = (1 << hyb_l) - 1
+        eff_entries = (
+            (int(lut_entries) // 2)
+            if str(sign_xor_mode) == "hyb_octant_dual2"
+            else int(lut_entries)
+        )
+        lb = eff_entries.bit_length() - 1
+        sr = 29 - lb
+        p0 = b33_hyb_octant_decode_u16(w_lo, s_pair, win_mask, sr, lb)
+        p1 = b33_hyb_octant_decode_u16(w_lo >> Uint32(k_step), s_pair, win_mask, sr, lb)
+        p2 = b33_hyb_octant_decode_u16(w_lo >> Uint32(k_step * 2), s_pair, win_mask, sr, lb)
+        p3 = b33_hyb_octant_decode_u16(w_s3, s_pair, win_mask, sr, lb)
+        return p0, p1, p2, p3
     l_bits = P8K_RATE_LBITS[int(rate)]
     lut_bits = int(lut_entries).bit_length() - 1
     eff_bits = l_bits if l_bits < lut_bits else lut_bits
@@ -899,6 +1135,23 @@ def bvt33_unpack_qmma_pair8k(
     sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
 ):
     """Unpack 8 e4m3 weights -> (b0, b1) u32 pair for mxfp8_mma_m16n8k32.e4m3.e4m3."""
+    if cutlass.const_expr(str(sign_xor_mode) in ("hyb_octant", "hyb_octant_dual2")):
+        k_step = P8K_RATE_KSTEP[int(rate)]
+        hyb_l = HYB_RATE_LBITS[int(rate)]
+        win_mask = (1 << hyb_l) - 1
+        eff_entries = (
+            (int(lut_entries) // 2)
+            if str(sign_xor_mode) == "hyb_octant_dual2"
+            else int(lut_entries)
+        )
+        lb = eff_entries.bit_length() - 1
+        srb = 28 - lb
+        bm = (eff_entries - 1) << 1
+        w_lo = w_pair[0]
+        w_s3 = w_pair[1]
+        b0 = b33_hyb_unpack_2pairs_qmma(w_lo, w_lo >> Uint32(k_step), s_pair, win_mask, srb, bm)
+        b1 = b33_hyb_unpack_2pairs_qmma(w_lo >> Uint32(k_step * 2), w_s3, s_pair, win_mask, srb, bm)
+        return b0, b1
     p0, p1, p2, p3 = _p8k_unpack_4pairs(
         w_pair[0], w_pair[1], s_pair, rate, lut_entries, sign_xor_mode
     )
@@ -1101,6 +1354,12 @@ __all__ = [
     "b33_ld_nc_v4_u32",
     "b33_ld_shared_u16",
     "b33_mma_4x_e4m3_sfb127",
+    "b33_mma_4x_e4m3_sfb125",
+    "b33_shfl_xor_u32",
+    "b33_hyb_octant_decode_u16",
+    "HYB_RATE_LBITS",
+    "RATE_450_DUAL2",
+    "RATE_500_DUAL2",
     "b33_red_add_f32",
     "b33_st_shared_v2_u32",
     "b33_st_shared_v4_u32",

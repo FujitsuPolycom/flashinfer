@@ -21,7 +21,7 @@ CODEC_CONTRACT_PAIR_E4M3_V1 = "bvt_pair_e4m3_v1"
 MIN_LUT_ENTRIES = 16
 MAX_LUT_ENTRIES = 16384
 MAX_LUT_BYTES = MAX_LUT_ENTRIES * 2  # 32 KiB
-SIGN_XOR_MODES: frozenset[str] = frozenset({"pair_msb", "none"})
+SIGN_XOR_MODES: frozenset[str] = frozenset({"pair_msb", "none", "hyb_octant", "hyb_octant_dual2"})
 SUPPORTED_ACTIVATIONS: frozenset[str] = frozenset({"silu", GATED_RELU2, "clamped_relu2"})
 
 PAIR8K_RATE_ID_NAMES: dict[int, str] = {
@@ -37,9 +37,11 @@ PAIR8K_RATE_ID_NAMES: dict[int, str] = {
     9: "r550_dual2",
     10: "r600_dual2",
     11: "r175",
+    12: "r450_dual2",
 }
 PAIR8K_SUPPORTED_RATE_IDS: frozenset[int] = frozenset({0, 1, 3, 5, 6, 7})
-PAIR8K_RESERVED_RATE_IDS: frozenset[int] = frozenset({2, 4, 8, 9, 10, 11})
+PAIR8K_DUAL2_RATE_IDS: frozenset[int] = frozenset({8, 12})
+PAIR8K_RESERVED_RATE_IDS: frozenset[int] = frozenset({2, 4, 9, 10, 11})
 
 
 @functools.lru_cache(maxsize=1)
@@ -177,7 +179,10 @@ def codebook_lut_sha256(
 
 
 def validate_pair8k_expert_rates(
-    rates: torch.Tensor | np.ndarray, *, label: str = "expert_rates"
+    rates: torch.Tensor | np.ndarray,
+    *,
+    label: str = "expert_rates",
+    allow_dual2: bool = False,
 ) -> tuple[int, ...]:
     """Fail closed if any expert declares a reserved/unimplemented/unknown rate_id.
 
@@ -189,7 +194,8 @@ def validate_pair8k_expert_rates(
         else np.asarray(rates)
     )
     unique_ids = tuple(sorted(int(r) for r in np.unique(arr)))
-    bad = [r for r in unique_ids if r not in PAIR8K_SUPPORTED_RATE_IDS]
+    allowed = PAIR8K_SUPPORTED_RATE_IDS | PAIR8K_DUAL2_RATE_IDS if allow_dual2 else PAIR8K_SUPPORTED_RATE_IDS
+    bad = [r for r in unique_ids if r not in allowed]
     if bad:
         detail = ", ".join(
             f"{r} ({PAIR8K_RATE_ID_NAMES[r]}, reserved/unimplemented)"
@@ -202,3 +208,35 @@ def validate_pair8k_expert_rates(
             f"supported single-plane IDs are {sorted(PAIR8K_SUPPORTED_RATE_IDS)}"
         )
     return unique_ids
+
+
+@functools.lru_cache(maxsize=4)
+def build_canonical_hyb_e4m3_octant_u16(
+    n_entries: int = 2048, target_rms: float = 2.2
+) -> np.ndarray:
+    """Return bit-exact deterministic HYB-E4M3 fundamental-octant (0 <= w0 <= w1) R2 E4M3x2 LUT."""
+    vals, codes = [], []
+    for code in range(127):
+        exp = (code >> 3) & 0xF
+        man = code & 0x7
+        v = (man / 8.0) * (2.0**-6) if exp == 0 else (1.0 + man / 8.0) * (2.0 ** (exp - 7))
+        vals.append(v)
+        codes.append(code)
+    e4m3_vals = np.array(vals, dtype=np.float64)
+    e4m3_codes = np.array(codes, dtype=np.uint8)
+
+    g = 1.32471795724474602596
+    idx = np.arange(1, int(n_entries) + 1, dtype=np.float64)
+    eps = 0.5 / (float(n_entries) + 1.0)
+    u1 = np.clip((0.5 + idx / g) % 1.0, eps, 1.0 - eps)
+    u2 = np.clip((0.5 + idx / (g * g)) % 1.0, eps, 1.0 - eps)
+    x = (math.sqrt(2.0) * torch.erfinv(torch.tensor(u1, dtype=torch.float64))).numpy()
+    y = (math.sqrt(2.0) * torch.erfinv(torch.tensor(u2, dtype=torch.float64))).numpy()
+    pts = np.stack([np.minimum(x, y), np.maximum(x, y)], axis=1)
+    pts = pts / np.sqrt(np.mean(pts**2)) * float(target_rms)
+    flat = np.abs(pts.reshape(-1))
+    s_idx = np.argmin(np.abs(e4m3_vals[None, :] - flat[:, None]), axis=1)
+    c_u8 = e4m3_codes[s_idx].reshape(int(n_entries), 2).astype(np.uint8)
+    u16 = (c_u8[:, 0].astype(np.uint16) | (c_u8[:, 1].astype(np.uint16) << np.uint16(8))).astype(np.uint16)
+    u16.setflags(write=False)
+    return u16

@@ -332,28 +332,25 @@ def _csr_cache_fingerprint(
 ) -> tuple[object, ...] | None:
     # Only cache CUDA tensors: CPU storage never launches the CUDA kernel and
     # can be mutated externally through NumPy views without changing _version.
-    if (
-        packed_dense.device.type != "cuda"
-        or is_fake(packed_dense)
-        or packed_dense.is_inference()
-        or csr_row_ptr.is_inference()
-        or csr_col_val.is_inference()
-    ):
+    if packed_dense.device.type != "cuda" or is_fake(packed_dense):
         return None
+    v_pd = -1 if packed_dense.is_inference() else int(packed_dense._version)
+    v_rp = -1 if csr_row_ptr.is_inference() else int(csr_row_ptr._version)
+    v_cv = -1 if csr_col_val.is_inference() else int(csr_col_val._version)
     return (
         packed_dense.device,
         int(packed_dense.untyped_storage().data_ptr()),
         int(packed_dense.data_ptr()),
         tuple(packed_dense.shape),
-        int(packed_dense._version),
+        v_pd,
         int(csr_row_ptr.untyped_storage().data_ptr()),
         int(csr_row_ptr.data_ptr()),
         tuple(csr_row_ptr.shape),
-        int(csr_row_ptr._version),
+        v_rp,
         int(csr_col_val.untyped_storage().data_ptr()),
         int(csr_col_val.data_ptr()),
         tuple(csr_col_val.shape),
-        int(csr_col_val._version),
+        v_cv,
         int(n),
         int(k),
     )

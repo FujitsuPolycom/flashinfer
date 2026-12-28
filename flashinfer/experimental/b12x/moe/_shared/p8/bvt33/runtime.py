@@ -71,7 +71,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 13
+BVT33_COMPILE_VERSION = 17
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -762,14 +762,6 @@ class Bvt33Pair8kNativeTPMoE:
             tensors["w2_row_scales"].to(device=dev, dtype=torch.float16).contiguous()
         )
 
-        w1_rates = validate_pair8k_expert_rates(
-            self.w1_expert_rates, label="w1_expert_rates"
-        )
-        w2_rates = validate_pair8k_expert_rates(
-            self.w2_expert_rates, label="w2_expert_rates"
-        )
-        active_rates = tuple(sorted(set(w1_rates) | set(w2_rates)))
-
         lut_meta: dict[str, object] = {}
         if "lut" in metadata:
             raw_lut_meta = metadata["lut"]
@@ -811,6 +803,15 @@ class Bvt33Pair8kNativeTPMoE:
                 f"Unsupported sign_xor_mode={resolved_xor!r}; expected one of {sorted(SIGN_XOR_MODES)}"
             )
         self.sign_xor_mode = resolved_xor
+
+        allow_dual2 = resolved_xor == "hyb_octant_dual2"
+        w1_rates = validate_pair8k_expert_rates(
+            self.w1_expert_rates, label="w1_expert_rates", allow_dual2=allow_dual2
+        )
+        w2_rates = validate_pair8k_expert_rates(
+            self.w2_expert_rates, label="w2_expert_rates", allow_dual2=allow_dual2
+        )
+        active_rates = tuple(sorted(set(w1_rates) | set(w2_rates)))
 
         lut_tensor_name = str(lut_meta.get("tensor_name", "")).strip()
         lut_raw = None
