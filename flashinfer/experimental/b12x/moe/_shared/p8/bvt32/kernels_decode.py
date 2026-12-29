@@ -209,6 +209,7 @@ class Bvt32RouteGroupKernel:
         topk: int = 6,
         hidden: int = 5120,
         tile_m_shift: int = 4,
+        tile_m: int = 0,
         zero_invalid_routes: bool = True,
         route_is_fp16: bool = True,
         use_pdl: bool = True,
@@ -216,7 +217,15 @@ class Bvt32RouteGroupKernel:
         self.experts = int(experts)
         self.topk = int(topk)
         self.hidden = int(hidden)
-        self.tile_m_shift = int(tile_m_shift)
+        if int(tile_m) < 0:
+            raise ValueError(
+                f"Bvt32RouteGroupKernel requires tile_m >= 0, got {tile_m}"
+            )
+        self.tile_m = int(tile_m) if int(tile_m) > 0 else (1 << int(tile_m_shift))
+        self.tile_m_is_pow2 = (self.tile_m & (self.tile_m - 1)) == 0
+        self.tile_m_shift = (
+            self.tile_m.bit_length() - 1 if self.tile_m_is_pow2 else int(tile_m_shift)
+        )
         self.zero_invalid_routes = bool(zero_invalid_routes)
         self.route_is_fp16 = bool(route_is_fp16)
         self.use_pdl = bool(use_pdl)
@@ -282,7 +291,7 @@ class Bvt32RouteGroupKernel:
         lane = tid & Int32(31)
         R = m_tokens * Int32(self.topk)
         E = Int32(self.experts)
-        tile_m = Int32(1 << self.tile_m_shift)
+        tile_m = Int32(self.tile_m)
 
         for i in cutlass.range_constexpr(8):
             idx = tid + Int32(i * 256)
@@ -341,7 +350,11 @@ class Bvt32RouteGroupKernel:
             e = Int32(p * 256) + tid
             c = b3_ld_shared_i32(s_cnt + Uint32(e << Int32(2))) if e < E else Int32(0)
             t = (
-                ((c + tile_m - Int32(1)) >> Int32(self.tile_m_shift))
+                (
+                    ((c + tile_m - Int32(1)) >> Int32(self.tile_m_shift))
+                    if cutlass.const_expr(self.tile_m_is_pow2)
+                    else ((c + tile_m - Int32(1)) // tile_m)
+                )
                 if c > Int32(0)
                 else Int32(0)
             )
@@ -441,10 +454,18 @@ class Bvt32RouteGroupKernel:
                 )
                 b3_st_shared_i32(s_off + Uint32(e << Int32(2)), ob)
                 if c > Int32(0):
-                    nt = (c + tile_m - Int32(1)) >> Int32(self.tile_m_shift)
+                    nt = (
+                        ((c + tile_m - Int32(1)) >> Int32(self.tile_m_shift))
+                        if cutlass.const_expr(self.tile_m_is_pow2)
+                        else ((c + tile_m - Int32(1)) // tile_m)
+                    )
                     ti = Int32(0)
                     while ti < nt:
-                        m_off = ti << Int32(self.tile_m_shift)
+                        m_off = (
+                            (ti << Int32(self.tile_m_shift))
+                            if cutlass.const_expr(self.tile_m_is_pow2)
+                            else (ti * tile_m)
+                        )
                         rem = c - m_off
                         cnt_t = rem if rem < tile_m else tile_m
                         g_off = Int64(tb + ti) * Int64(4)

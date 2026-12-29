@@ -234,6 +234,51 @@ def b33_st_shared_v4_u32(
 
 
 @dsl_user_op
+def b33_st_na_evict_v2_u32(
+    addr: Int64, v0: Uint32, v1: Uint32, policy: Uint64, *, loc=None, ip=None
+) -> None:
+    """64-bit streaming global store with L1::no_allocate + L2::evict_first cache hint (PTX 9.5 §9.7.10.11)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint64(policy).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.L1::no_allocate.L2::cache_hint.v2.b32 [$0], {$1, $2}, $3;",
+        "l,r,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def b33_st_na_evict_u32(
+    addr: Int64, val: Uint32, policy: Uint64, *, loc=None, ip=None
+) -> None:
+    """32-bit streaming global store with L1::no_allocate + L2::evict_first cache hint (PTX 9.5 §9.7.10.11)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(val).ir_value(loc=loc, ip=ip),
+            Uint64(policy).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.L1::no_allocate.L2::cache_hint.b32 [$0], $1, $2;",
+        "l,r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def b33_red_add_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
