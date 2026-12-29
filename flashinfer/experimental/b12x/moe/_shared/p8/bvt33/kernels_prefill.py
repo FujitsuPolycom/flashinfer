@@ -225,7 +225,7 @@ def _p8k_fc1_prod_loop_rate(
             k32_b = k32_a + Int32(1)
             sbg = w1_base_e + (Int64(n32_g if valid_n else Int32(0)) * Int64(n_k64) + Int64(k64)) * sb64_bytes
             slg_a, slg_b = bvt33_load_n32k64_const(sbg, lane, rate, l2_policy, use_noalloc)
-            if cutlass.const_expr(gated):
+            if cutlass.const_expr(gated and sign_xor_mode != "pair_msb_swap"):
                 sbu = w1_base_e + (Int64(n32_u if valid_n else Int32(0)) * Int64(n_k64) + Int64(k64)) * sb64_bytes
                 slu_a, slu_b = bvt33_load_n32k64_const(sbu, lane, rate, l2_policy, use_noalloc)
             # --- ks = 0 (k32_a, b_stg = 0) ---
@@ -241,14 +241,25 @@ def _p8k_fc1_prod_loop_rate(
                 for ni in cutlass.range_constexpr(4):
                     p0, p1 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                     b33_st_shared_v2_u32(s_bg + b_off0 + Uint32(ni * 256), p0, p1)
-                if cutlass.const_expr(gated):
+                if cutlass.const_expr(gated and sign_xor_mode != "pair_msb_swap"):
                     for ni in cutlass.range_constexpr(4):
                         p0, p1 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                         b33_st_shared_v2_u32(s_bu + b_off0 + Uint32(ni * 256), p0, p1)
             else:
                 for ni in cutlass.range_constexpr(4):
                     b33_st_shared_v2_u32(s_bg + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
-                    if cutlass.const_expr(gated):
+                    if cutlass.const_expr(gated and sign_xor_mode != "pair_msb_swap"):
+                        b33_st_shared_v2_u32(s_bu + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
+            if cutlass.const_expr(gated and sign_xor_mode == "pair_msb_swap"):
+                # Stagger up-slice load after gate_a unpack to eliminate ws_fc1 Vernier spills.
+                sbu = w1_base_e + (Int64(n32_u if valid_n else Int32(0)) * Int64(n_k64) + Int64(k64)) * sb64_bytes
+                slu_a, slu_b = bvt33_load_n32k64_const(sbu, lane, rate, l2_policy, use_noalloc)
+                if valid_n:
+                    for ni in cutlass.range_constexpr(4):
+                        p0, p1 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b33_st_shared_v2_u32(s_bu + b_off0 + Uint32(ni * 256), p0, p1)
+                else:
+                    for ni in cutlass.range_constexpr(4):
                         b33_st_shared_v2_u32(s_bu + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
             if k32_a + Int32(1) < n_k32:
                 b3_cp_async_wait(1)

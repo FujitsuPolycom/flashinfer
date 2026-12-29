@@ -79,7 +79,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 32
+BVT33_COMPILE_VERSION = 33
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -197,13 +197,18 @@ def _compile_bvt33_bundle(
             m16_w2_max_regs,
         )
 
-        def _c(name: str, kern, n_ptrs: int, n_i32: int = 0):
+        def _c(name: str, kern, n_ptrs: int, n_i32: int = 0, ptxas_extra: str = ""):
             max_regs = getattr(kern, "max_rregcount", None)
-            opt = (
-                f"--opt-level 3 --ptxas-options=--maxrregcount={int(max_regs)}"
-                if max_regs is not None
-                else "--opt-level 3"
-            )
+            p_opts = []
+            if max_regs is not None:
+                p_opts.append(f"--maxrregcount={int(max_regs)}")
+            if ptxas_extra:
+                p_opts.append(ptxas_extra)
+            if p_opts:
+                joined = " ".join(p_opts)
+                opt = f"--opt-level 3 --ptxas-options='{joined}'" if " " in joined else f"--opt-level 3 --ptxas-options={joined}"
+            else:
+                opt = "--opt-level 3"
             args = (
                 _fake_ptrs(n_ptrs) + tuple(Int32(0) for _ in range(n_i32)) + (stream,)
             )
@@ -376,6 +381,7 @@ def _compile_bvt33_bundle(
             ),
             14,
             1,
+            ptxas_extra=("-O2" if (str(tile_layout) == "hyb_n32k64" and (str(sign_xor_mode) == "pair_msb_swap" or (int(intermediate) & (int(intermediate) - 1)) != 0)) else ""),
         )
         m16_w1_4w = _c(
             "m16_w1_4w",
@@ -397,6 +403,7 @@ def _compile_bvt33_bundle(
             ),
             14,
             1,
+            ptxas_extra=("-O2" if (str(tile_layout) == "hyb_n32k64" and str(sign_xor_mode) == "pair_msb_swap") else ""),
         )
         m16_w2 = _c(
             "m16_w2",
@@ -410,11 +417,12 @@ def _compile_bvt33_bundle(
                 tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
-                max_rregcount=int(m16_w2_max_regs),
+                max_rregcount=(max(int(m16_w2_max_regs), 128) if str(tile_layout) == "hyb_n32k64" else int(m16_w2_max_regs)),
                 rate_s_bits_packed=rate_s_bits_packed,
             ),
             13,
             1,
+            ptxas_extra=("-O2" if (str(tile_layout) == "hyb_n32k64" and str(sign_xor_mode) != "pair_msb_swap") else ""),
         )
         reduce_topk = _c(
             "reduce_topk",
@@ -496,6 +504,7 @@ def _compile_bvt33_bundle(
                 ),
                 14,
                 1,
+                ptxas_extra=(("--register-usage-level=2" if int(lut_entries) >= 4096 else "-O2") if (str(tile_layout) == "hyb_n32k64" and str(sign_xor_mode) == "pair_msb_swap") else ""),
             )
             ws_fc2 = _c(
                 "ws_fc2",
