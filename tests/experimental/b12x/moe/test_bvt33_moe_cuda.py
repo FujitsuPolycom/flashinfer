@@ -54,11 +54,14 @@ def _make_synthetic_bvt33_runtime(
     regime1_max_m: int = 1024,
     deterministic_prefill: bool = False,
     dec_w1_pre_expand_x: bool = False,
+    gated: bool = True,
+    route_out_fp16: bool | None = None,
 ) -> tuple[Bvt33Pair8kNativeTPMoE, dict[str, str]]:
     """Build a compact mixed-rate BVT v3.3 PAIR8K runtime covering all 5 rates."""
     torch.manual_seed(4321)
     n_k128_w1 = hidden // 128
-    n_n16_w1 = (2 * inter) // 16
+    w1_rows = 2 * inter if gated else inter
+    n_n16_w1 = w1_rows // 16
     n_k128_w2 = inter // 128
     n_n16_w2 = hidden // 16
 
@@ -85,7 +88,7 @@ def _make_synthetic_bvt33_runtime(
         "w1_codes": torch.cat(w1_chunks),
         "w1_expert_offsets": torch.tensor(w1_offs, dtype=torch.int64),
         "w1_expert_rates": torch.tensor(rates, dtype=torch.uint8),
-        "w1_row_scales": torch.ones((experts, 2 * inter), dtype=torch.float16) * 0.05,
+        "w1_row_scales": torch.ones((experts, w1_rows), dtype=torch.float16) * 0.05,
         "w2_codes": torch.cat(w2_chunks),
         "w2_expert_offsets": torch.tensor(w2_offs, dtype=torch.int64),
         "w2_expert_rates": torch.tensor(rates, dtype=torch.uint8),
@@ -97,6 +100,7 @@ def _make_synthetic_bvt33_runtime(
         "schema": "bvt33-pair8k-e4m3-tp2.v1",
         "codec_contract": CODEC_CONTRACT_PAIR_E4M3_V1,
         "activation": activation,
+        "gated": "1" if gated else "0",
         "sign_xor_mode": sign_xor_mode,
         "apply_h128_in": "1",
         "apply_h128_mid": "1",
@@ -117,12 +121,14 @@ def _make_synthetic_bvt33_runtime(
         topk=topk,
         hidden=hidden,
         intermediate=inter,
+        gated=gated,
         activation=activation,
         swiglu_limit=swiglu_limit,
         sign_xor_mode=sign_xor_mode,
         use_pdl=use_pdl,
         dec_w1_pre_expand_x=dec_w1_pre_expand_x,
         regime1_max_m=regime1_max_m,
+        route_out_fp16=route_out_fp16,
         deterministic_prefill=deterministic_prefill,
     )
     return rt, meta
@@ -1518,3 +1524,153 @@ def test_bvt33_golden_python_reference_cuda():
                 out.cpu().float().flatten(), ref.flatten(), dim=0
             ).item()
             assert cos > 0.995, f"{name} reg={reg} golden mismatch: cos={cos:.6f}"
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+def test_bvt33_ungated_m96_m192_edge_tiles_and_40sm_cuda():
+    """Verify ungated M96 (avg_m<=96) & M192 (avg_m>96) edge tiles, ws_fp16/ws_f32, and 40-SM portability."""
+    from b12x._lib.utils.device import limit_active_sm_count
+
+    dev = torch.device("cuda:0")
+    experts, hidden, inter, topk = 16, 512, 256, 4
+
+    rt_fp16, _ = _make_synthetic_bvt33_runtime(
+        experts=experts,
+        hidden=hidden,
+        inter=inter,
+        topk=topk,
+        device=dev,
+        gated=False,
+        activation="clamped_relu2",
+        swiglu_limit=16.0,
+        rates_list=[0, 1, 3, 5, 6, 7, 3, 5, 0, 1, 3, 5, 6, 7, 3, 5],
+        use_pdl=True,
+        regime1_max_m=512,
+        route_out_fp16=True,
+    )
+    rt_f32, _ = _make_synthetic_bvt33_runtime(
+        experts=experts,
+        hidden=hidden,
+        inter=inter,
+        topk=topk,
+        device=dev,
+        gated=False,
+        activation="clamped_relu2",
+        swiglu_limit=16.0,
+        rates_list=[0, 1, 3, 5, 6, 7, 3, 5, 0, 1, 3, 5, 6, 7, 3, 5],
+        use_pdl=True,
+        regime1_max_m=512,
+        route_out_fp16=False,
+    )
+
+    # M=320 (avg_m=80 -> M96) and M=512 (avg_m=128 -> M192), hitting all edge tile boundaries.
+    cases = [
+        (320, [1, 15, 16, 48, 49, 64, 65, 95, 96, 97, 128, 192, 200]),
+        (512, [1, 15, 16, 48, 49, 64, 65, 96, 97, 128, 129, 191, 192, 193, 256]),
+    ]
+    for m_tok, target_counts in cases:
+        r_tot = m_tok * topk
+        flat_ids: list[int] = []
+        for e_idx, cnt in enumerate(target_counts):
+            flat_ids.extend([e_idx] * cnt)
+        assert len(flat_ids) <= r_tot
+        rem_experts = experts - len(target_counts)
+        for i in range(r_tot - len(flat_ids)):
+            flat_ids.append(len(target_counts) + (i % max(1, rem_experts)))
+        g = torch.Generator(device="cpu").manual_seed(4200 + m_tok)
+        perm = torch.randperm(r_tot, generator=g).tolist()
+        ids = torch.tensor(
+            [flat_ids[p] for p in perm], dtype=torch.int32, device=dev
+        ).view(m_tok, topk)
+        x = (
+            torch.randn((m_tok, hidden), dtype=torch.bfloat16, generator=g).to(dev)
+            * 0.5
+        )
+        wts = torch.softmax(
+            torch.randn((m_tok, topk), dtype=torch.float32, generator=g), dim=-1
+        ).to(dev)
+        _, req = _bvt33_scratch_layout(
+            experts,
+            hidden,
+            inter,
+            topk,
+            m_tok,
+            regime1_max_m=512,
+            route_out_fp16=True,
+            arm="ws_fp16",
+        )
+        scr = torch.empty((req,), dtype=torch.uint8, device=dev)
+        ref = torch.empty((m_tok, hidden), dtype=torch.bfloat16, device=dev)
+        y_fp16 = torch.empty((m_tok, hidden), dtype=torch.bfloat16, device=dev)
+        y_40sm = torch.empty((m_tok, hidden), dtype=torch.bfloat16, device=dev)
+        y_f32 = torch.empty((m_tok, hidden), dtype=torch.bfloat16, device=dev)
+
+        scr.fill_(0x7F)
+        rt_fp16(x, wts, ids, ref, scratch=scr, force_regime=1)
+        scr.fill_(0x7F)
+        rt_fp16(x, wts, ids, y_fp16, scratch=scr, force_regime=2)
+        scr.fill_(0x7F)
+        with limit_active_sm_count(40, device=dev):
+            rt_fp16(x, wts, ids, y_40sm, scratch=scr, force_regime=2)
+        scr.fill_(0x7F)
+        rt_f32(x, wts, ids, y_f32, scratch=scr, force_regime=2)
+        torch.cuda.synchronize(dev)
+
+        assert torch.equal(ref, y_fp16), f"M={m_tok} ws_fp16 not bit-exact vs m16_4w"
+        assert torch.equal(ref, y_40sm), f"M={m_tok} 40-SM ws_fp16 not bit-exact"
+        cos_f32 = torch.nn.functional.cosine_similarity(
+            ref.float().flatten(), y_f32.float().flatten(), dim=0
+        ).item()
+        assert cos_f32 > 0.99999, f"M={m_tok} ws_f32 cos={cos_f32:.6f}"
+
+    # Minimum k_dim boundary (inter=128 -> n_k128=1, n_k32=4) and all-invalid (-1) routes (num_tiles==0).
+    rt_min, _ = _make_synthetic_bvt33_runtime(
+        experts=experts,
+        hidden=hidden,
+        inter=128,
+        topk=topk,
+        device=dev,
+        gated=False,
+        activation="clamped_relu2",
+        swiglu_limit=16.0,
+        rates_list=[0, 1, 3, 5, 6, 7, 3, 5, 0, 1, 3, 5, 6, 7, 3, 5],
+        use_pdl=True,
+        regime1_max_m=512,
+        route_out_fp16=True,
+    )
+    g_min = torch.Generator(device="cpu").manual_seed(4999)
+    x_min = (
+        torch.randn((320, hidden), dtype=torch.bfloat16, generator=g_min).to(dev) * 0.5
+    )
+    wts_min = torch.softmax(
+        torch.randn((320, topk), dtype=torch.float32, generator=g_min), dim=-1
+    ).to(dev)
+    ids_min = torch.randint(
+        0, experts, (320, topk), dtype=torch.int32, generator=g_min
+    ).to(dev)
+    _, req_min = _bvt33_scratch_layout(
+        experts,
+        hidden,
+        128,
+        topk,
+        320,
+        regime1_max_m=512,
+        route_out_fp16=True,
+        arm="ws_fp16",
+    )
+    scr_min = torch.empty((req_min,), dtype=torch.uint8, device=dev)
+    ref_min = torch.empty((320, hidden), dtype=torch.bfloat16, device=dev)
+    y_min = torch.empty((320, hidden), dtype=torch.bfloat16, device=dev)
+    scr_min.fill_(0x7F)
+    rt_min(x_min, wts_min, ids_min, ref_min, scratch=scr_min, force_regime=1)
+    scr_min.fill_(0x7F)
+    rt_min(x_min, wts_min, ids_min, y_min, scratch=scr_min, force_regime=2)
+    torch.cuda.synchronize(dev)
+    assert torch.equal(ref_min, y_min), "inter=128 (n_k128=1) ws_fp16 not bit-exact"
+
+    ids_invalid = torch.full((320, topk), -1, dtype=torch.int32, device=dev)
+    y_inv = torch.full((320, hidden), 1.0, dtype=torch.bfloat16, device=dev)
+    scr_min.fill_(0x7F)
+    rt_min(x_min, wts_min, ids_invalid, y_inv, scratch=scr_min, force_regime=2)
+    torch.cuda.synchronize(dev)
+    assert torch.all(y_inv == 0), "all-invalid (-1) routes did not produce exact zeros"
