@@ -877,6 +877,33 @@ class Bvt33Pair8kNativeTPMoE:
                 f"tile_layout='hyb_n32k64' requires explicit sign_xor_mode in ('hash_msb_d2', 'pair_msb_swap'); "
                 f"got {resolved_xor!r} (do NOT overload 'pair_msb')"
             )
+        if self.tile_layout == "hyb_n32k64":
+            def _parse_int_seq(key: str):
+                raw = metadata.get(key)
+                if raw is None or (isinstance(raw, str) and not raw.strip()):
+                    return None
+                val = json.loads(raw) if isinstance(raw, str) else raw
+                if not isinstance(val, (list, tuple)):
+                    raise ValueError(f"metadata[{key!r}] must be a list/tuple of ints; got {val!r}")
+                return tuple(int(x) for x in val)
+
+            hdr_rate_ids = _parse_int_seq("rate_ids")
+            if hdr_rate_ids is not None and hdr_rate_ids != (0, 1, 3, 5, 6, 7):
+                raise ValueError(
+                    f"tile_layout='hyb_n32k64' requires rate_ids=(0, 1, 3, 5, 6, 7); got {hdr_rate_ids}"
+                )
+            hdr_k_step = _parse_int_seq("rate_k_step")
+            if hdr_k_step is not None and hdr_k_step != (3, 4, 5, 6, 7, 8):
+                raise ValueError(
+                    f"tile_layout='hyb_n32k64' requires rate_k_step=(3, 4, 5, 6, 7, 8); got {hdr_k_step}"
+                )
+            hdr_s_bits = _parse_int_seq("rate_s_bits")
+            if hdr_s_bits is not None and hdr_s_bits != (11, 11, 11, 10, 9, 8):
+                raise ValueError(
+                    f"tile_layout='hyb_n32k64' currently compiles only the Flagship rate_s_bits "
+                    f"(11, 11, 11, 10, 9, 8) schedule; checkpoint declared rate_s_bits={list(hdr_s_bits)} "
+                    f"(BVT4-007: header-driven Fast schedule [11, 11, 10, 10, 9, 8] support pending in dev/v4)"
+                )
         allow_dual2 = (resolved_xor == "hyb_octant_dual2") or (
             self.tile_layout in ("hyb_4x32", "hyb_n32k64") and resolved_xor == "pair_msb_swap"
         )
