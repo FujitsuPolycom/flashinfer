@@ -63,6 +63,7 @@ from b12x.moe._shared.p8.bvt32.ops import (
 )
 from b12x.moe._shared.p8.bvt33.ops import (
     HYB4X32_RATE_SB32_BYTES,
+    N32K64_DEFAULT_SBITS_PACKED,
     N32K64_RATE_KSTEP,
     N32K64_RATE_SB_BYTES,
     P8K_RATE_KSTEP,
@@ -1028,6 +1029,7 @@ def _n32k64_dec_compact_loop(
     use_noalloc: cutlass.Constexpr[bool],
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "hash_msb_d2",
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
     """Warp-striped (N32, K64) compact MXFP8 decode loop: coalesced LDG.E.128 + 1 early shfl."""
     t4 = lane & Int32(3)
@@ -1059,10 +1061,10 @@ def _n32k64_dec_compact_loop(
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xba0)),
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xba0 + Int32(16))),
             )
-            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode), saa0, acc0)
-            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode), saa0, acc1)
-            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode), saa0, acc2)
-            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode), saa0, acc3)
+            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa0, acc0)
+            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa0, acc1)
+            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa0, acc2)
+            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa0, acc3)
             k32_b0 = k32_a0 + Int32(1)
             xbb0 = (k32_b0 << Int32(5)) + (t4 << Int32(2))
             sab0 = b33_ue8m0_to_f32(b3_ld_shared_u8(s_sf_u8 + Uint32(k32_b0)))
@@ -1070,10 +1072,10 @@ def _n32k64_dec_compact_loop(
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb0)),
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb0 + Int32(16))),
             )
-            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode), sab0, acc0)
-            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode), sab0, acc1)
-            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode), sab0, acc2)
-            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode), sab0, acc3)
+            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab0, acc0)
+            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab0, acc1)
+            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab0, acc2)
+            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab0, acc3)
             # --- Stage 1: k64_n ---
             k32_a1 = k64_n << Int32(1)
             xba1 = (k32_a1 << Int32(5)) + (t4 << Int32(2))
@@ -1082,10 +1084,10 @@ def _n32k64_dec_compact_loop(
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xba1)),
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xba1 + Int32(16))),
             )
-            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode), saa1, acc0)
-            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode), saa1, acc1)
-            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode), saa1, acc2)
-            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode), saa1, acc3)
+            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa1, acc0)
+            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa1, acc1)
+            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa1, acc2)
+            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa1, acc3)
             k32_b1 = k32_a1 + Int32(1)
             if k32_b1 < n_k32:
                 xbb1 = (k32_b1 << Int32(5)) + (t4 << Int32(2))
@@ -1094,10 +1096,10 @@ def _n32k64_dec_compact_loop(
                     b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb1)),
                     b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb1 + Int32(16))),
                 )
-                acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode), sab1, acc0)
-                acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode), sab1, acc1)
-                acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode), sab1, acc2)
-                acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode), sab1, acc3)
+                acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab1, acc0)
+                acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab1, acc1)
+                acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab1, acc2)
+                acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab1, acc3)
             k64 = k64 + k64_step2
     while k64 < n_k64:
         sb_p = base_n32 + Int64(k64) * sb_bytes
@@ -1109,10 +1111,10 @@ def _n32k64_dec_compact_loop(
             b3_ld_shared_u32(s_x_e4m3 + Uint32(xba)),
             b3_ld_shared_u32(s_x_e4m3 + Uint32(xba + Int32(16))),
         )
-        acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode), saa, acc0)
-        acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode), saa, acc1)
-        acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode), saa, acc2)
-        acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode), saa, acc3)
+        acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa, acc0)
+        acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa, acc1)
+        acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa, acc2)
+        acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa, acc3)
         k32_b = k32_a + Int32(1)
         if k32_b < n_k32:
             xbb = (k32_b << Int32(5)) + (t4 << Int32(2))
@@ -1121,17 +1123,17 @@ def _n32k64_dec_compact_loop(
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb)),
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb + Int32(16))),
             )
-            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode), sab, acc0)
-            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode), sab, acc1)
-            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode), sab, acc2)
-            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode), sab, acc3)
+            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab, acc0)
+            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab, acc1)
+            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab, acc2)
+            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab, acc3)
         if cutlass.const_expr(int(rate) in (8, 12)):
             sl_la, sl_lb = bvt33_load_n32k64_const(sb_p + Int64(640), lane, r_lo, l2_policy, use_noalloc)
             saa_lo = saa * Float32(0.25)
-            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 0, r_lo, 0, lut_entries, sign_xor_mode), saa_lo, acc0)
-            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 1, r_lo, 0, lut_entries, sign_xor_mode), saa_lo, acc1)
-            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 2, r_lo, 0, lut_entries, sign_xor_mode), saa_lo, acc2)
-            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 3, r_lo, 0, lut_entries, sign_xor_mode), saa_lo, acc3)
+            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 0, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa_lo, acc0)
+            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 1, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa_lo, acc1)
+            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 2, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa_lo, acc2)
+            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 3, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), saa_lo, acc3)
             if k32_b < n_k32:
                 xbb = (k32_b << Int32(5)) + (t4 << Int32(2))
                 sab_lo = b33_ue8m0_to_f32(b3_ld_shared_u8(s_sf_u8 + Uint32(k32_b))) * Float32(0.25)
@@ -1139,10 +1141,10 @@ def _n32k64_dec_compact_loop(
                     b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb)),
                     b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb + Int32(16))),
                 )
-                acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 0, r_lo, bb_lo, lut_entries, sign_xor_mode), sab_lo, acc0)
-                acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 1, r_lo, bb_lo, lut_entries, sign_xor_mode), sab_lo, acc1)
-                acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 2, r_lo, bb_lo, lut_entries, sign_xor_mode), sab_lo, acc2)
-                acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 3, r_lo, bb_lo, lut_entries, sign_xor_mode), sab_lo, acc3)
+                acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 0, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab_lo, acc0)
+                acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 1, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab_lo, acc1)
+                acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 2, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab_lo, acc2)
+                acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 3, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab_lo, acc3)
         k64 = k64 + k64_step
     return acc0, acc1, acc2, acc3
 
@@ -1162,6 +1164,7 @@ def _n32k64_dec_preexp_loop(
     use_noalloc: cutlass.Constexpr[bool],
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "hash_msb_d2",
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
     """Warp-striped (N32, K64) pre-expanded half2 decode loop (DecW2 / pre_expand_x)."""
     t4 = lane & Int32(3)
@@ -1188,35 +1191,35 @@ def _n32k64_dec_preexp_loop(
             xha0 = (k32_a0 << Int32(4)) + (t4 << Int32(1))
             x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xha0 << Int32(2)))
             x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xha0 + Int32(8)) << Int32(2)))
-            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode)
-            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode)
-            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode)
-            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode)
+            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl0_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
             k32_b0 = k32_a0 + Int32(1)
             xhb0 = (k32_b0 << Int32(4)) + (t4 << Int32(1))
             x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xhb0 << Int32(2)))
             x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xhb0 + Int32(8)) << Int32(2)))
-            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode)
-            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode)
-            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode)
-            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode)
+            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl0_b, s_pair, x0, x1, x2, x3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
             k32_a1 = k64_n << Int32(1)
             xha1 = (k32_a1 << Int32(4)) + (t4 << Int32(1))
             x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xha1 << Int32(2)))
             x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xha1 + Int32(8)) << Int32(2)))
-            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode)
-            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode)
-            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode)
-            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode)
+            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl1_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
             k32_b1 = k32_a1 + Int32(1)
             if k32_b1 < n_k32:
                 xhb1 = (k32_b1 << Int32(4)) + (t4 << Int32(1))
                 x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xhb1 << Int32(2)))
                 x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xhb1 + Int32(8)) << Int32(2)))
-                acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode)
+                acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl1_b, s_pair, x0, x1, x2, x3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
             k64 = k64 + k64_step2
     while k64 < n_k64:
         sb_p = base_n32 + Int64(k64) * sb_bytes
@@ -1225,33 +1228,33 @@ def _n32k64_dec_preexp_loop(
         xha = (k32_a << Int32(4)) + (t4 << Int32(1))
         x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xha << Int32(2)))
         x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xha + Int32(8)) << Int32(2)))
-        acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode)
-        acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode)
-        acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode)
-        acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode)
+        acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+        acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+        acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+        acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl_a, s_pair, x0, x1, x2, x3, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         k32_b = k32_a + Int32(1)
         if k32_b < n_k32:
             xhb = (k32_b << Int32(4)) + (t4 << Int32(1))
             y0, y1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xhb << Int32(2)))
             y2, y3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xhb + Int32(8)) << Int32(2)))
-            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode)
-            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode)
-            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode)
-            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode)
+            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 0, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 1, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 2, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(sl_b, s_pair, y0, y1, y2, y3, 3, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         if cutlass.const_expr(int(rate) in (8, 12)):
             sl_la, sl_lb = bvt33_load_n32k64_const(sb_p + Int64(640), lane, r_lo, l2_policy, use_noalloc)
-            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 0, r_lo, 0, lut_entries, sign_xor_mode), Float32(0.25), acc0)
-            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 1, r_lo, 0, lut_entries, sign_xor_mode), Float32(0.25), acc1)
-            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 2, r_lo, 0, lut_entries, sign_xor_mode), Float32(0.25), acc2)
-            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 3, r_lo, 0, lut_entries, sign_xor_mode), Float32(0.25), acc3)
+            acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 0, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), Float32(0.25), acc0)
+            acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 1, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), Float32(0.25), acc1)
+            acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 2, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), Float32(0.25), acc2)
+            acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_la, s_lut_lo, x0, x1, x2, x3, 3, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), Float32(0.25), acc3)
             if k32_b < n_k32:
                 xhb = (k32_b << Int32(4)) + (t4 << Int32(1))
                 z0, z1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xhb << Int32(2)))
                 z2, z3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xhb + Int32(8)) << Int32(2)))
-                acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 0, r_lo, bb_lo, lut_entries, sign_xor_mode), Float32(0.25), acc0)
-                acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 1, r_lo, bb_lo, lut_entries, sign_xor_mode), Float32(0.25), acc1)
-                acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 2, r_lo, bb_lo, lut_entries, sign_xor_mode), Float32(0.25), acc2)
-                acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 3, r_lo, bb_lo, lut_entries, sign_xor_mode), Float32(0.25), acc3)
+                acc0 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 0, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), Float32(0.25), acc0)
+                acc1 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 1, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), Float32(0.25), acc1)
+                acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 2, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), Float32(0.25), acc2)
+                acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 3, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), Float32(0.25), acc3)
         k64 = k64 + k64_step
     return acc0, acc1, acc2, acc3
 
@@ -1273,44 +1276,45 @@ def _n32k64_dec_dispatch(
     lut_entries: cutlass.Constexpr[int],
     sign_xor_mode: cutlass.Constexpr[str],
     pre_expand_x: cutlass.Constexpr[bool],
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
     a0 = Float32(0.0); a1 = Float32(0.0); a2 = Float32(0.0); a3 = Float32(0.0)
     if cutlass.const_expr(pre_expand_x):
         if rate == Int32(0):
-            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 0, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 0, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif rate == Int32(1):
-            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 1, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 1, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif rate == Int32(3):
-            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 3, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 3, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif rate == Int32(5):
-            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 5, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 5, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif rate == Int32(6):
-            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 6, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 6, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif rate == Int32(7):
-            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 7, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 7, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif cutlass.const_expr(str(sign_xor_mode) == "pair_msb_swap" and int(lut_entries) >= 4096):
             if rate == Int32(8):
-                a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 8, use_noalloc, lut_entries, sign_xor_mode)
+                a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 8, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
             else:
-                a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 12, use_noalloc, lut_entries, sign_xor_mode)
+                a0, a1, a2, a3 = _n32k64_dec_preexp_loop(base_n32, s_x, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 12, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
     else:
         if rate == Int32(0):
-            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 0, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 0, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif rate == Int32(1):
-            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 1, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 1, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif rate == Int32(3):
-            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 3, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 3, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif rate == Int32(5):
-            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 5, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 5, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif rate == Int32(6):
-            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 6, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 6, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif rate == Int32(7):
-            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 7, use_noalloc, lut_entries, sign_xor_mode)
+            a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 7, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
         elif cutlass.const_expr(str(sign_xor_mode) == "pair_msb_swap" and int(lut_entries) >= 4096):
             if rate == Int32(8):
-                a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 8, use_noalloc, lut_entries, sign_xor_mode)
+                a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 8, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
             else:
-                a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 12, use_noalloc, lut_entries, sign_xor_mode)
+                a0, a1, a2, a3 = _n32k64_dec_compact_loop(base_n32, s_x, s_sf_u8, s_pair, k64_start, k64_step, n_k64, n_k32, lane, l2_policy, 12, use_noalloc, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
     return a0, a1, a2, a3
 
 
@@ -1336,6 +1340,7 @@ class Bvt33DecW1N8FusedSiluKernel:
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 64,
+        rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
     ):
         self.experts = int(experts)
         self.topk = int(topk)
@@ -1348,6 +1353,7 @@ class Bvt33DecW1N8FusedSiluKernel:
         self.per_rate_lut = bool(per_rate_lut)
         self.sign_xor_mode = str(sign_xor_mode)
         self.tile_layout = str(tile_layout)
+        self.rate_s_bits_packed = int(rate_s_bits_packed)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -1556,6 +1562,7 @@ class Bvt33DecW1N16FusedSiluKernel:
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 64,
+        rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
     ):
         self.experts = int(experts)
         self.topk = int(topk)
@@ -1568,6 +1575,7 @@ class Bvt33DecW1N16FusedSiluKernel:
         self.per_rate_lut = bool(per_rate_lut)
         self.sign_xor_mode = str(sign_xor_mode)
         self.tile_layout = str(tile_layout)
+        self.rate_s_bits_packed = int(rate_s_bits_packed)
         self.pre_expand_x = bool(pre_expand_x)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
@@ -1792,6 +1800,7 @@ class Bvt33DecW1N16FusedSiluKernel:
                             base_n32, s_x, s_sf_u8, s_pair, k_start, k_step, n_k64, n_k32, lane,
                             rate, l2_policy, self.use_noalloc, self.lut_entries,
                             self.sign_xor_mode, self.pre_expand_x,
+                            rate_s_bits_packed=self.rate_s_bits_packed,
                         )
                     a0 = a0 + b3_shfl_xor_f32(a0, 1); a0 = a0 + b3_shfl_xor_f32(a0, 2)
                     a1 = a1 + b3_shfl_xor_f32(a1, 1); a1 = a1 + b3_shfl_xor_f32(a1, 2)
@@ -1957,6 +1966,7 @@ class Bvt33DecW1N16SplitKKernel:
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 64,
+        rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
     ):
         self.experts = int(experts)
         self.topk = int(topk)
@@ -1967,6 +1977,7 @@ class Bvt33DecW1N16SplitKKernel:
         self.per_rate_lut = bool(per_rate_lut)
         self.sign_xor_mode = str(sign_xor_mode)
         self.tile_layout = str(tile_layout)
+        self.rate_s_bits_packed = int(rate_s_bits_packed)
         self.pre_expand_x = bool(pre_expand_x)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
@@ -2131,6 +2142,7 @@ class Bvt33DecW1N16SplitKKernel:
                             base_n32, s_x, s_sf_u8, s_pair, k_start_z, k_step_z, n_k64, n_k32, lane,
                             rate, l2_policy, self.use_noalloc, self.lut_entries,
                             self.sign_xor_mode, self.pre_expand_x,
+                            rate_s_bits_packed=self.rate_s_bits_packed,
                         )
                     else:
                         a0, a1, a2, a3 = _hyb4x32_dec_n32_dispatch(
@@ -2286,6 +2298,7 @@ class Bvt33DecW2FusedH128Kernel:
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 64,
+        rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
     ):
         self.experts = int(experts)
         self.hidden = int(hidden)
@@ -2297,6 +2310,7 @@ class Bvt33DecW2FusedH128Kernel:
         self.per_rate_lut = bool(per_rate_lut)
         self.sign_xor_mode = str(sign_xor_mode)
         self.tile_layout = str(tile_layout)
+        self.rate_s_bits_packed = int(rate_s_bits_packed)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -2490,6 +2504,7 @@ class Bvt33DecW2FusedH128Kernel:
                             base_n32, s_x_h2, s_x_h2, s_pair, k_start_4, k_step_4, n_k64, n_k32, lane,
                             rate, l2_policy, self.use_noalloc, self.lut_entries,
                             self.sign_xor_mode, True,
+                            rate_s_bits_packed=self.rate_s_bits_packed,
                         )
                     a0 = a0 + b3_shfl_xor_f32(a0, 1); a0 = a0 + b3_shfl_xor_f32(a0, 2)
                     a1 = a1 + b3_shfl_xor_f32(a1, 1); a1 = a1 + b3_shfl_xor_f32(a1, 2)
@@ -2680,6 +2695,7 @@ def _p8k_m16_w1_4w_kloop(
     sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
     gated: cutlass.Constexpr[bool] = True,
     tile_layout: cutlass.Constexpr[str] = "n16k128",
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
     n_k128 = Int32(hidden // 128)
     r_hi = 3 if int(rate) in (8, 12) else int(rate)
@@ -2719,10 +2735,10 @@ def _p8k_m16_w1_4w_kloop(
                     sbg = w1_base_e + (Int64(n32_g) * Int64(n_k64) + Int64(k64)) * sb64
                     slg_a, slg_b = bvt33_load_n32k64_const(sbg, lane, r_hi, l2_policy, use_noalloc)
                     a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, 0, r_hi, 0, lut_entries, sign_xor_mode)
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, 1, r_hi, 0, lut_entries, sign_xor_mode)
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, 2, r_hi, 0, lut_entries, sign_xor_mode)
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, 3, r_hi, 0, lut_entries, sign_xor_mode)
+                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                     out_g = b33_mma_4x_e4m3_sfb127(
                         g_acc[0], g_acc[1], g_acc[2], g_acc[3], g_acc[4], g_acc[5], g_acc[6], g_acc[7],
                         g_acc[8], g_acc[9], g_acc[10], g_acc[11], g_acc[12], g_acc[13], g_acc[14], g_acc[15],
@@ -2732,10 +2748,10 @@ def _p8k_m16_w1_4w_kloop(
                         g_acc[ii] = out_g[ii]
                     if k32_b < n_k32:
                         a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks1 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(slg_b, s_pair, 0, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(slg_b, s_pair, 1, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(slg_b, s_pair, 2, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(slg_b, s_pair, 3, r_hi, bb_hi, lut_entries, sign_xor_mode)
+                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(slg_b, s_pair, 0, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(slg_b, s_pair, 1, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(slg_b, s_pair, 2, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(slg_b, s_pair, 3, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                         out_g = b33_mma_4x_e4m3_sfb127(
                             g_acc[0], g_acc[1], g_acc[2], g_acc[3], g_acc[4], g_acc[5], g_acc[6], g_acc[7],
                             g_acc[8], g_acc[9], g_acc[10], g_acc[11], g_acc[12], g_acc[13], g_acc[14], g_acc[15],
@@ -2747,10 +2763,10 @@ def _p8k_m16_w1_4w_kloop(
                         sbu = w1_base_e + (Int64(n32_u) * Int64(n_k64) + Int64(k64)) * sb64
                         slu_a, slu_b = bvt33_load_n32k64_const(sbu, lane, r_hi, l2_policy, use_noalloc)
                         a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, 0, r_hi, 0, lut_entries, sign_xor_mode)
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, 1, r_hi, 0, lut_entries, sign_xor_mode)
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, 2, r_hi, 0, lut_entries, sign_xor_mode)
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, 3, r_hi, 0, lut_entries, sign_xor_mode)
+                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                         out_u = b33_mma_4x_e4m3_sfb127(
                             u_acc[0], u_acc[1], u_acc[2], u_acc[3], u_acc[4], u_acc[5], u_acc[6], u_acc[7],
                             u_acc[8], u_acc[9], u_acc[10], u_acc[11], u_acc[12], u_acc[13], u_acc[14], u_acc[15],
@@ -2760,10 +2776,10 @@ def _p8k_m16_w1_4w_kloop(
                             u_acc[ii] = out_u[ii]
                         if k32_b < n_k32:
                             a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks1 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(slu_b, s_pair, 0, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(slu_b, s_pair, 1, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(slu_b, s_pair, 2, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(slu_b, s_pair, 3, r_hi, bb_hi, lut_entries, sign_xor_mode)
+                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(slu_b, s_pair, 0, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(slu_b, s_pair, 1, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(slu_b, s_pair, 2, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(slu_b, s_pair, 3, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                             out_u = b33_mma_4x_e4m3_sfb127(
                                 u_acc[0], u_acc[1], u_acc[2], u_acc[3], u_acc[4], u_acc[5], u_acc[6], u_acc[7],
                                 u_acc[8], u_acc[9], u_acc[10], u_acc[11], u_acc[12], u_acc[13], u_acc[14], u_acc[15],
@@ -2774,10 +2790,10 @@ def _p8k_m16_w1_4w_kloop(
                     if cutlass.const_expr(int(rate) in (8, 12)):
                         slg_la, slg_lb = bvt33_load_n32k64_const(sbg + Int64(640), lane, r_lo, l2_policy, use_noalloc)
                         a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(slg_la, s_lut_lo, 0, r_lo, 0, lut_entries, sign_xor_mode)
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(slg_la, s_lut_lo, 1, r_lo, 0, lut_entries, sign_xor_mode)
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(slg_la, s_lut_lo, 2, r_lo, 0, lut_entries, sign_xor_mode)
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(slg_la, s_lut_lo, 3, r_lo, 0, lut_entries, sign_xor_mode)
+                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(slg_la, s_lut_lo, 0, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(slg_la, s_lut_lo, 1, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(slg_la, s_lut_lo, 2, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(slg_la, s_lut_lo, 3, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                         out_g = b33_mma_4x_e4m3_sfb125(
                             g_acc[0], g_acc[1], g_acc[2], g_acc[3], g_acc[4], g_acc[5], g_acc[6], g_acc[7],
                             g_acc[8], g_acc[9], g_acc[10], g_acc[11], g_acc[12], g_acc[13], g_acc[14], g_acc[15],
@@ -2787,10 +2803,10 @@ def _p8k_m16_w1_4w_kloop(
                             g_acc[ii] = out_g[ii]
                         if k32_b < n_k32:
                             a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks1 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(slg_lb, s_lut_lo, 0, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(slg_lb, s_lut_lo, 1, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(slg_lb, s_lut_lo, 2, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(slg_lb, s_lut_lo, 3, r_lo, bb_lo, lut_entries, sign_xor_mode)
+                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(slg_lb, s_lut_lo, 0, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(slg_lb, s_lut_lo, 1, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(slg_lb, s_lut_lo, 2, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(slg_lb, s_lut_lo, 3, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                             out_g = b33_mma_4x_e4m3_sfb125(
                                 g_acc[0], g_acc[1], g_acc[2], g_acc[3], g_acc[4], g_acc[5], g_acc[6], g_acc[7],
                                 g_acc[8], g_acc[9], g_acc[10], g_acc[11], g_acc[12], g_acc[13], g_acc[14], g_acc[15],
@@ -2802,10 +2818,10 @@ def _p8k_m16_w1_4w_kloop(
                             sbu = w1_base_e + (Int64(n32_u) * Int64(n_k64) + Int64(k64)) * sb64
                             slu_la, slu_lb = bvt33_load_n32k64_const(sbu + Int64(640), lane, r_lo, l2_policy, use_noalloc)
                             a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(slu_la, s_lut_lo, 0, r_lo, 0, lut_entries, sign_xor_mode)
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(slu_la, s_lut_lo, 1, r_lo, 0, lut_entries, sign_xor_mode)
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(slu_la, s_lut_lo, 2, r_lo, 0, lut_entries, sign_xor_mode)
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(slu_la, s_lut_lo, 3, r_lo, 0, lut_entries, sign_xor_mode)
+                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(slu_la, s_lut_lo, 0, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(slu_la, s_lut_lo, 1, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(slu_la, s_lut_lo, 2, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(slu_la, s_lut_lo, 3, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                             out_u = b33_mma_4x_e4m3_sfb125(
                                 u_acc[0], u_acc[1], u_acc[2], u_acc[3], u_acc[4], u_acc[5], u_acc[6], u_acc[7],
                                 u_acc[8], u_acc[9], u_acc[10], u_acc[11], u_acc[12], u_acc[13], u_acc[14], u_acc[15],
@@ -2817,10 +2833,10 @@ def _p8k_m16_w1_4w_kloop(
                                 a_addr1 = s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks1 * 2) + ld_c_hi) ^ ld_swz) << Int32(4)))
                                 a0, a1, a2, a3 = b3_ldmatrix_x4(a_addr1)
                                 sfa1 = sfa4 >> Uint32(ks1 * 8)
-                                b00, b01 = bvt33_unpack_n32k64_qmma_ni(slu_lb, s_lut_lo, 0, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                                b10, b11 = bvt33_unpack_n32k64_qmma_ni(slu_lb, s_lut_lo, 1, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                                b20, b21 = bvt33_unpack_n32k64_qmma_ni(slu_lb, s_lut_lo, 2, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                                b30, b31 = bvt33_unpack_n32k64_qmma_ni(slu_lb, s_lut_lo, 3, r_lo, bb_lo, lut_entries, sign_xor_mode)
+                                b00, b01 = bvt33_unpack_n32k64_qmma_ni(slu_lb, s_lut_lo, 0, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                                b10, b11 = bvt33_unpack_n32k64_qmma_ni(slu_lb, s_lut_lo, 1, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                                b20, b21 = bvt33_unpack_n32k64_qmma_ni(slu_lb, s_lut_lo, 2, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                                b30, b31 = bvt33_unpack_n32k64_qmma_ni(slu_lb, s_lut_lo, 3, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                                 out_u = b33_mma_4x_e4m3_sfb125(
                                     u_acc[0], u_acc[1], u_acc[2], u_acc[3], u_acc[4], u_acc[5], u_acc[6], u_acc[7],
                                     u_acc[8], u_acc[9], u_acc[10], u_acc[11], u_acc[12], u_acc[13], u_acc[14], u_acc[15],
@@ -3060,6 +3076,7 @@ class Bvt33M16W1Fused4WarpKernel:
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 128,
+        rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
     ):
         self.hidden = int(hidden)
         self.inter = int(inter)
@@ -3071,6 +3088,7 @@ class Bvt33M16W1Fused4WarpKernel:
         self.per_rate_lut = bool(per_rate_lut)
         self.sign_xor_mode = str(sign_xor_mode)
         self.tile_layout = str(tile_layout)
+        self.rate_s_bits_packed = int(rate_s_bits_packed)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -3254,6 +3272,7 @@ class Bvt33M16W1Fused4WarpKernel:
                         self.sign_xor_mode,
                         self.gated,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(1):
                     _p8k_m16_w1_4w_kloop(
@@ -3282,6 +3301,7 @@ class Bvt33M16W1Fused4WarpKernel:
                         self.sign_xor_mode,
                         self.gated,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(3):
                     _p8k_m16_w1_4w_kloop(
@@ -3310,6 +3330,7 @@ class Bvt33M16W1Fused4WarpKernel:
                         self.sign_xor_mode,
                         self.gated,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(5):
                     _p8k_m16_w1_4w_kloop(
@@ -3338,6 +3359,7 @@ class Bvt33M16W1Fused4WarpKernel:
                         self.sign_xor_mode,
                         self.gated,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(6):
                     _p8k_m16_w1_4w_kloop(
@@ -3366,6 +3388,7 @@ class Bvt33M16W1Fused4WarpKernel:
                         self.sign_xor_mode,
                         self.gated,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(7):
                     _p8k_m16_w1_4w_kloop(
@@ -3394,6 +3417,7 @@ class Bvt33M16W1Fused4WarpKernel:
                         self.sign_xor_mode,
                         self.gated,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 else:
                     if cutlass.const_expr((str(self.sign_xor_mode) == "hyb_octant_dual2" or (str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64") and str(self.sign_xor_mode) == "pair_msb_swap" and int(self.lut_entries) >= 4096))):
@@ -3424,6 +3448,7 @@ class Bvt33M16W1Fused4WarpKernel:
                                 self.sign_xor_mode,
                                 self.gated,
                             self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                         else:
                             _p8k_m16_w1_4w_kloop(
@@ -3452,6 +3477,7 @@ class Bvt33M16W1Fused4WarpKernel:
                                 self.sign_xor_mode,
                                 self.gated,
                             self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 cute.arch.sync_threads()
 
@@ -3580,6 +3606,7 @@ def _p8k_m16_w1_8w_kloop(
     sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
     tile_layout: cutlass.Constexpr[str] = "n16k128",
     n_n32_max: cutlass.Constexpr[int] = 0,
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
     n_k128 = Int32(hidden // 128)
     r_hi = 3 if int(rate) in (8, 12) else int(rate)
@@ -3617,10 +3644,10 @@ def _p8k_m16_w1_8w_kloop(
                     a_addr0 = s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4)))
                     a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
                     sfa0 = sfa4 >> Uint32(ks0 * 8)
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 0, r_hi, 0, lut_entries, sign_xor_mode)
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 1, r_hi, 0, lut_entries, sign_xor_mode)
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 2, r_hi, 0, lut_entries, sign_xor_mode)
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 3, r_hi, 0, lut_entries, sign_xor_mode)
+                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                     out_d = b33_mma_4x_e4m3_sfb127(
                         acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7],
                         acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15],
@@ -3632,10 +3659,10 @@ def _p8k_m16_w1_8w_kloop(
                     k32_b = (k64 << Int32(1)) + Int32(1)
                     if k32_b < n_k32:
                         a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks1 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 0, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 1, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 2, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 3, r_hi, bb_hi, lut_entries, sign_xor_mode)
+                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 0, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 1, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 2, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 3, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                         out_d = b33_mma_4x_e4m3_sfb127(
                             acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7],
                             acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15],
@@ -3646,10 +3673,10 @@ def _p8k_m16_w1_8w_kloop(
                     if cutlass.const_expr(int(rate) in (8, 12)):
                         sl_la, sl_lb = bvt33_load_n32k64_const(tp + Int64(640), lane, r_lo, l2_policy, use_noalloc)
                         a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 0, r_lo, 0, lut_entries, sign_xor_mode)
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 1, r_lo, 0, lut_entries, sign_xor_mode)
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 2, r_lo, 0, lut_entries, sign_xor_mode)
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 3, r_lo, 0, lut_entries, sign_xor_mode)
+                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 0, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 1, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 2, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 3, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                         out_d = b33_mma_4x_e4m3_sfb125(
                             acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7],
                             acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15],
@@ -3659,10 +3686,10 @@ def _p8k_m16_w1_8w_kloop(
                             acc[ii] = out_d[ii]
                         if k32_b < n_k32:
                             a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks1 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 0, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 1, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 2, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 3, r_lo, bb_lo, lut_entries, sign_xor_mode)
+                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 0, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 1, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 2, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 3, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                             out_d = b33_mma_4x_e4m3_sfb125(
                                 acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7],
                                 acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15],
@@ -3832,6 +3859,7 @@ class Bvt33M16W1Fused8WarpKernel:
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 128,
+        rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
     ):
         self.hidden = int(hidden)
         self.inter = int(inter)
@@ -3842,6 +3870,7 @@ class Bvt33M16W1Fused8WarpKernel:
         self.per_rate_lut = bool(per_rate_lut)
         self.sign_xor_mode = str(sign_xor_mode)
         self.tile_layout = str(tile_layout)
+        self.rate_s_bits_packed = int(rate_s_bits_packed)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -4025,6 +4054,7 @@ class Bvt33M16W1Fused8WarpKernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(1):
                     _p8k_m16_w1_8w_kloop(
@@ -4050,6 +4080,7 @@ class Bvt33M16W1Fused8WarpKernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(3):
                     _p8k_m16_w1_8w_kloop(
@@ -4075,6 +4106,7 @@ class Bvt33M16W1Fused8WarpKernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(5):
                     _p8k_m16_w1_8w_kloop(
@@ -4100,6 +4132,7 @@ class Bvt33M16W1Fused8WarpKernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(6):
                     _p8k_m16_w1_8w_kloop(
@@ -4125,6 +4158,7 @@ class Bvt33M16W1Fused8WarpKernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(7):
                     _p8k_m16_w1_8w_kloop(
@@ -4150,6 +4184,7 @@ class Bvt33M16W1Fused8WarpKernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 else:
                     if cutlass.const_expr((str(self.sign_xor_mode) == "hyb_octant_dual2" or (str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64") and str(self.sign_xor_mode) == "pair_msb_swap" and int(self.lut_entries) >= 4096))):
@@ -4177,6 +4212,7 @@ class Bvt33M16W1Fused8WarpKernel:
                                 self.lut_entries,
                                 self.sign_xor_mode,
                             self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                         else:
                             _p8k_m16_w1_8w_kloop(
@@ -4202,6 +4238,7 @@ class Bvt33M16W1Fused8WarpKernel:
                                 self.lut_entries,
                                 self.sign_xor_mode,
                             self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 cute.arch.sync_threads()
 
@@ -4313,6 +4350,7 @@ def _p8k_m16_w2_kloop(
     sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
     tile_layout: cutlass.Constexpr[str] = "n16k128",
     n_n32_max: cutlass.Constexpr[int] = 0,
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
     n_k128 = Int32(inter // 128)
     r_hi = 3 if int(rate) in (8, 12) else int(rate)
@@ -4350,10 +4388,10 @@ def _p8k_m16_w2_kloop(
                     a_addr0 = s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4)))
                     a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
                     sfa0 = sfa4 >> Uint32(ks0 * 8)
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 0, r_hi, 0, lut_entries, sign_xor_mode)
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 1, r_hi, 0, lut_entries, sign_xor_mode)
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 2, r_hi, 0, lut_entries, sign_xor_mode)
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 3, r_hi, 0, lut_entries, sign_xor_mode)
+                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 0, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 1, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 2, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_a, s_pair, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                     out_d = b33_mma_4x_e4m3_sfb127(
                         d_acc[0], d_acc[1], d_acc[2], d_acc[3], d_acc[4], d_acc[5], d_acc[6], d_acc[7],
                         d_acc[8], d_acc[9], d_acc[10], d_acc[11], d_acc[12], d_acc[13], d_acc[14], d_acc[15],
@@ -4365,10 +4403,10 @@ def _p8k_m16_w2_kloop(
                     k32_b = (k64 << Int32(1)) + Int32(1)
                     if k32_b < n_k32:
                         a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks1 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 0, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 1, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 2, r_hi, bb_hi, lut_entries, sign_xor_mode)
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 3, r_hi, bb_hi, lut_entries, sign_xor_mode)
+                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 0, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 1, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 2, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_b, s_pair, 3, r_hi, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                         out_d = b33_mma_4x_e4m3_sfb127(
                             d_acc[0], d_acc[1], d_acc[2], d_acc[3], d_acc[4], d_acc[5], d_acc[6], d_acc[7],
                             d_acc[8], d_acc[9], d_acc[10], d_acc[11], d_acc[12], d_acc[13], d_acc[14], d_acc[15],
@@ -4379,10 +4417,10 @@ def _p8k_m16_w2_kloop(
                     if cutlass.const_expr(int(rate) in (8, 12)):
                         sl_la, sl_lb = bvt33_load_n32k64_const(tp + Int64(640), lane, r_lo, l2_policy, use_noalloc)
                         a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 0, r_lo, 0, lut_entries, sign_xor_mode)
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 1, r_lo, 0, lut_entries, sign_xor_mode)
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 2, r_lo, 0, lut_entries, sign_xor_mode)
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 3, r_lo, 0, lut_entries, sign_xor_mode)
+                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 0, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 1, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 2, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_la, s_lut_lo, 3, r_lo, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                         out_d = b33_mma_4x_e4m3_sfb125(
                             d_acc[0], d_acc[1], d_acc[2], d_acc[3], d_acc[4], d_acc[5], d_acc[6], d_acc[7],
                             d_acc[8], d_acc[9], d_acc[10], d_acc[11], d_acc[12], d_acc[13], d_acc[14], d_acc[15],
@@ -4392,10 +4430,10 @@ def _p8k_m16_w2_kloop(
                             d_acc[ii] = out_d[ii]
                         if k32_b < n_k32:
                             a0, a1, a2, a3 = b3_ldmatrix_x4(s_a + Uint32((stg * Int32(16 * 128)) + (ld_r * Int32(128)) + (((Int32(ks1 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))))
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 0, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 1, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 2, r_lo, bb_lo, lut_entries, sign_xor_mode)
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 3, r_lo, bb_lo, lut_entries, sign_xor_mode)
+                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 0, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 1, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 2, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(sl_lb, s_lut_lo, 3, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                             out_d = b33_mma_4x_e4m3_sfb125(
                                 d_acc[0], d_acc[1], d_acc[2], d_acc[3], d_acc[4], d_acc[5], d_acc[6], d_acc[7],
                                 d_acc[8], d_acc[9], d_acc[10], d_acc[11], d_acc[12], d_acc[13], d_acc[14], d_acc[15],
@@ -4564,6 +4602,7 @@ class Bvt33M16W2Kernel:
         use_noalloc: bool = True,
         use_pdl: bool = True,
         max_rregcount: int = 96,
+        rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
     ):
         self.hidden = int(hidden)
         self.inter = int(inter)
@@ -4572,6 +4611,7 @@ class Bvt33M16W2Kernel:
         self.per_rate_lut = bool(per_rate_lut)
         self.sign_xor_mode = str(sign_xor_mode)
         self.tile_layout = str(tile_layout)
+        self.rate_s_bits_packed = int(rate_s_bits_packed)
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
@@ -4748,6 +4788,7 @@ class Bvt33M16W2Kernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(1):
                     _p8k_m16_w2_kloop(
@@ -4774,6 +4815,7 @@ class Bvt33M16W2Kernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(3):
                     _p8k_m16_w2_kloop(
@@ -4800,6 +4842,7 @@ class Bvt33M16W2Kernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(5):
                     _p8k_m16_w2_kloop(
@@ -4826,6 +4869,7 @@ class Bvt33M16W2Kernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(6):
                     _p8k_m16_w2_kloop(
@@ -4852,6 +4896,7 @@ class Bvt33M16W2Kernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 elif rate == Int32(7):
                     _p8k_m16_w2_kloop(
@@ -4878,6 +4923,7 @@ class Bvt33M16W2Kernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                     self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 else:
                     if cutlass.const_expr((str(self.sign_xor_mode) == "hyb_octant_dual2" or (str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64") and str(self.sign_xor_mode) == "pair_msb_swap" and int(self.lut_entries) >= 4096))):
@@ -4906,6 +4952,7 @@ class Bvt33M16W2Kernel:
                                 self.lut_entries,
                                 self.sign_xor_mode,
                             self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                         else:
                             _p8k_m16_w2_kloop(
@@ -4932,6 +4979,7 @@ class Bvt33M16W2Kernel:
                                 self.lut_entries,
                                 self.sign_xor_mode,
                             self.tile_layout,
+                        rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 cute.arch.sync_threads()
 

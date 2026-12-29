@@ -1687,10 +1687,50 @@ def bvt33_dot_4x32_h2x4_ni(
 # =============================================================================
 
 N32K64_RATE_IDS = (0, 1, 3, 5, 6, 7)
+N32K64_RATE_ID_TO_SLOT = {0: 0, 1: 1, 3: 2, 5: 3, 6: 4, 7: 5}
 N32K64_RATE_KSTEP = {0: 3, 1: 4, 3: 5, 5: 6, 6: 7, 7: 8}
+N32K64_RATE_SBITS_FLAGSHIP = (11, 11, 11, 10, 9, 8)
+N32K64_RATE_SBITS_FAST = (11, 11, 10, 10, 9, 8)
 N32K64_RATE_SBITS = {0: 11, 1: 11, 3: 11, 5: 10, 6: 9, 7: 8}
 N32K64_RATE_WINBITS = {0: 14, 1: 15, 3: 16, 5: 16, 6: 16, 7: 16}
 N32K64_RATE_SB_BYTES = {0: 384, 1: 512, 3: 640, 5: 768, 6: 896, 7: 1024, 8: 1280, 12: 1152}
+
+
+def pack_n32k64_rate_sbits(s_bits) -> int:
+    """Pack 6 per-rate s_bits nibbles for rate_ids=(0,1,3,5,6,7) into a 24-bit int.
+
+    Validates each s_bits in [1, 15] and window L = s_bits + k_step <= 18 (16-bit wrap halo + uint32 window).
+    """
+    seq = tuple(int(x) for x in s_bits)
+    if len(seq) != 6:
+        raise ValueError(f"Expected 6 rate_s_bits entries for {N32K64_RATE_IDS}; got {list(seq)}")
+    packed = 0
+    for i, sb in enumerate(seq):
+        if not (1 <= sb <= 15):
+            raise ValueError(f"rate_s_bits[{i}]={sb} out of valid range [1, 15]")
+        ks = N32K64_RATE_KSTEP[N32K64_RATE_IDS[i]]
+        if sb + ks > 18:
+            raise ValueError(
+                f"rate_s_bits[{i}]={sb} + k_step={ks} = {sb + ks} exceeds max L=18 window"
+            )
+        packed |= (sb & 0xF) << (4 * i)
+    return packed
+
+
+def unpack_n32k64_rate_sbits(rate_s_bits_packed: int) -> tuple[int, int, int, int, int, int]:
+    p = int(rate_s_bits_packed)
+    return tuple((p >> (4 * i)) & 0xF for i in range(6))
+
+
+N32K64_DEFAULT_SBITS_PACKED = pack_n32k64_rate_sbits(N32K64_RATE_SBITS_FLAGSHIP)
+
+
+def n32k64_win_bits(rate: int, rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED) -> int:
+    """Return L = s_bits + k_step for a single-plane rate id under the header-driven schedule."""
+    r = int(rate)
+    slot = N32K64_RATE_ID_TO_SLOT[r]
+    sb = (int(rate_s_bits_packed) >> (4 * slot)) & 0xF
+    return sb + N32K64_RATE_KSTEP[r]
 
 
 @dsl_user_op
@@ -1821,10 +1861,11 @@ def _extract_n32k64_win(
     p_idx: cutlass.Constexpr[int],
     rate: cutlass.Constexpr[int],
     base_bit: cutlass.Constexpr[int] = 0,
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ) -> Uint32:
     """Extract L-bit window (L up to 18) in full uint32 from warp-striped slice tuple."""
     k_step = N32K64_RATE_KSTEP[int(rate)]
-    win_bits = N32K64_RATE_WINBITS[int(rate)]
+    win_bits = n32k64_win_bits(int(rate), int(rate_s_bits_packed))
     bpos = int(base_bit) + int(p_idx) * k_step
     wi = bpos >> 5
     sh = bpos & 31
@@ -1844,15 +1885,16 @@ def bvt33_unpack_n32k64_qmma_ni(
     base_bit: cutlass.Constexpr[int] = 0,
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "hash_msb_d2",
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
     """Decode row ni (0..3) from N32K64 slice -> (b0, b1) u32 pair for m16n8k32 QMMA."""
-    win_bits = N32K64_RATE_WINBITS[int(rate)]
+    win_bits = n32k64_win_bits(int(rate), int(rate_s_bits_packed))
     win_mask = (1 << win_bits) - 1
     p0_idx = int(ni) * 4
-    w0 = _extract_n32k64_win(sl, p0_idx + 0, rate, base_bit)
-    w1 = _extract_n32k64_win(sl, p0_idx + 1, rate, base_bit)
-    w2 = _extract_n32k64_win(sl, p0_idx + 2, rate, base_bit)
-    w3 = _extract_n32k64_win(sl, p0_idx + 3, rate, base_bit)
+    w0 = _extract_n32k64_win(sl, p0_idx + 0, rate, base_bit, rate_s_bits_packed)
+    w1 = _extract_n32k64_win(sl, p0_idx + 1, rate, base_bit, rate_s_bits_packed)
+    w2 = _extract_n32k64_win(sl, p0_idx + 2, rate, base_bit, rate_s_bits_packed)
+    w3 = _extract_n32k64_win(sl, p0_idx + 3, rate, base_bit, rate_s_bits_packed)
     if cutlass.const_expr(str(sign_xor_mode) == "pair_msb_swap"):
         eff_entries = 2048 if int(lut_entries) >= 4096 else int(lut_entries)
         lb = eff_entries.bit_length() - 1
@@ -1885,15 +1927,16 @@ def bvt33_dot_n32k64_h2x4_ni(
     base_bit: cutlass.Constexpr[int] = 0,
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "hash_msb_d2",
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ) -> Float32:
     """Decode row ni (0..3) from N32K64 slice and compute native half2x4 FMA dot -> FP32."""
-    win_bits = N32K64_RATE_WINBITS[int(rate)]
+    win_bits = n32k64_win_bits(int(rate), int(rate_s_bits_packed))
     win_mask = (1 << win_bits) - 1
     p0_idx = int(ni) * 4
-    w0 = _extract_n32k64_win(sl, p0_idx + 0, rate, base_bit)
-    w1 = _extract_n32k64_win(sl, p0_idx + 1, rate, base_bit)
-    w2 = _extract_n32k64_win(sl, p0_idx + 2, rate, base_bit)
-    w3 = _extract_n32k64_win(sl, p0_idx + 3, rate, base_bit)
+    w0 = _extract_n32k64_win(sl, p0_idx + 0, rate, base_bit, rate_s_bits_packed)
+    w1 = _extract_n32k64_win(sl, p0_idx + 1, rate, base_bit, rate_s_bits_packed)
+    w2 = _extract_n32k64_win(sl, p0_idx + 2, rate, base_bit, rate_s_bits_packed)
+    w3 = _extract_n32k64_win(sl, p0_idx + 3, rate, base_bit, rate_s_bits_packed)
     if cutlass.const_expr(str(sign_xor_mode) == "pair_msb_swap"):
         eff_entries = 2048 if int(lut_entries) >= 4096 else int(lut_entries)
         lb = eff_entries.bit_length() - 1

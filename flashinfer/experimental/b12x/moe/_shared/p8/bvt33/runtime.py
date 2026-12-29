@@ -62,6 +62,11 @@ from b12x.moe._shared.p8.bvt33.kernels_prefill import (
     Bvt33WsFc2M128Kernel,
     Bvt33ZeroF32Kernel,
 )
+from b12x.moe._shared.p8.bvt33.ops import (
+    N32K64_DEFAULT_SBITS_PACKED,
+    N32K64_RATE_SBITS_FLAGSHIP,
+    pack_n32k64_rate_sbits,
+)
 from b12x.moe._shared.p8.bvt33.lut import (
     CODEC_CONTRACT_PAIR_E4M3_V1,
     PAIR8K_RATE_ID_NAMES,
@@ -74,7 +79,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 31
+BVT33_COMPILE_VERSION = 32
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -103,6 +108,7 @@ class Bvt33ProgramSpec:
     per_rate_lut: bool = False
     sign_xor_mode: str = "pair_msb"
     tile_layout: str = "n16k128"
+    rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED
     use_pdl: bool = True
     use_noalloc: bool = False
     dec_w1_pre_expand_x: bool = False
@@ -159,6 +165,7 @@ def _compile_bvt33_bundle(
     per_rate_lut: bool,
     sign_xor_mode: str,
     tile_layout: str,
+    rate_s_bits_packed: int,
     use_pdl: bool,
     use_noalloc: bool,
     dec_w1_pre_expand_x: bool,
@@ -183,6 +190,7 @@ def _compile_bvt33_bundle(
             bool(per_rate_lut),
             str(sign_xor_mode),
             str(tile_layout),
+            int(rate_s_bits_packed),
             use_pdl,
             use_noalloc,
             dec_w1_pre_expand_x,
@@ -246,6 +254,7 @@ def _compile_bvt33_bundle(
                 tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             9,
             1,
@@ -267,6 +276,7 @@ def _compile_bvt33_bundle(
                 pre_expand_x=dec_w1_pre_expand_x,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             9,
             2,
@@ -289,6 +299,7 @@ def _compile_bvt33_bundle(
                     pre_expand_x=dec_w1_pre_expand_x,
                     use_noalloc=use_noalloc,
                     use_pdl=use_pdl,
+                    rate_s_bits_packed=rate_s_bits_packed,
                 ),
                 8,
                 3,
@@ -321,6 +332,7 @@ def _compile_bvt33_bundle(
                 tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             8,
             2,
@@ -340,6 +352,7 @@ def _compile_bvt33_bundle(
                 tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             8,
             2,
@@ -359,6 +372,7 @@ def _compile_bvt33_bundle(
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
                 max_rregcount=128,
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             14,
             1,
@@ -379,6 +393,7 @@ def _compile_bvt33_bundle(
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
                 max_rregcount=(168 if str(tile_layout) == "hyb_n32k64" else 128),
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             14,
             1,
@@ -396,6 +411,7 @@ def _compile_bvt33_bundle(
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
                 max_rregcount=int(m16_w2_max_regs),
+                rate_s_bits_packed=rate_s_bits_packed,
             ),
             13,
             1,
@@ -476,6 +492,7 @@ def _compile_bvt33_bundle(
                     tile_layout=tile_layout,
                     use_noalloc=use_noalloc,
                     use_pdl=use_pdl,
+                    rate_s_bits_packed=rate_s_bits_packed,
                 ),
                 14,
                 1,
@@ -492,6 +509,7 @@ def _compile_bvt33_bundle(
                     tile_layout=tile_layout,
                     use_noalloc=use_noalloc,
                     use_pdl=use_pdl,
+                    rate_s_bits_packed=rate_s_bits_packed,
                 ),
                 14,
                 1,
@@ -569,6 +587,7 @@ def compile_bvt33_programs(
         spec.per_rate_lut,
         spec.sign_xor_mode,
         spec.tile_layout,
+        spec.rate_s_bits_packed,
         spec.use_pdl,
         spec.use_noalloc,
         spec.dec_w1_pre_expand_x,
@@ -877,6 +896,8 @@ class Bvt33Pair8kNativeTPMoE:
                 f"tile_layout='hyb_n32k64' requires explicit sign_xor_mode in ('hash_msb_d2', 'pair_msb_swap'); "
                 f"got {resolved_xor!r} (do NOT overload 'pair_msb')"
             )
+        self.rate_s_bits = N32K64_RATE_SBITS_FLAGSHIP
+        self.rate_s_bits_packed = N32K64_DEFAULT_SBITS_PACKED
         if self.tile_layout == "hyb_n32k64":
             def _parse_int_seq(key: str):
                 raw = metadata.get(key)
@@ -898,12 +919,10 @@ class Bvt33Pair8kNativeTPMoE:
                     f"tile_layout='hyb_n32k64' requires rate_k_step=(3, 4, 5, 6, 7, 8); got {hdr_k_step}"
                 )
             hdr_s_bits = _parse_int_seq("rate_s_bits")
-            if hdr_s_bits is not None and hdr_s_bits != (11, 11, 11, 10, 9, 8):
-                raise ValueError(
-                    f"tile_layout='hyb_n32k64' currently compiles only the Flagship rate_s_bits "
-                    f"(11, 11, 11, 10, 9, 8) schedule; checkpoint declared rate_s_bits={list(hdr_s_bits)} "
-                    f"(BVT4-007: header-driven Fast schedule [11, 11, 10, 10, 9, 8] support pending in dev/v4)"
-                )
+            self.rate_s_bits = (
+                tuple(hdr_s_bits) if hdr_s_bits is not None else N32K64_RATE_SBITS_FLAGSHIP
+            )
+            self.rate_s_bits_packed = pack_n32k64_rate_sbits(self.rate_s_bits)
         allow_dual2 = (resolved_xor == "hyb_octant_dual2") or (
             self.tile_layout in ("hyb_4x32", "hyb_n32k64") and resolved_xor == "pair_msb_swap"
         )
@@ -1009,6 +1028,7 @@ class Bvt33Pair8kNativeTPMoE:
             per_rate_lut=self.per_rate_lut,
             sign_xor_mode=self.sign_xor_mode,
             tile_layout=self.tile_layout,
+            rate_s_bits_packed=self.rate_s_bits_packed,
             use_pdl=self.use_pdl,
             use_noalloc=self.use_noalloc,
             dec_w1_pre_expand_x=self.dec_w1_pre_expand_x,
