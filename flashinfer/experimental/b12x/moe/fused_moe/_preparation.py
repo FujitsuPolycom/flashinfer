@@ -8,7 +8,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
 import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
@@ -2807,19 +2807,15 @@ class _FusedMoeState:
         if top_k is not None and int(top_k) != int(caps.num_topk):
             raise ValueError("top_k differs from the prepared plan")
         if binding.routing is None:
-            route = type(
-                "_Route",
-                (),
-                {
-                    "score_func": binding.score_func,
-                    "renormalize": binding.renormalize_topk,
-                    "routed_scaling_factor": binding.routed_scaling_factor,
-                    "correction_bias": binding.correction_bias,
-                    "image_correction_bias": binding.image_correction_bias,
-                    "image_mask": binding.image_mask,
-                    "num_valid_tokens": binding.num_valid_tokens,
-                },
-            )()
+            route = SimpleNamespace(
+                score_func=binding.score_func,
+                renormalize=binding.renormalize_topk,
+                routed_scaling_factor=binding.routed_scaling_factor,
+                correction_bias=binding.correction_bias,
+                image_correction_bias=binding.image_correction_bias,
+                image_mask=binding.image_mask,
+                num_valid_tokens=binding.num_valid_tokens,
+            )
             self._check_route(route)
         if (
             binding.routing is not None

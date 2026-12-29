@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import torch
 import triton
 import triton.language as tl
@@ -166,22 +168,18 @@ def hash_op(
         plan_from_handle(plan_handle), "sequence.engram", ids.device
     )
     state.run(
-        type(
-            "_Binding",
-            (),
-            {
-                "token_ids": ids,
-                "token_mask": token_mask,
-                "query_start_loc": starts,
-                "request_slots": slots,
-                "committed_history": history,
-                "num_seqs": num_seqs,
-                "num_tokens": num_tokens,
-                "hash_ids": hashes,
-                "compressed": compressed,
-                "request_ids": request_ids,
-            },
-        )(),
+        SimpleNamespace(
+            token_ids=ids,
+            token_mask=token_mask,
+            query_start_loc=starts,
+            request_slots=slots,
+            committed_history=history,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+            hash_ids=hashes,
+            compressed=compressed,
+            request_ids=request_ids,
+        ),
         prepared_tokens,
     )
 
@@ -208,17 +206,13 @@ def lookup_op(
         plan_from_handle(plan_handle), "sequence.engram", weight.device
     )
     state.run_lookup(
-        type(
-            "_Binding",
-            (),
-            {
-                "weight": weight,
-                "scale_bytes": scale_bytes,
-                "hash_ids": hashes,
-                "num_tokens": num_tokens,
-                "out": out,
-            },
-        )(),
+        SimpleNamespace(
+            weight=weight,
+            scale_bytes=scale_bytes,
+            hash_ids=hashes,
+            num_tokens=num_tokens,
+            out=out,
+        ),
         prepared_tokens,
         clear_tail=clear_tail,
     )
