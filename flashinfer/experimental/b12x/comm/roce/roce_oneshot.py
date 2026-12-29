@@ -117,8 +117,8 @@ MAX_HCAS = 4
 # Reliable queue pairs per rail. Two-shot and variable-length chunks rotate over them, so one peer
 # and rail keeps several QPs' writes in flight; one-shot uses the first.
 DEFAULT_LANES = 4
-# Polls of a peer flag before the kernel gives up (each poll is a system-scope
-# load of host memory, roughly a microsecond): about 20 s.
+# Wall-clock timeout in microseconds before a kernel gives up waiting on a peer
+# flag (20 s, enforced via PTX %globaltimer).
 DEFAULT_SPIN_LIMIT = 20_000_000
 _SLOT_ALIGNMENT = 4096
 _DTYPE_NAMES = {
