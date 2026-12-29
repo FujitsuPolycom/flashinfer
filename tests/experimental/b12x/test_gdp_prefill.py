@@ -1352,7 +1352,7 @@ def test_gpu_sm121_window_budget_geometry_parity_on_sm120():
 def test_cpu_default_config_v_split_selection_and_pdl_contract(monkeypatch):
     """Verify SM120 low-batch v_split=16 selection, SMEM budget, and PDL contract."""
     from b12x._lib.utils import pdl as pdl_utils
-    from b12x.preparation import DeviceIdentity
+    from b12x.preparation import DetectedDevice, DeviceIdentity
     from b12x.sequence.gdp_prefill._cute_kernels import (
         _PrepareKernel,
         _PrologueKernel,
@@ -1389,18 +1389,32 @@ def test_cpu_default_config_v_split_selection_and_pdl_contract(monkeypatch):
     assert _default_config(_query(heads=16, max_seqs=2), sm121).v_split == 32
     assert _default_config(_query(heads=12, max_seqs=1), None).v_split == 32
 
-    # Verify preparation context_key isolates both global and op-specific PDL toggles.
-    monkeypatch.setattr(pdl_utils, "get_sm_version", lambda _ordinal: 120)
+    # DetectedDevice wrappers from detect_device() match raw DeviceIdentity.
+    assert (
+        _default_config(_query(heads=12, max_seqs=1), DetectedDevice(0, sm120))
+        == cfg_b1
+    )
+    assert _default_config(
+        _query(heads=20, max_seqs=1, max_tokens=8192), DetectedDevice(0, sm121)
+    ) == _default_config(_query(heads=20, max_seqs=1, max_tokens=8192), sm121)
+
+    # Verify preparation context_key defaults ON for SM120/SM121, OFF below SM120,
+    # and isolates both global and op-specific PDL toggles.
     monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
     monkeypatch.delenv("B12X_GDP_PREFILL_PDL", raising=False)
+    monkeypatch.setattr(pdl_utils, "get_sm_version", lambda _ordinal: 89)
     assert _gdp_prefill_pdl_context_key(None, None, 0) is False
-    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    monkeypatch.setattr(pdl_utils, "get_sm_version", lambda _ordinal: 121)
     assert _gdp_prefill_pdl_context_key(None, None, 0) is True
-    monkeypatch.setenv("B12X_GDP_PREFILL_PDL", "0")
-    assert _gdp_prefill_pdl_context_key(None, None, 0) is False
+    monkeypatch.setattr(pdl_utils, "get_sm_version", lambda _ordinal: 120)
+    assert _gdp_prefill_pdl_context_key(None, None, 0) is True
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    assert _gdp_prefill_pdl_context_key(None, None, 0) is False
     monkeypatch.setenv("B12X_GDP_PREFILL_PDL", "1")
     assert _gdp_prefill_pdl_context_key(None, None, 0) is True
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    monkeypatch.setenv("B12X_GDP_PREFILL_PDL", "0")
+    assert _gdp_prefill_pdl_context_key(None, None, 0) is False
 
     # H=3 v_split=16 stages=2 fits under 48 KiB SMEM (2 CTAs/SM in 100 KiB carveout).
     assert recurrence_shared_bytes(3, 16, 2, 128) < 48 * 1024

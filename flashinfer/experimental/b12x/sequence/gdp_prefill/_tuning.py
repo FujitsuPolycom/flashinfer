@@ -191,15 +191,23 @@ class GdpPrefillConfig:
         }
 
 
+def _device_identity(device: DeviceIdentity | None):
+    return getattr(device, "identity", device)
+
+
+def _device_sm_count(device: DeviceIdentity | None) -> int:
+    ident = _device_identity(device)
+    sm_count = getattr(ident, "sm_count", 0)
+    return sm_count if type(sm_count) is int and sm_count > 0 else 0
+
+
 def _default_config(
     query: GdpPrefillQuery,
     device: DeviceIdentity | None,
 ) -> GdpPrefillConfig:
-    budget = (
-        SM121_WINDOW_BYTES_BUDGET
-        if device is not None and device.compute_capability == (12, 1)
-        else SM120_WINDOW_BYTES_BUDGET
-    )
+    ident = _device_identity(device)
+    cc = getattr(ident, "compute_capability", None)
+    budget = SM121_WINDOW_BYTES_BUDGET if cc == (12, 1) else SM120_WINDOW_BYTES_BUDGET
     window_tiles = default_window_tiles(
         query.heads,
         query.num_householder,
@@ -207,11 +215,8 @@ def _default_config(
         query.max_seqs,
         window_bytes_budget=budget,
     )
-    sm_count = getattr(device, "sm_count", 0) or 0
-    is_sm120 = device is not None and getattr(device, "compute_capability", None) == (
-        12,
-        0,
-    )
+    sm_count = _device_sm_count(device)
+    is_sm120 = cc == (12, 0)
     # V = 64 on SM120: use v_split=16 (4 CTAs/head) when the 4-way split fits in
     # one SM wave, doubling low-batch SM utilization while keeping H=3 recurrence
     # SMEM below 48 KiB (2 CTAs/SM). Larger grids and non-SM120 devices keep

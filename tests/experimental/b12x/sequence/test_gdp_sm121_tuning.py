@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import gc
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
-from b12x.preparation import DeviceIdentity, PreparationSession, PreparedCall
+from b12x.preparation import (
+    DetectedDevice,
+    DeviceIdentity,
+    PreparationSession,
+    PreparedCall,
+)
 from b12x.sequence import gdp_decode, gdp_prefill
 from b12x.sequence.gdp_decode._tuning import (
     BLOCK_V_CHOICES,
@@ -198,7 +205,14 @@ def test_cpu_sm121_prefill_8mib_window_budget_contract(
 
 def test_cpu_prefill_sm121_h3_power_of_two_windows_and_non_sm121_invariance() -> None:
     # H=3 (21.25 KiB/record) under the 8 MiB SM121 budget yields exact
-    # power-of-two window_tiles for 24, 12, and 6 heads at 4096 tokens.
+    # power-of-two window_tiles for 24, 12, and 6 heads at 4096 tokens
+    # (and wt=19 for 20-head Mistral 5 Flash TP=2).
+    assert (
+        PREFILL_TUNING.default_config(
+            _prefill_query(heads=20, max_tokens=8192, max_seqs=1), _SM121
+        ).window_tiles
+        == 19
+    )
     assert (
         PREFILL_TUNING.default_config(
             _prefill_query(heads=24, max_tokens=4096, max_seqs=4), _SM121
@@ -218,8 +232,24 @@ def test_cpu_prefill_sm121_h3_power_of_two_windows_and_non_sm121_invariance() ->
         == 64
     )
 
-    # SM120, SM103, and deviceless queries keep the 72 MiB budget and existing v_split policy.
+    # DetectedDevice wrappers from detect_device() must unwrap .identity cleanly
+    # (regression guard for AttributeError on device.compute_capability and
+    # silent sm_count=0 fallback on SM120).
+    q_20 = _prefill_query(heads=20, max_tokens=8192, max_seqs=1)
+    assert PREFILL_TUNING.default_config(
+        q_20, DetectedDevice(0, _SM121)
+    ) == PREFILL_TUNING.default_config(q_20, _SM121)
     q_b1 = _prefill_query(heads=24, max_tokens=2048, max_seqs=1)
+    assert PREFILL_TUNING.default_config(
+        q_b1, DetectedDevice(0, _SM120)
+    ) == PREFILL_TUNING.default_config(q_b1, _SM120)
+    assert PREFILL_TUNING.default_config(q_b1, DetectedDevice(0, _SM120)).v_split == 16
+    bad_sm = SimpleNamespace(
+        identity=SimpleNamespace(compute_capability=(12, 0), sm_count=True)
+    )
+    assert PREFILL_TUNING.default_config(q_b1, bad_sm).v_split == 32
+
+    # SM120, SM103, and deviceless queries keep the 72 MiB budget and existing v_split policy.
     wt_72m = default_window_tiles(
         24, 3, 2048, 1, window_bytes_budget=SM120_WINDOW_BYTES_BUDGET
     )
