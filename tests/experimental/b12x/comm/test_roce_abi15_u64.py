@@ -238,6 +238,8 @@ def test_compile_and_ptx(mode, dtype, world, arch, tmp_path):
         "setp.ne.u64",
         "fence.sc.sys;",
         "atom.relaxed.gpu.global.add.u32",
+        "%globaltimer",
+        "mul.wide.u32",
     ):
         assert instruction in ptx, (mode, instruction)
     if mode in ("ring2", "oneshot"):
