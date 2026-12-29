@@ -79,7 +79,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 34
+BVT33_COMPILE_VERSION = 35
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -403,7 +403,7 @@ def _compile_bvt33_bundle(
             ),
             14,
             1,
-            ptxas_extra=("-O2" if (str(tile_layout) == "hyb_n32k64" and str(sign_xor_mode) == "pair_msb_swap") else ""),
+            ptxas_extra=("-O2" if (str(tile_layout) == "hyb_n32k64" and (str(sign_xor_mode) == "pair_msb_swap" or (int(intermediate) % 128) != 0)) else ""),
         )
         m16_w2 = _c(
             "m16_w2",
@@ -504,7 +504,7 @@ def _compile_bvt33_bundle(
                 ),
                 14,
                 1,
-                ptxas_extra=(("--register-usage-level=2" if int(lut_entries) >= 4096 else "-O2") if (str(tile_layout) == "hyb_n32k64" and str(sign_xor_mode) == "pair_msb_swap") else ""),
+                ptxas_extra=(("--register-usage-level=2" if int(lut_entries) >= 4096 else "-O2") if (str(tile_layout) == "hyb_n32k64" and (str(sign_xor_mode) == "pair_msb_swap" or (int(intermediate) % 128) != 0)) else ""),
             )
             ws_fc2 = _c(
                 "ws_fc2",
@@ -778,10 +778,10 @@ class Bvt33Pair8kNativeTPMoE:
             raise ValueError(
                 f"Bvt33Pair8kNativeTPMoE requires 512 <= hidden <= 8192 and hidden % 128 == 0, got {self.hidden}"
             )
-        if not (128 <= self.intermediate <= 4096 and self.intermediate % 128 == 0):
+        if not (128 <= self.intermediate <= 4096 and self.intermediate % 64 == 0):
             raise ValueError(
                 "Bvt33Pair8kNativeTPMoE requires 128 <= intermediate <= 4096 and "
-                f"intermediate % 128 == 0, got {self.intermediate}"
+                f"intermediate % 64 == 0, got {self.intermediate}"
             )
         if not (1 <= self.topk <= self.experts):
             raise ValueError(
@@ -899,6 +899,10 @@ class Bvt33Pair8kNativeTPMoE:
         if self.tile_layout not in TILE_LAYOUTS:
             raise ValueError(
                 f"Unsupported tile_layout={self.tile_layout!r}; expected one of {sorted(TILE_LAYOUTS)}"
+            )
+        if self.tile_layout != "hyb_n32k64" and (self.intermediate % 128) != 0:
+            raise ValueError(
+                f"tile_layout={self.tile_layout!r} requires intermediate % 128 == 0, got {self.intermediate}"
             )
         if self.tile_layout == "hyb_n32k64" and resolved_xor not in ("hash_msb_d2", "pair_msb_swap"):
             raise ValueError(

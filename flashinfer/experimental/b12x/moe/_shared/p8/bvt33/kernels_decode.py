@@ -33,6 +33,8 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_fabs_f32,
     b3_fmax_f32,
     b3_had128_warp4,
+    b3_had64_warp4,
+    b3_had128_or_64_warp4,
     b3_k32_perm_warp4,
     b3_ld_nc_f16_as_f32,
     b3_ld_nc_f32,
@@ -2428,6 +2430,29 @@ class Bvt33DecW2FusedH128Kernel:
                     b3_pack_f32x2_to_h2_sat(v2, v3),
                 )
                 blk = blk + Int32(4)
+            if cutlass.const_expr((self.inter % 128) == 64):
+                if warp == Int32(0):
+                    col_t = (n_i128 << Int32(7)) + (lane << Int32(2))
+                    v0 = Float32(0.0)
+                    v1 = Float32(0.0)
+                    v2 = Float32(0.0)
+                    v3 = Float32(0.0)
+                    if lane < Int32(16):
+                        r0, r1 = b3_ld_nc_v2_u32(act_base + Int64(col_t) * Int64(2))
+                        v0, v1 = b3_unpack_h2_to_f32x2(r0)
+                        v2, v3 = b3_unpack_h2_to_f32x2(r1)
+                    if cutlass.const_expr(self.apply_h128):
+                        v0, v1, v2, v3 = b3_had64_warp4(v0, v1, v2, v3, lane)
+                    v0, v1, v2, v3 = b3_k32_perm_warp4(v0, v1, v2, v3, lane)
+                    if lane < Int32(16):
+                        b3_st_shared_u32(
+                            s_x_h2 + Uint32((col_t >> Int32(1)) * Int32(4)),
+                            b3_pack_f32x2_to_h2_sat(v0, v1),
+                        )
+                        b3_st_shared_u32(
+                            s_x_h2 + Uint32(((col_t >> Int32(1)) + Int32(1)) * Int32(4)),
+                            b3_pack_f32x2_to_h2_sat(v2, v3),
+                        )
             cute.arch.sync_threads()
             e_off = b3_ld_nc_i64(Int64(w2_offs_ptr.toint()) + Int64(eid) * Int64(8))
             w2_base_e = Int64(w2_codes_ptr.toint()) + e_off
@@ -3491,11 +3516,12 @@ class Bvt33M16W1Fused4WarpKernel:
                 rsu_base = rsg_base + Int64(self.inter * 2)
                 for ni in cutlass.range_constexpr(4):
                     c = c_base + Int32(ni * 8)
-                    sg0 = b3_ld_nc_f16_as_f32(rsg_base + Int64(c) * Int64(2))
-                    sg1 = b3_ld_nc_f16_as_f32(rsg_base + Int64(c + Int32(1)) * Int64(2))
+                    c_ok = cutlass.const_expr((self.inter % 128) == 0) or (((n128_i << Int32(7)) + c) < Int32(self.inter))
+                    sg0 = b3_ld_nc_f16_as_f32(rsg_base + Int64(c) * Int64(2)) if c_ok else Float32(0.0)
+                    sg1 = b3_ld_nc_f16_as_f32(rsg_base + Int64(c + Int32(1)) * Int64(2)) if c_ok else Float32(0.0)
                     if cutlass.const_expr(self.gated):
-                        su0 = b3_ld_nc_f16_as_f32(rsu_base + Int64(c) * Int64(2))
-                        su1 = b3_ld_nc_f16_as_f32(rsu_base + Int64(c + Int32(1)) * Int64(2))
+                        su0 = b3_ld_nc_f16_as_f32(rsu_base + Int64(c) * Int64(2)) if c_ok else Float32(0.0)
+                        su1 = b3_ld_nc_f16_as_f32(rsu_base + Int64(c + Int32(1)) * Int64(2)) if c_ok else Float32(0.0)
                         h_r0 = b3_pack_f32x2_to_h2(
                             b3_act_gated(
                                 g_acc[ni * 4 + 0] * sg0,
@@ -3552,8 +3578,14 @@ class Bvt33M16W1Fused4WarpKernel:
                     )
                     v0, v1 = b3_unpack_h2_to_f32x2(p0)
                     v2, v3 = b3_unpack_h2_to_f32x2(p1)
+                    col_abs = (n128_i << Int32(7)) + col
                     if cutlass.const_expr(self.apply_h128):
-                        v0, v1, v2, v3 = b3_had128_warp4(v0, v1, v2, v3, lane)
+                        if cutlass.const_expr((self.inter % 128) == 0):
+                            v0, v1, v2, v3 = b3_had128_warp4(v0, v1, v2, v3, lane)
+                        else:
+                            v0, v1, v2, v3 = b3_had128_or_64_warp4(
+                                v0, v1, v2, v3, lane, ((n128_i << Int32(7)) + Int32(128)) <= Int32(self.inter)
+                            )
                     v0, v1, v2, v3 = b3_k32_perm_warp4(v0, v1, v2, v3, lane)
                     bmax = b3_fmax_f32(
                         b3_fmax_f32(b3_fabs_f32(v0), b3_fabs_f32(v1)),
@@ -3563,19 +3595,20 @@ class Bvt33M16W1Fused4WarpKernel:
                     bmax = b3_fmax_f32(bmax, b3_shfl_xor_f32(bmax, 2))
                     bmax = b3_fmax_f32(bmax, b3_shfl_xor_f32(bmax, 4))
                     ue, inv_s = b3_pow2_ceil_ue8m0(bmax)
-                    b3_st_global_u32(
-                        ia_i64
-                        + srow * Int64(self.inter)
-                        + Int64((n128_i << Int32(7)) + col),
-                        b3_f32x4_to_e4m3x4(v0, v1, v2, v3, inv_s),
-                    )
-                    if (lane & Int32(7)) == Int32(0):
-                        b3_st_global_u8(
-                            isf_i64
-                            + srow * Int64(self.inter // 32)
-                            + Int64((n128_i << Int32(2)) + (lane >> Int32(3))),
-                            ue,
+                    if cutlass.const_expr((self.inter % 128) == 0) or col_abs < Int32(self.inter):
+                        b3_st_global_u32(
+                            ia_i64
+                            + srow * Int64(self.inter)
+                            + Int64(col_abs),
+                            b3_f32x4_to_e4m3x4(v0, v1, v2, v3, inv_s),
                         )
+                        if (lane & Int32(7)) == Int32(0):
+                            b3_st_global_u8(
+                                isf_i64
+                                + srow * Int64(self.inter // 32)
+                                + Int64((n128_i << Int32(2)) + (lane >> Int32(3))),
+                                ue,
+                            )
                     rr = rr + Int32(4)
                 cute.arch.sync_threads()
         if cutlass.const_expr(self.use_pdl):
@@ -4024,10 +4057,15 @@ class Bvt33M16W1Fused8WarpKernel:
                     Int32(0),
                     self.hidden,
                 )
+                n32_loc = (n128_i << Int32(2)) + w_loc
                 w_n16_0 = (
-                    n128_i * Int32(8)
-                    + w_loc * Int32(2)
-                    + (Int32(self.inter // 16) if is_up != Int32(0) else Int32(0))
+                    (
+                        n128_i * Int32(8)
+                        + w_loc * Int32(2)
+                        + (Int32(self.inter // 16) if is_up != Int32(0) else Int32(0))
+                    )
+                    if (cutlass.const_expr((self.inter % 128) == 0) or n32_loc < Int32(self.inter // 32))
+                    else Int32(-2)
                 )
                 w1_base_e = Int64(w1_codes_ptr.toint()) + e_off
 
@@ -4254,8 +4292,9 @@ class Bvt33M16W1Fused8WarpKernel:
                 plane_off = Uint32(4096) if is_up != Int32(0) else Uint32(0)
                 for ni in cutlass.range_constexpr(4):
                     c = c_base + Int32(ni * 8)
-                    s0 = b3_ld_nc_f16_as_f32(rs_base + Int64(c) * Int64(2))
-                    s1 = b3_ld_nc_f16_as_f32(rs_base + Int64(c + Int32(1)) * Int64(2))
+                    c_ok = cutlass.const_expr((self.inter % 128) == 0) or (((n128_i << Int32(7)) + c) < Int32(self.inter))
+                    s0 = b3_ld_nc_f16_as_f32(rs_base + Int64(c) * Int64(2)) if c_ok else Float32(0.0)
+                    s1 = b3_ld_nc_f16_as_f32(rs_base + Int64(c + Int32(1)) * Int64(2)) if c_ok else Float32(0.0)
                     v0, v1 = acc[ni * 4 + 0] * s0, acc[ni * 4 + 1] * s1
                     v2, v3 = acc[ni * 4 + 2] * s0, acc[ni * 4 + 3] * s1
                     if is_up == Int32(0):
@@ -4295,8 +4334,14 @@ class Bvt33M16W1Fused8WarpKernel:
                     u0, u1 = b3_unpack_h2_to_f32x2(ru0)
                     u2, u3 = b3_unpack_h2_to_f32x2(ru1)
                     v0, v1, v2, v3 = g0 * u0, g1 * u1, g2 * u2, g3 * u3
+                    col_abs = (n128_i << Int32(7)) + col
                     if cutlass.const_expr(self.apply_h128):
-                        v0, v1, v2, v3 = b3_had128_warp4(v0, v1, v2, v3, lane)
+                        if cutlass.const_expr((self.inter % 128) == 0):
+                            v0, v1, v2, v3 = b3_had128_warp4(v0, v1, v2, v3, lane)
+                        else:
+                            v0, v1, v2, v3 = b3_had128_or_64_warp4(
+                                v0, v1, v2, v3, lane, ((n128_i << Int32(7)) + Int32(128)) <= Int32(self.inter)
+                            )
                     v0, v1, v2, v3 = b3_k32_perm_warp4(v0, v1, v2, v3, lane)
                     bmax = b3_fmax_f32(
                         b3_fmax_f32(b3_fabs_f32(v0), b3_fabs_f32(v1)),
@@ -4306,19 +4351,20 @@ class Bvt33M16W1Fused8WarpKernel:
                     bmax = b3_fmax_f32(bmax, b3_shfl_xor_f32(bmax, 2))
                     bmax = b3_fmax_f32(bmax, b3_shfl_xor_f32(bmax, 4))
                     ue, inv_s = b3_pow2_ceil_ue8m0(bmax)
-                    b3_st_global_u32(
-                        ia_i64
-                        + srow * Int64(self.inter)
-                        + Int64((n128_i << Int32(7)) + col),
-                        b3_f32x4_to_e4m3x4(v0, v1, v2, v3, inv_s),
-                    )
-                    if (lane & Int32(7)) == Int32(0):
-                        b3_st_global_u8(
-                            isf_i64
-                            + srow * Int64(self.inter // 32)
-                            + Int64((n128_i << Int32(2)) + (lane >> Int32(3))),
-                            ue,
+                    if cutlass.const_expr((self.inter % 128) == 0) or col_abs < Int32(self.inter):
+                        b3_st_global_u32(
+                            ia_i64
+                            + srow * Int64(self.inter)
+                            + Int64(col_abs),
+                            b3_f32x4_to_e4m3x4(v0, v1, v2, v3, inv_s),
                         )
+                        if (lane & Int32(7)) == Int32(0):
+                            b3_st_global_u8(
+                                isf_i64
+                                + srow * Int64(self.inter // 32)
+                                + Int64((n128_i << Int32(2)) + (lane >> Int32(3))),
+                                ue,
+                            )
                     rr = rr + Int32(8)
                 cute.arch.sync_threads()
         if cutlass.const_expr(self.use_pdl):

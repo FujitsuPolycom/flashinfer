@@ -33,6 +33,7 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_fabs_f32,
     b3_fmax_f32,
     b3_had128_warp4,
+    b3_had128_or_64_warp4,
     b3_k32_perm_warp4,
     b3_ld_cs_v2_u32,
     b3_ld_cs_v4_f32,
@@ -1037,12 +1038,9 @@ class Bvt33WsFc1M128SiluKernel:
                             rs1 = cute.make_rmem_tensor((4,), Float32)
                             for ni in cutlass.range_constexpr(4):
                                 c = c_base + Int32(ni * 8)
-                                rs0[ni] = b3_ld_nc_f16_as_f32(
-                                    my_rs_base + Int64(c) * Int64(2)
-                                )
-                                rs1[ni] = b3_ld_nc_f16_as_f32(
-                                    my_rs_base + Int64(c + Int32(1)) * Int64(2)
-                                )
+                                c_ok = cutlass.const_expr((self.inter % 128) == 0) or (((n128_m << Int32(7)) + c) < Int32(self.inter))
+                                rs0[ni] = b3_ld_nc_f16_as_f32(my_rs_base + Int64(c) * Int64(2)) if c_ok else Float32(0.0)
+                                rs1[ni] = b3_ld_nc_f16_as_f32(my_rs_base + Int64(c + Int32(1)) * Int64(2)) if c_ok else Float32(0.0)
                             for mi in cutlass.range_constexpr(4):
                                 r0 = row_off + Int32(mi * 16) + g_id
                                 r1 = r0 + Int32(8)
@@ -1155,19 +1153,12 @@ class Bvt33WsFc1M128SiluKernel:
                         su1 = cute.make_rmem_tensor((4,), Float32)
                         for ni in cutlass.range_constexpr(4):
                             c = c_base + Int32(ni * 8)
-                            sg0[ni] = b3_ld_nc_f16_as_f32(
-                                rsg_base + Int64(c) * Int64(2)
-                            )
-                            sg1[ni] = b3_ld_nc_f16_as_f32(
-                                rsg_base + Int64(c + Int32(1)) * Int64(2)
-                            )
+                            c_ok = cutlass.const_expr((self.inter % 128) == 0) or (((n128_m << Int32(7)) + c) < Int32(self.inter))
+                            sg0[ni] = b3_ld_nc_f16_as_f32(rsg_base + Int64(c) * Int64(2)) if c_ok else Float32(0.0)
+                            sg1[ni] = b3_ld_nc_f16_as_f32(rsg_base + Int64(c + Int32(1)) * Int64(2)) if c_ok else Float32(0.0)
                             if cutlass.const_expr(self.gated):
-                                su0[ni] = b3_ld_nc_f16_as_f32(
-                                    rsu_base + Int64(c) * Int64(2)
-                                )
-                                su1[ni] = b3_ld_nc_f16_as_f32(
-                                    rsu_base + Int64(c + Int32(1)) * Int64(2)
-                                )
+                                su0[ni] = b3_ld_nc_f16_as_f32(rsu_base + Int64(c) * Int64(2)) if c_ok else Float32(0.0)
+                                su1[ni] = b3_ld_nc_f16_as_f32(rsu_base + Int64(c + Int32(1)) * Int64(2)) if c_ok else Float32(0.0)
                         for mi in cutlass.range_constexpr(4):
                             r0 = m_base + Int32(mi * 16) + g_id
                             r1 = r0 + Int32(8)
@@ -1231,8 +1222,14 @@ class Bvt33WsFc1M128SiluKernel:
                         )
                         v0, v1 = b3_unpack_h2_to_f32x2(r0)
                         v2, v3 = b3_unpack_h2_to_f32x2(r1)
+                    col_abs = (n128_m << Int32(7)) + col
                     if cutlass.const_expr(self.apply_h128):
-                        v0, v1, v2, v3 = b3_had128_warp4(v0, v1, v2, v3, lane)
+                        if cutlass.const_expr((self.inter % 128) == 0):
+                            v0, v1, v2, v3 = b3_had128_warp4(v0, v1, v2, v3, lane)
+                        else:
+                            v0, v1, v2, v3 = b3_had128_or_64_warp4(
+                                v0, v1, v2, v3, lane, ((n128_m << Int32(7)) + Int32(128)) <= Int32(self.inter)
+                            )
                     v0, v1, v2, v3 = b3_k32_perm_warp4(v0, v1, v2, v3, lane)
                     bmax = b3_fmax_f32(
                         b3_fmax_f32(b3_fabs_f32(v0), b3_fabs_f32(v1)),
@@ -1242,19 +1239,20 @@ class Bvt33WsFc1M128SiluKernel:
                     bmax = b3_fmax_f32(bmax, b3_shfl_xor_f32(bmax, 2))
                     bmax = b3_fmax_f32(bmax, b3_shfl_xor_f32(bmax, 4))
                     ue, inv_s = b3_pow2_ceil_ue8m0(bmax)
-                    b3_st_global_u32(
-                        ia_i64
-                        + srow * Int64(self.inter)
-                        + Int64((n128_m << Int32(7)) + col),
-                        b3_f32x4_to_e4m3x4(v0, v1, v2, v3, inv_s),
-                    )
-                    if (lane & Int32(7)) == Int32(0):
-                        b3_st_global_u8(
-                            isf_i64
-                            + srow * Int64(self.inter // 32)
-                            + Int64((n128_m << Int32(2)) + (lane >> Int32(3))),
-                            ue,
+                    if cutlass.const_expr((self.inter % 128) == 0) or col_abs < Int32(self.inter):
+                        b3_st_global_u32(
+                            ia_i64
+                            + srow * Int64(self.inter)
+                            + Int64(col_abs),
+                            b3_f32x4_to_e4m3x4(v0, v1, v2, v3, inv_s),
                         )
+                        if (lane & Int32(7)) == Int32(0):
+                            b3_st_global_u8(
+                                isf_i64
+                                + srow * Int64(self.inter // 32)
+                                + Int64((n128_m << Int32(2)) + (lane >> Int32(3))),
+                                ue,
+                            )
                     rr = rr + Int32(12)
                 cute.arch.sync_threads()
         if cutlass.const_expr(self.use_pdl):

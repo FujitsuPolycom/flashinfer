@@ -2759,25 +2759,38 @@ def _m16_stage_a_inter(
     c = tid & Int32(7)
     c_swz = (c ^ (r & Int32(7))) << Int32(4)
     dst_a = s_a + Uint32((stg * Int32(16 * 128)) + (r * Int32(128)) + c_swz)
-    if r < t_cnt:
+    col_a = (k128 << Int32(7)) + (c << Int32(4))
+    if r < t_cnt and (cutlass.const_expr((inter % 128) == 0) or col_a < Int32(inter)):
         b3_cp_async_16b_cg(
             dst_a,
             inter_a_i64
             + Int64(t_off + r) * Int64(inter)
-            + Int64((k128 << Int32(7)) + (c << Int32(4))),
+            + Int64(col_a),
         )
     else:
         b3_cp_async_16b_cg_zfill0(dst_a, inter_a_i64)
     if tid < Int32(16):
-        sf_w = (
-            b3_ld_nc_u32(
-                inter_sf_i64
-                + Int64(t_off + tid) * Int64(inter // 32)
-                + Int64(k128 << Int32(2))
+        if cutlass.const_expr((inter % 128) == 0):
+            sf_w = (
+                b3_ld_nc_u32(
+                    inter_sf_i64
+                    + Int64(t_off + tid) * Int64(inter // 32)
+                    + Int64(k128 << Int32(2))
+                )
+                if tid < t_cnt
+                else Uint32(0x7F7F7F7F)
             )
-            if tid < t_cnt
-            else Uint32(0x7F7F7F7F)
-        )
+        else:
+            sf_stride = Int32(inter // 32)
+            sf_col = k128 << Int32(2)
+            sf_base = inter_sf_i64 + Int64(t_off + tid) * Int64(sf_stride) + Int64(sf_col)
+            sf_w = Uint32(0x7F7F7F7F)
+            if tid < t_cnt:
+                b0 = b3_ld_nc_u8(sf_base) if sf_col < sf_stride else Uint32(0x7F)
+                b1 = b3_ld_nc_u8(sf_base + Int64(1)) if (sf_col + Int32(1)) < sf_stride else Uint32(0x7F)
+                b2 = b3_ld_nc_u8(sf_base + Int64(2)) if (sf_col + Int32(2)) < sf_stride else Uint32(0x7F)
+                b3 = b3_ld_nc_u8(sf_base + Int64(3)) if (sf_col + Int32(3)) < sf_stride else Uint32(0x7F)
+                sf_w = b0 | (b1 << Uint32(8)) | (b2 << Uint32(16)) | (b3 << Uint32(24))
         b3_st_shared_u32(s_sfa + Uint32((stg * Int32(16) + tid) << Int32(2)), sf_w)
     b3_cp_async_commit()
 

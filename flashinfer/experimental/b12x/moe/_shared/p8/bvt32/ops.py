@@ -1507,6 +1507,86 @@ def b3_had128_warp4(v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: In
 
 
 @cute.jit
+def b3_had64_warp4(v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: Int32):
+    """Exact orthogonal FWHT-64 across each 16-lane half-warp (lanes 0..15 and 16..31 independently)."""
+    a0 = v0 + v1
+    a1 = v0 - v1
+    a2 = v2 + v3
+    a3 = v2 - v3
+    v0 = a0 + a2
+    v1 = a1 + a3
+    v2 = a0 - a2
+    v3 = a1 - a3
+    for mask in cutlass.range_constexpr(4):
+        m = 1 << mask
+        o0 = b3_shfl_xor_f32(v0, m)
+        o1 = b3_shfl_xor_f32(v1, m)
+        o2 = b3_shfl_xor_f32(v2, m)
+        o3 = b3_shfl_xor_f32(v3, m)
+        if (lane & Int32(m)) != Int32(0):
+            v0 = o0 - v0
+            v1 = o1 - v1
+            v2 = o2 - v2
+            v3 = o3 - v3
+        else:
+            v0 = v0 + o0
+            v1 = v1 + o1
+            v2 = v2 + o2
+            v3 = v3 + o3
+    inv = Float32(0.125)
+    return v0 * inv, v1 * inv, v2 * inv, v3 * inv
+
+
+@cute.jit
+def b3_had128_or_64_warp4(
+    v0: Float32, v1: Float32, v2: Float32, v3: Float32, lane: Int32, is_full_128
+):
+    """Shared 4-stage butterfly + single conditional mask=16 stage: exact FWHT-128 if is_full_128 else FWHT-64."""
+    a0 = v0 + v1
+    a1 = v0 - v1
+    a2 = v2 + v3
+    a3 = v2 - v3
+    v0 = a0 + a2
+    v1 = a1 + a3
+    v2 = a0 - a2
+    v3 = a1 - a3
+    for mask in cutlass.range_constexpr(4):
+        m = 1 << mask
+        o0 = b3_shfl_xor_f32(v0, m)
+        o1 = b3_shfl_xor_f32(v1, m)
+        o2 = b3_shfl_xor_f32(v2, m)
+        o3 = b3_shfl_xor_f32(v3, m)
+        if (lane & Int32(m)) != Int32(0):
+            v0 = o0 - v0
+            v1 = o1 - v1
+            v2 = o2 - v2
+            v3 = o3 - v3
+        else:
+            v0 = v0 + o0
+            v1 = v1 + o1
+            v2 = v2 + o2
+            v3 = v3 + o3
+    inv = Float32(0.125)
+    if is_full_128:
+        o0 = b3_shfl_xor_f32(v0, 16)
+        o1 = b3_shfl_xor_f32(v1, 16)
+        o2 = b3_shfl_xor_f32(v2, 16)
+        o3 = b3_shfl_xor_f32(v3, 16)
+        if (lane & Int32(16)) != Int32(0):
+            v0 = o0 - v0
+            v1 = o1 - v1
+            v2 = o2 - v2
+            v3 = o3 - v3
+        else:
+            v0 = v0 + o0
+            v1 = v1 + o1
+            v2 = v2 + o2
+            v3 = v3 + o3
+        inv = Float32(0.08838834764831845)
+    return v0 * inv, v1 * inv, v2 * inv, v3 * inv
+
+
+@cute.jit
 def b3_k32_perm_warp4(p0: Float32, p1: Float32, p2: Float32, p3: Float32, lane: Int32):
     block = lane >> Int32(3)
     word = lane & Int32(7)
