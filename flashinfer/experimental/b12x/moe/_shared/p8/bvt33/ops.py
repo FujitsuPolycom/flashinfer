@@ -1375,3 +1375,540 @@ __all__ = [
     "bvt33_unpack_qmma_pair8k",
     "create_l2_evict_first_policy",
 ]
+
+
+# =============================================================================
+# 4. Frozen Coalition HYB-8K-D2 / HYB-4K-D4 (4x32) Zero-Shuffle D=64 Ring Ops
+# =============================================================================
+
+HYB4X32_RATE_SB32_BYTES = {0: 192, 1: 256, 3: 320, 5: 384, 6: 448, 7: 512, 8: 640, 12: 576}
+HYB4X32_RATE_SBITS = {0: 10, 1: 10, 3: 10, 5: 10, 6: 9, 7: 8}
+HYB4X32_RATE_WINBITS = {0: 13, 1: 14, 3: 15, 5: 16, 6: 16, 7: 16}
+
+
+@cute.jit
+def _hyb4x32_sb32_bytes_dyn(rate: Int32) -> Int64:
+    """Return exact (N=32, K=32) tile stride (64 * K_STEP bytes) for hyb_4x32 rate_id."""
+    res = Int64(512)
+    if rate == Int32(0):
+        res = Int64(192)
+    elif rate == Int32(1):
+        res = Int64(256)
+    elif rate == Int32(3):
+        res = Int64(320)
+    elif rate == Int32(5):
+        res = Int64(384)
+    elif rate == Int32(6):
+        res = Int64(448)
+    elif rate == Int32(8):
+        res = Int64(640)
+    elif rate == Int32(12):
+        res = Int64(576)
+    return res
+
+
+@dsl_user_op
+def b33_hyb_d2_decode_u16(
+    win: Uint32,
+    s_lut: Uint32,
+    win_mask: cutlass.Constexpr[int],
+    sr: cutlass.Constexpr[int],
+    lb: cutlass.Constexpr[int],
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """HYB-8K-D2 pair decode: 1 IMAD + quadrant LUT + 2 independent sign bits (ZERO PRMT!)."""
+    wm = int(win_mask)
+    srb = int(sr) - 1
+    bm = ((1 << int(lb)) - 1) << 1
+    asm = (
+        "{\n"
+        "  .reg .u32 h, idx, p, sgn;\n"
+        "  .reg .u16 q;\n"
+        f"  and.b32 idx, $1, {wm};\n"
+        "  mad.lo.u32 h, idx, 0x61C86A4D, 0x85EBCA6B;\n"
+        f"  shr.u32 idx, h, {srb}; and.b32 idx, idx, {bm}; add.u32 idx, $2, idx;\n"
+        "  ld.shared.u16 q, [idx];\n"
+        "  cvt.u32.u16 p, q;\n"
+        "  shr.u32 sgn, h, 30; mul.lo.u32 sgn, sgn, 0x4080;\n"
+        "  lop3.b32 $0, p, sgn, 0x8080, 0x78;\n"
+        "}"
+    )
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(win).ir_value(loc=loc, ip=ip), Uint32(s_lut).ir_value(loc=loc, ip=ip)],
+            asm,
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b33_hyb_d2_unpack_2pairs_qmma(
+    w0: Uint32,
+    w1: Uint32,
+    s_lut: Uint32,
+    win_mask: cutlass.Constexpr[int],
+    srb: cutlass.Constexpr[int],
+    bm: cutlass.Constexpr[int],
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Fused 2-pair HYB-8K-D2 unpack -> 1x u32 (4 E4M3 weights) for QMMA with ZERO PRMT!"""
+    wm = int(win_mask)
+    srb_i = int(srb)
+    bm_i = int(bm)
+    asm = (
+        "{\n"
+        "  .reg .u32 h0, h1, t0, t1, p0;\n"
+        "  .reg .u16 q0, q1;\n"
+        f"  and.b32 t0, $1, {wm};\n"
+        f"  and.b32 t1, $2, {wm};\n"
+        "  mad.lo.u32 h0, t0, 0x61C86A4D, 0x85EBCA6B;\n"
+        "  mad.lo.u32 h1, t1, 0x61C86A4D, 0x85EBCA6B;\n"
+        f"  shr.u32 t0, h0, {srb_i}; and.b32 t0, t0, {bm_i}; add.u32 t0, $3, t0;\n"
+        f"  shr.u32 t1, h1, {srb_i}; and.b32 t1, t1, {bm_i}; add.u32 t1, $3, t1;\n"
+        "  ld.shared.u16 q0, [t0];\n"
+        "  ld.shared.u16 q1, [t1];\n"
+        "  shr.u32 h0, h0, 30; mul.lo.u32 t0, h0, 0x4080;\n"
+        "  shr.u32 h1, h1, 30; mad.lo.u32 t0, h1, 0x40800000, t0;\n"
+        "  mov.b32 p0, {q0, q1};\n"
+        "  lop3.b32 $0, p0, t0, 0x80808080, 0x78;\n"
+        "}"
+    )
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(w0).ir_value(loc=loc, ip=ip),
+                Uint32(w1).ir_value(loc=loc, ip=ip),
+                Uint32(s_lut).ir_value(loc=loc, ip=ip),
+            ],
+            asm,
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def _ld_u32_ring(
+    ring_ptr: Int64,
+    idx: Int32,
+    l2_policy: Uint64,
+    use_noalloc: cutlass.Constexpr[bool],
+) -> Uint32:
+    addr = ring_ptr + (Int64(idx) << Int64(2))
+    if cutlass.const_expr(use_noalloc):
+        return b33_ld_na_evict_u32(addr, l2_policy)
+    return b3_ld_cs_u32(addr)
+
+
+@cute.jit
+def _ld_v2_ring(ring_ptr: Int64, idx: Int32, l2_policy: Uint64, use_noalloc: cutlass.Constexpr[bool]):
+    addr = ring_ptr + (Int64(idx) << Int64(2))
+    if cutlass.const_expr(use_noalloc):
+        return b33_ld_na_evict_v2_u32(addr, l2_policy)
+    return b3_ld_cs_v2_u32(addr)
+
+
+@cute.jit
+def _ld_v4_ring(ring_ptr: Int64, idx: Int32, l2_policy: Uint64, use_noalloc: cutlass.Constexpr[bool]):
+    addr = ring_ptr + (Int64(idx) << Int64(2))
+    if cutlass.const_expr(use_noalloc):
+        return b33_ld_na_evict_v4_u32(addr, l2_policy)
+    return b3_ld_cs_v4_u32(addr)
+
+
+@cute.jit
+def bvt33_load_slice_4x32_const(
+    ring_ptr: Int64,
+    t4: Int32,
+    rate: cutlass.Constexpr[int],
+    l2_policy: Uint64,
+    use_noalloc: cutlass.Constexpr[bool] = True,
+):
+    """Load one lane's zero-shuffle 16-pair Slice4x32 (<=5 u32 regs) with vectorized LDG.E.64/128."""
+    k_step = P8K_RATE_KSTEP[int(rate)]
+    s_bits = HYB4X32_RATE_SBITS[int(rate)]
+    ring_words = 2 * k_step
+    lane_bits = 16 * k_step
+    need_bits = 16 * k_step + s_bits
+    need_u32 = (need_bits + 31) // 32
+    bit_start = t4 * Int32(lane_bits)
+    w0 = bit_start >> Int32(5)
+    # R400 (k=8, ring_words=16): w0 in {0,4,8,12} is 16B-aligned -> 1x LDG.E.128 + 1x LDG.E.32!
+    if cutlass.const_expr(k_step == 8 and need_u32 == 5):
+        u0, u1, u2, u3 = _ld_v4_ring(ring_ptr, w0, l2_policy, use_noalloc)
+        idx4 = w0 + Int32(4)
+        idx4 = (idx4 - Int32(16)) if idx4 >= Int32(16) else idx4
+        u4 = _ld_u32_ring(ring_ptr, idx4, l2_policy, use_noalloc)
+        return (u0, u1, u2, u3, u4)
+    # R200 (k=4, ring_words=8): w0 in {0,2,4,6} is 8B-aligned -> 1x LDG.E.64 + 1x LDG.E.32!
+    if cutlass.const_expr(k_step == 4 and need_u32 == 3):
+        u0, u1 = _ld_v2_ring(ring_ptr, w0, l2_policy, use_noalloc)
+        idx2 = w0 + Int32(2)
+        idx2 = (idx2 - Int32(8)) if idx2 >= Int32(8) else idx2
+        u2 = _ld_u32_ring(ring_ptr, idx2, l2_policy, use_noalloc)
+        return (u0, u1, u2)
+    if cutlass.const_expr((lane_bits & 31) == 0):
+        out = []
+        for i in cutlass.range_constexpr(need_u32):
+            idx = w0 + Int32(i)
+            idx = (idx - Int32(ring_words)) if idx >= Int32(ring_words) else idx
+            out.append(_ld_u32_ring(ring_ptr, idx, l2_policy, use_noalloc))
+        return tuple(out)
+    else:
+        load_u32 = (need_bits + 16 + 31) // 32
+        raw = []
+        for i in cutlass.range_constexpr(load_u32):
+            idx = w0 + Int32(i)
+            idx = (idx - Int32(ring_words)) if idx >= Int32(ring_words) else idx
+            raw.append(_ld_u32_ring(ring_ptr, idx, l2_policy, use_noalloc))
+        shift16 = (t4 & Int32(1)) != Int32(0)
+        out = []
+        for i in cutlass.range_constexpr(need_u32):
+            sh = b3_shf_r(raw[i], raw[i + 1], 16)
+            out.append(sh if shift16 else raw[i])
+        return tuple(out)
+
+
+@cute.jit
+def _extract_4x32_win(
+    sl,
+    p_idx: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+) -> Uint32:
+    k_step = P8K_RATE_KSTEP[int(rate)]
+    win_bits = HYB4X32_RATE_WINBITS[int(rate)]
+    bpos = int(p_idx) * k_step
+    wi = bpos >> 5
+    sh = bpos & 31
+    if cutlass.const_expr(sh == 0):
+        return sl[wi]
+    if cutlass.const_expr(sh + win_bits <= 32):
+        return sl[wi] >> Uint32(sh)
+    return b3_shf_r(sl[wi], sl[wi + 1], sh)
+
+
+@cute.jit
+def bvt33_unpack_4x32_qmma_ni(
+    sl,
+    s_lut: Uint32,
+    ni: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
+):
+    """Decode row ni (0..3) from Slice4x32 -> (b0, b1) u32 pair for m16n8k32 QMMA."""
+    win_bits = HYB4X32_RATE_WINBITS[int(rate)]
+    win_mask = (1 << win_bits) - 1
+    p0_idx = int(ni) * 4
+    w0 = _extract_4x32_win(sl, p0_idx + 0, rate)
+    w1 = _extract_4x32_win(sl, p0_idx + 1, rate)
+    w2 = _extract_4x32_win(sl, p0_idx + 2, rate)
+    w3 = _extract_4x32_win(sl, p0_idx + 3, rate)
+    if cutlass.const_expr(str(sign_xor_mode) == "pair_msb_swap"):
+        eff_entries = 2048 if int(lut_entries) >= 4096 else int(lut_entries)
+        lb = eff_entries.bit_length() - 1
+        srb = 28 - lb
+        bm = (eff_entries - 1) << 1
+        b0 = b33_hyb_unpack_2pairs_qmma(w0, w1, s_lut, win_mask, srb, bm)
+        b1 = b33_hyb_unpack_2pairs_qmma(w2, w3, s_lut, win_mask, srb, bm)
+        return b0, b1
+    else:
+        eff_entries = int(lut_entries)
+        lb = eff_entries.bit_length() - 1
+        srb = 29 - lb
+        bm = (eff_entries - 1) << 1
+        b0 = b33_hyb_d2_unpack_2pairs_qmma(w0, w1, s_lut, win_mask, srb, bm)
+        b1 = b33_hyb_d2_unpack_2pairs_qmma(w2, w3, s_lut, win_mask, srb, bm)
+        return b0, b1
+
+
+@cute.jit
+def bvt33_dot_4x32_h2x4_ni(
+    sl,
+    s_lut: Uint32,
+    x0: Uint32,
+    x1: Uint32,
+    x2: Uint32,
+    x3: Uint32,
+    ni: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
+) -> Float32:
+    """Decode row ni (0..3) from Slice4x32 and compute native half2x4 FMA dot -> FP32."""
+    win_bits = HYB4X32_RATE_WINBITS[int(rate)]
+    win_mask = (1 << win_bits) - 1
+    p0_idx = int(ni) * 4
+    w0 = _extract_4x32_win(sl, p0_idx + 0, rate)
+    w1 = _extract_4x32_win(sl, p0_idx + 1, rate)
+    w2 = _extract_4x32_win(sl, p0_idx + 2, rate)
+    w3 = _extract_4x32_win(sl, p0_idx + 3, rate)
+    if cutlass.const_expr(str(sign_xor_mode) == "pair_msb_swap"):
+        eff_entries = 2048 if int(lut_entries) >= 4096 else int(lut_entries)
+        lb = eff_entries.bit_length() - 1
+        sr = 29 - lb
+        p0 = b33_hyb_octant_decode_u16(w0, s_lut, win_mask, sr, lb)
+        p1 = b33_hyb_octant_decode_u16(w1, s_lut, win_mask, sr, lb)
+        p2 = b33_hyb_octant_decode_u16(w2, s_lut, win_mask, sr, lb)
+        p3 = b33_hyb_octant_decode_u16(w3, s_lut, win_mask, sr, lb)
+    else:
+        eff_entries = int(lut_entries)
+        lb = eff_entries.bit_length() - 1
+        sr = 30 - lb
+        p0 = b33_hyb_d2_decode_u16(w0, s_lut, win_mask, sr, lb)
+        p1 = b33_hyb_d2_decode_u16(w1, s_lut, win_mask, sr, lb)
+        p2 = b33_hyb_d2_decode_u16(w2, s_lut, win_mask, sr, lb)
+        p3 = b33_hyb_d2_decode_u16(w3, s_lut, win_mask, sr, lb)
+    return b33_e4m3x2x4_dot_h2x4_f32(p0, p1, p2, p3, x0, x1, x2, x3)
+
+
+# =============================================================================
+# 6. Frozen-ABI Candidate: Warp-Striped (N32, K64) Superblock (2 x blk_K=32 rings)
+#    SB_BYTES = 128 * k_step = {384, 512, 640, 768, 896, 1024} B (128B-aligned)
+#    Schedule: rate_ids=[0,1,3,5,6,7], k_step=[3,4,5,6,7,8], s_bits=[11,11,11,10,10,10]
+#    Window L = s_bits + k_step = [14, 15, 16, 16, 17, 18] (100% uint32 clean!)
+#    sign_xor_mode = "hash_msb_d2" (h[30]->bit 7, h[31]->bit 15 via LOP3 0x78)
+# =============================================================================
+
+N32K64_RATE_IDS = (0, 1, 3, 5, 6, 7)
+N32K64_RATE_KSTEP = {0: 3, 1: 4, 3: 5, 5: 6, 6: 7, 7: 8}
+N32K64_RATE_SBITS = {0: 11, 1: 11, 3: 11, 5: 10, 6: 9, 7: 8}
+N32K64_RATE_WINBITS = {0: 14, 1: 15, 3: 16, 5: 16, 6: 16, 7: 16}
+N32K64_RATE_SB_BYTES = {0: 384, 1: 512, 3: 640, 5: 768, 6: 896, 7: 1024, 8: 1280, 12: 1152}
+
+
+@dsl_user_op
+def b33_shfl_idx_u32(
+    val: Uint32, src_lane: Int32, *, loc=None, ip=None
+) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(val).ir_value(loc=loc, ip=ip), Int32(src_lane).ir_value(loc=loc, ip=ip)],
+            "shfl.sync.idx.b32 $0, $1, $2, 0x1f, 0xffffffff;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def bvt33_load_n32k64_const(
+    sb_ptr: Int64,
+    lane: Int32,
+    rate: cutlass.Constexpr[int],
+    l2_policy: Uint64,
+    use_noalloc: cutlass.Constexpr[bool] = True,
+):
+    """Coalesced warp-striped (N32, K64) superblock load + 1 early shfl.sync.idx.b32 halo grab.
+
+    ZERO LDG.U16! Uses 128B-aligned coalesced LDG.E.128 (v4) on R200..R400:
+      R150 (384B):  v2 @ [0..255] + u32 @ [256..383]
+      R200 (512B):  v4 @ [0..511]
+      R250 (640B):  v4 @ [0..511] + u32 @ [512..639]
+      R300 (768B):  v4 @ [0..511] + v2  @ [512..767]
+      R350 (896B):  v4 @ [0..511] + v2  @ [512..767] + u32 @ [768..895]
+      R400 (1024B): v4 @ [0..511] + v4  @ [512..1023]
+    Returns (sl_a, sl_b) where sl_a is bit-0 aligned for k32_a and sl_b is bit-0 (even k_step)
+    or bit-16 (odd k_step) aligned for independent k32_b.
+    """
+    r = int(rate)
+    l64 = Int64(lane)
+    src_lane = (lane & Int32(0x1C)) | ((lane + Int32(1)) & Int32(3))
+    if cutlass.const_expr(r == RATE_150):
+        # k_step=3 (odd, m=1): W=(w0, w1, w2)
+        if cutlass.const_expr(use_noalloc):
+            w0, w1 = b33_ld_na_evict_v2_u32(sb_ptr + (l64 << Int64(3)), l2_policy)
+            w2 = b33_ld_na_evict_u32(sb_ptr + Int64(256) + (l64 << Int64(2)), l2_policy)
+        else:
+            w0, w1 = b3_ld_cs_v2_u32(sb_ptr + (l64 << Int64(3)))
+            w2 = b3_ld_cs_u32(sb_ptr + Int64(256) + (l64 << Int64(2)))
+        ab0 = b3_prmt(w0, w1, Uint32(0x7610))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        a1 = b3_prmt(w1, halo_ab, Uint32(0x5410))
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, a1), (w1, w2, halo_b)
+    elif cutlass.const_expr(r == RATE_200):
+        # k_step=4 (even, h=2): W=(w0, w1, w2, w3)
+        if cutlass.const_expr(use_noalloc):
+            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
+        else:
+            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
+        ab0 = b3_prmt(w0, w2, Uint32(0x5410))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        halo_a = halo_ab & Uint32(0xFFFF)
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, w1, halo_a), (w2, w3, halo_b)
+    elif cutlass.const_expr(r == RATE_250):
+        # k_step=5 (odd, m=2): W=(w0, w1, w2, w3, w4)
+        if cutlass.const_expr(use_noalloc):
+            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
+            w4 = b33_ld_na_evict_u32(sb_ptr + Int64(512) + (l64 << Int64(2)), l2_policy)
+        else:
+            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4 = b3_ld_cs_u32(sb_ptr + Int64(512) + (l64 << Int64(2)))
+        ab0 = b3_prmt(w0, w2, Uint32(0x7610))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        a2 = b3_prmt(w2, halo_ab, Uint32(0x5410))
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, w1, a2), (w2, w3, w4, halo_b)
+    elif cutlass.const_expr(r == RATE_300):
+        # k_step=6 (even, h=3): W=(w0, w1, w2, w3, w4, w5)
+        if cutlass.const_expr(use_noalloc):
+            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
+            w4, w5 = b33_ld_na_evict_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)), l2_policy)
+        else:
+            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4, w5 = b3_ld_cs_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)))
+        ab0 = b3_prmt(w0, w3, Uint32(0x5410))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        halo_a = halo_ab & Uint32(0xFFFF)
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, w1, w2, halo_a), (w3, w4, w5, halo_b)
+    elif cutlass.const_expr(r == RATE_350):
+        # k_step=7 (odd, m=3): W=(w0, w1, w2, w3, w4, w5, w6)
+        if cutlass.const_expr(use_noalloc):
+            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
+            w4, w5 = b33_ld_na_evict_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)), l2_policy)
+            w6 = b33_ld_na_evict_u32(sb_ptr + Int64(768) + (l64 << Int64(2)), l2_policy)
+        else:
+            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4, w5 = b3_ld_cs_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)))
+            w6 = b3_ld_cs_u32(sb_ptr + Int64(768) + (l64 << Int64(2)))
+        ab0 = b3_prmt(w0, w3, Uint32(0x7610))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        a3 = b3_prmt(w3, halo_ab, Uint32(0x5410))
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, w1, w2, a3), (w3, w4, w5, w6, halo_b)
+    else:
+        # RATE_400_RAW: k_step=8 (even, h=4): W=(w0..w7)
+        if cutlass.const_expr(use_noalloc):
+            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
+            w4, w5, w6, w7 = b33_ld_na_evict_v4_u32(sb_ptr + Int64(512) + (l64 << Int64(4)), l2_policy)
+        else:
+            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4, w5, w6, w7 = b3_ld_cs_v4_u32(sb_ptr + Int64(512) + (l64 << Int64(4)))
+        ab0 = b3_prmt(w0, w4, Uint32(0x5410))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        halo_a = halo_ab & Uint32(0xFFFF)
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, w1, w2, w3, halo_a), (w4, w5, w6, w7, halo_b)
+
+
+@cute.jit
+def _extract_n32k64_win(
+    sl,
+    p_idx: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+    base_bit: cutlass.Constexpr[int] = 0,
+) -> Uint32:
+    """Extract L-bit window (L up to 18) in full uint32 from warp-striped slice tuple."""
+    k_step = N32K64_RATE_KSTEP[int(rate)]
+    win_bits = N32K64_RATE_WINBITS[int(rate)]
+    bpos = int(base_bit) + int(p_idx) * k_step
+    wi = bpos >> 5
+    sh = bpos & 31
+    if cutlass.const_expr(sh == 0):
+        return sl[wi]
+    if cutlass.const_expr(sh + win_bits <= 32):
+        return sl[wi] >> Uint32(sh)
+    return b3_shf_r(sl[wi], sl[wi + 1], sh)
+
+
+@cute.jit
+def bvt33_unpack_n32k64_qmma_ni(
+    sl,
+    s_lut: Uint32,
+    ni: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+    base_bit: cutlass.Constexpr[int] = 0,
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "hash_msb_d2",
+):
+    """Decode row ni (0..3) from N32K64 slice -> (b0, b1) u32 pair for m16n8k32 QMMA."""
+    win_bits = N32K64_RATE_WINBITS[int(rate)]
+    win_mask = (1 << win_bits) - 1
+    p0_idx = int(ni) * 4
+    w0 = _extract_n32k64_win(sl, p0_idx + 0, rate, base_bit)
+    w1 = _extract_n32k64_win(sl, p0_idx + 1, rate, base_bit)
+    w2 = _extract_n32k64_win(sl, p0_idx + 2, rate, base_bit)
+    w3 = _extract_n32k64_win(sl, p0_idx + 3, rate, base_bit)
+    if cutlass.const_expr(str(sign_xor_mode) == "pair_msb_swap"):
+        eff_entries = 2048 if int(lut_entries) >= 4096 else int(lut_entries)
+        lb = eff_entries.bit_length() - 1
+        srb = 28 - lb
+        bm = (eff_entries - 1) << 1
+        b0 = b33_hyb_unpack_2pairs_qmma(w0, w1, s_lut, win_mask, srb, bm)
+        b1 = b33_hyb_unpack_2pairs_qmma(w2, w3, s_lut, win_mask, srb, bm)
+        return b0, b1
+    else:
+        # Explicit sign_xor_mode == "hash_msb_d2": h[30]->bit 7, h[31]->bit 15 via LOP3 0x78
+        eff_entries = int(lut_entries)
+        lb = eff_entries.bit_length() - 1
+        srb = 29 - lb
+        bm = (eff_entries - 1) << 1
+        b0 = b33_hyb_d2_unpack_2pairs_qmma(w0, w1, s_lut, win_mask, srb, bm)
+        b1 = b33_hyb_d2_unpack_2pairs_qmma(w2, w3, s_lut, win_mask, srb, bm)
+        return b0, b1
+
+
+@cute.jit
+def bvt33_dot_n32k64_h2x4_ni(
+    sl,
+    s_lut: Uint32,
+    x0: Uint32,
+    x1: Uint32,
+    x2: Uint32,
+    x3: Uint32,
+    ni: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+    base_bit: cutlass.Constexpr[int] = 0,
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "hash_msb_d2",
+) -> Float32:
+    """Decode row ni (0..3) from N32K64 slice and compute native half2x4 FMA dot -> FP32."""
+    win_bits = N32K64_RATE_WINBITS[int(rate)]
+    win_mask = (1 << win_bits) - 1
+    p0_idx = int(ni) * 4
+    w0 = _extract_n32k64_win(sl, p0_idx + 0, rate, base_bit)
+    w1 = _extract_n32k64_win(sl, p0_idx + 1, rate, base_bit)
+    w2 = _extract_n32k64_win(sl, p0_idx + 2, rate, base_bit)
+    w3 = _extract_n32k64_win(sl, p0_idx + 3, rate, base_bit)
+    if cutlass.const_expr(str(sign_xor_mode) == "pair_msb_swap"):
+        eff_entries = 2048 if int(lut_entries) >= 4096 else int(lut_entries)
+        lb = eff_entries.bit_length() - 1
+        sr = 29 - lb
+        p0 = b33_hyb_octant_decode_u16(w0, s_lut, win_mask, sr, lb)
+        p1 = b33_hyb_octant_decode_u16(w1, s_lut, win_mask, sr, lb)
+        p2 = b33_hyb_octant_decode_u16(w2, s_lut, win_mask, sr, lb)
+        p3 = b33_hyb_octant_decode_u16(w3, s_lut, win_mask, sr, lb)
+    else:
+        # Explicit sign_xor_mode == "hash_msb_d2": h[30]->bit 7, h[31]->bit 15 via LOP3 0x78
+        eff_entries = int(lut_entries)
+        lb = eff_entries.bit_length() - 1
+        sr = 30 - lb
+        p0 = b33_hyb_d2_decode_u16(w0, s_lut, win_mask, sr, lb)
+        p1 = b33_hyb_d2_decode_u16(w1, s_lut, win_mask, sr, lb)
+        p2 = b33_hyb_d2_decode_u16(w2, s_lut, win_mask, sr, lb)
+        p3 = b33_hyb_d2_decode_u16(w3, s_lut, win_mask, sr, lb)
+    return b33_e4m3x2x4_dot_h2x4_f32(p0, p1, p2, p3, x0, x1, x2, x3)

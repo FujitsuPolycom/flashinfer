@@ -14,14 +14,15 @@ import torch
 
 from b12x.moe._shared.kernels.activations import GATED_RELU2
 
-_BVT3_KMIX = 0x9E3779B1
+_BVT3_KMIX = 0xCB622CEC
 _BVT3_KADD = 0x85EBCA6B
 
 CODEC_CONTRACT_PAIR_E4M3_V1 = "bvt_pair_e4m3_v1"
 MIN_LUT_ENTRIES = 16
 MAX_LUT_ENTRIES = 16384
 MAX_LUT_BYTES = MAX_LUT_ENTRIES * 2  # 32 KiB
-SIGN_XOR_MODES: frozenset[str] = frozenset({"pair_msb", "none", "hyb_octant", "hyb_octant_dual2"})
+TILE_LAYOUTS: frozenset[str] = frozenset({"n16k128", "hyb_4x32", "hyb_n32k64"})
+SIGN_XOR_MODES: frozenset[str] = frozenset({"pair_msb", "pair_msb_swap", "none", "hyb_octant", "hyb_octant_dual2", "hash_msb_d2"})
 SUPPORTED_ACTIVATIONS: frozenset[str] = frozenset({"silu", GATED_RELU2, "clamped_relu2"})
 
 PAIR8K_RATE_ID_NAMES: dict[int, str] = {
@@ -240,3 +241,57 @@ def build_canonical_hyb_e4m3_octant_u16(
     u16 = (c_u8[:, 0].astype(np.uint16) | (c_u8[:, 1].astype(np.uint16) << np.uint16(8))).astype(np.uint16)
     u16.setflags(write=False)
     return u16
+
+
+@functools.lru_cache(maxsize=8)
+def build_canonical_hyb_e4m3_u16(
+    n_entries: int = 4096,
+    *,
+    is_d4: bool = False,
+    sigma: float = 16.0,
+) -> np.ndarray:
+    """Return bit-exact deterministic R2-polar E4M3x2 LUT for HYB-8K-D2 (is_d4=False) or HYB-4K-D4 (is_d4=True)."""
+    vals, codes = [], []
+    for code in range(127):
+        exp = (code >> 3) & 0xF
+        man = code & 0x7
+        v = (man / 8.0) * (2.0**-6) if exp == 0 else (1.0 + man / 8.0) * (2.0 ** (exp - 7))
+        vals.append(v)
+        codes.append(code)
+    e4m3_vals = np.array(vals, dtype=np.float64)
+
+    g = 1.32471795724474602596
+    a1, a2 = 1.0 / g, 1.0 / (g * g)
+    k = np.arange(1, int(n_entries) + 1, dtype=np.float64)
+    u_r = np.clip((0.5 + k * a1) % 1.0, 0.5 / n_entries, 1.0 - 0.5 / n_entries)
+    u_t = (0.5 + k * a2) % 1.0
+    r = float(sigma) * np.sqrt(-2.0 * np.log(1.0 - u_r))
+    theta = ((math.pi / 4.0) if is_d4 else (math.pi / 2.0)) * u_t
+    w0 = r * np.sin(theta)
+    w1 = r * np.cos(theta)
+    if is_d4:
+        w0, w1 = np.minimum(w0, w1), np.maximum(w0, w1)
+
+    def _snap(x: np.ndarray) -> np.ndarray:
+        xc = np.clip(x, 0.0, e4m3_vals[-1])
+        idx = np.clip(np.searchsorted(e4m3_vals, xc), 0, 126)
+        prev = np.maximum(idx - 1, 0)
+        return np.where(
+            np.abs(xc - e4m3_vals[prev]) <= np.abs(e4m3_vals[idx] - xc), prev, idx
+        ).astype(np.uint8)
+
+    c0 = _snap(w0)
+    c1 = _snap(w1)
+    if is_d4:
+        c0, c1 = np.minimum(c0, c1), np.maximum(c0, c1)
+    perm = np.argsort(
+        ((np.arange(int(n_entries), dtype=np.uint64) * np.uint64(0xCB622CEC)) & np.uint64(0xFFFFFFFF))
+    )
+    c0, c1 = c0[perm], c1[perm]
+    out = (c0.astype(np.uint16) | (c1.astype(np.uint16) << np.uint16(8))).astype(np.uint16)
+    out.setflags(write=False)
+    return out
+
+
+def build_canonical_hyb8k_d2_u16(n_entries: int = 4096, sigma: float = 16.0) -> np.ndarray:
+    return build_canonical_hyb_e4m3_u16(n_entries=n_entries, is_d4=False, sigma=sigma)

@@ -44,6 +44,8 @@ from b12x.moe._shared.p8.bvt33.kernels_decode import (
     M16_W2_BASE_SMEM_U32,
     Bvt33DecW1N8FusedSiluKernel,
     Bvt33DecW1N16FusedSiluKernel,
+    Bvt33DecW1N16SplitKKernel,
+    Bvt33DecW1SplitKReduceKernel,
     Bvt33DecW2FusedH128Kernel,
     Bvt33M16W1Fused4WarpKernel,
     Bvt33M16W1Fused8WarpKernel,
@@ -64,6 +66,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     CODEC_CONTRACT_PAIR_E4M3_V1,
     PAIR8K_RATE_ID_NAMES,
     SIGN_XOR_MODES,
+    TILE_LAYOUTS,
     SUPPORTED_ACTIVATIONS,
     build_canonical_pair8k_u16,
     codebook_lut_sha256,
@@ -71,7 +74,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 17
+BVT33_COMPILE_VERSION = 31
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -99,6 +102,7 @@ class Bvt33ProgramSpec:
     lut_entries: int = 4096
     per_rate_lut: bool = False
     sign_xor_mode: str = "pair_msb"
+    tile_layout: str = "n16k128"
     use_pdl: bool = True
     use_noalloc: bool = False
     dec_w1_pre_expand_x: bool = False
@@ -136,6 +140,8 @@ class Bvt33CompiledPrograms:
     cast_f32_accum: object
     reduce_topk: object
     reduce_topk_accum: object
+    dec_w1_n16_splitk: Any = None
+    dec_w1_splitk_reduce: Any = None
 
 
 @program_cache
@@ -152,6 +158,7 @@ def _compile_bvt33_bundle(
     lut_entries: int,
     per_rate_lut: bool,
     sign_xor_mode: str,
+    tile_layout: str,
     use_pdl: bool,
     use_noalloc: bool,
     dec_w1_pre_expand_x: bool,
@@ -175,6 +182,7 @@ def _compile_bvt33_bundle(
             int(lut_entries),
             bool(per_rate_lut),
             str(sign_xor_mode),
+            str(tile_layout),
             use_pdl,
             use_noalloc,
             dec_w1_pre_expand_x,
@@ -235,6 +243,7 @@ def _compile_bvt33_bundle(
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
             ),
@@ -254,6 +263,7 @@ def _compile_bvt33_bundle(
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 pre_expand_x=dec_w1_pre_expand_x,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
@@ -261,6 +271,41 @@ def _compile_bvt33_bundle(
             9,
             2,
         )
+        dec_w1_n16_splitk = None
+        dec_w1_splitk_reduce = None
+        if str(tile_layout) in ("hyb_4x32", "hyb_n32k64"):
+            dec_w1_n16_splitk = _c(
+                "dec_w1_n16_splitk",
+                Bvt33DecW1N16SplitKKernel(
+                    experts=experts,
+                    topk=topk,
+                    hidden=hidden,
+                    inter=intermediate,
+                    gated=gated,
+                    lut_entries=lut_entries,
+                    per_rate_lut=per_rate_lut,
+                    sign_xor_mode=sign_xor_mode,
+                    tile_layout=tile_layout,
+                    pre_expand_x=dec_w1_pre_expand_x,
+                    use_noalloc=use_noalloc,
+                    use_pdl=use_pdl,
+                ),
+                8,
+                3,
+            )
+            dec_w1_splitk_reduce = _c(
+                "dec_w1_splitk_reduce",
+                Bvt33DecW1SplitKReduceKernel(
+                    experts=experts,
+                    inter=intermediate,
+                    gated=gated,
+                    activation=activation,
+                    clamp_scale=clamp_scale,
+                    use_pdl=use_pdl,
+                ),
+                4,
+                2,
+            )
         dec_w2_64 = _c(
             "dec_w2_64",
             Bvt33DecW2FusedH128Kernel(
@@ -273,6 +318,7 @@ def _compile_bvt33_bundle(
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
             ),
@@ -291,6 +337,7 @@ def _compile_bvt33_bundle(
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
             ),
@@ -308,6 +355,7 @@ def _compile_bvt33_bundle(
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
                 max_rregcount=128,
@@ -327,9 +375,10 @@ def _compile_bvt33_bundle(
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
-                max_rregcount=128,
+                max_rregcount=(168 if str(tile_layout) == "hyb_n32k64" else 128),
             ),
             14,
             1,
@@ -343,6 +392,7 @@ def _compile_bvt33_bundle(
                 lut_entries=lut_entries,
                 per_rate_lut=per_rate_lut,
                 sign_xor_mode=sign_xor_mode,
+                tile_layout=tile_layout,
                 use_noalloc=use_noalloc,
                 use_pdl=use_pdl,
                 max_rregcount=int(m16_w2_max_regs),
@@ -423,6 +473,7 @@ def _compile_bvt33_bundle(
                     lut_entries=lut_entries,
                     per_rate_lut=per_rate_lut,
                     sign_xor_mode=sign_xor_mode,
+                    tile_layout=tile_layout,
                     use_noalloc=use_noalloc,
                     use_pdl=use_pdl,
                 ),
@@ -438,6 +489,7 @@ def _compile_bvt33_bundle(
                     lut_entries=lut_entries,
                     per_rate_lut=per_rate_lut,
                     sign_xor_mode=sign_xor_mode,
+                    tile_layout=tile_layout,
                     use_noalloc=use_noalloc,
                     use_pdl=use_pdl,
                 ),
@@ -480,6 +532,8 @@ def _compile_bvt33_bundle(
         route_grp_128=route_grp_128,
         dec_w1_n8=dec_w1_n8,
         dec_w1_n16=dec_w1_n16,
+        dec_w1_n16_splitk=dec_w1_n16_splitk,
+        dec_w1_splitk_reduce=dec_w1_splitk_reduce,
         dec_w2_64=dec_w2_64,
         dec_w2_32=dec_w2_32,
         m16_w1_8w=m16_w1_8w,
@@ -493,6 +547,8 @@ def _compile_bvt33_bundle(
         reduce_topk=reduce_topk,
         reduce_topk_accum=reduce_topk_accum,
     )
+    if dec_w1_n16_splitk is not None:
+        progs.extend([dec_w1_n16_splitk, dec_w1_splitk_reduce])
     return attach_programs(bundle, *progs)
 
 
@@ -512,6 +568,7 @@ def compile_bvt33_programs(
         spec.lut_entries,
         spec.per_rate_lut,
         spec.sign_xor_mode,
+        spec.tile_layout,
         spec.use_pdl,
         spec.use_noalloc,
         spec.dec_w1_pre_expand_x,
@@ -572,6 +629,7 @@ def _bvt33_scratch_layout(
     alloc("d_tile_off", max_tiles * 4)
     alloc("d_tile_cnt", max_tiles * 4)
     alloc("d_meta", 16 * 4)
+    alloc("d_w1_splitk", min(R, 16) * 4 * 2 * I * 4)
     return offsets, max(cur, BVT32_ARENA_ALIGNMENT)
 
 
@@ -620,6 +678,7 @@ class Bvt33Pair8kNativeTPMoE:
         activation: str | None = None,
         swiglu_limit: float = 10.0,
         sign_xor_mode: str | None = None,
+        tile_layout: str | None = None,
         use_pdl: bool = True,
         use_noalloc: bool = False,
         dec_w1_pre_expand_x: bool = False,
@@ -804,7 +863,23 @@ class Bvt33Pair8kNativeTPMoE:
             )
         self.sign_xor_mode = resolved_xor
 
-        allow_dual2 = resolved_xor == "hyb_octant_dual2"
+        self.tile_layout = str(
+            tile_layout
+            if tile_layout is not None
+            else metadata.get("tile_layout", "n16k128")
+        ).strip()
+        if self.tile_layout not in TILE_LAYOUTS:
+            raise ValueError(
+                f"Unsupported tile_layout={self.tile_layout!r}; expected one of {sorted(TILE_LAYOUTS)}"
+            )
+        if self.tile_layout == "hyb_n32k64" and resolved_xor not in ("hash_msb_d2", "pair_msb_swap"):
+            raise ValueError(
+                f"tile_layout='hyb_n32k64' requires explicit sign_xor_mode in ('hash_msb_d2', 'pair_msb_swap'); "
+                f"got {resolved_xor!r} (do NOT overload 'pair_msb')"
+            )
+        allow_dual2 = (resolved_xor == "hyb_octant_dual2") or (
+            self.tile_layout in ("hyb_4x32", "hyb_n32k64") and resolved_xor == "pair_msb_swap"
+        )
         w1_rates = validate_pair8k_expert_rates(
             self.w1_expert_rates, label="w1_expert_rates", allow_dual2=allow_dual2
         )
@@ -906,6 +981,7 @@ class Bvt33Pair8kNativeTPMoE:
             lut_entries=self.lut_entries,
             per_rate_lut=self.per_rate_lut,
             sign_xor_mode=self.sign_xor_mode,
+            tile_layout=self.tile_layout,
             use_pdl=self.use_pdl,
             use_noalloc=self.use_noalloc,
             dec_w1_pre_expand_x=self.dec_w1_pre_expand_x,
@@ -1032,6 +1108,7 @@ class Bvt33Pair8kNativeTPMoE:
         force_regime: int = -1,
         force_m16_w1: str = "",
         force_dec_n_rep: int = 0,
+        force_dec_split_k: int = 0,
     ) -> torch.Tensor:
         validate_reserve_sms(reserve_sms)
         M = int(topk_ids.shape[0])
@@ -1127,7 +1204,7 @@ class Bvt33Pair8kNativeTPMoE:
 
             if regime == 0:
                 p_act = _ptr(v("d_act_raw"))
-                if force_dec_n_rep < 0 or (force_dec_n_rep == 0 and R <= 16):
+                if self.tile_layout not in ("hyb_4x32", "hyb_n32k64") and (force_dec_n_rep < 0 or (force_dec_n_rep == 0 and R <= 16)):
                     # M=1..2 (R<=16): N=8 maximizes CTA wave balance across mixed rates
                     progs.dec_w1_n8(
                         p_w1c,
@@ -1143,22 +1220,54 @@ class Bvt33Pair8kNativeTPMoE:
                         stream,
                     )
                 else:
-                    # M=3..6 (R=24..48): N=16 rep=1 beats N=8 by -10% on GB202
                     rep_w1 = int(force_dec_n_rep) if force_dec_n_rep > 0 else 1
-                    progs.dec_w1_n16(
-                        p_w1c,
-                        p_w1o,
-                        p_w1r,
-                        p_w1s,
-                        p_lut,
-                        p_pa,
-                        p_sf,
-                        p_ids,
-                        p_act,
-                        Int32(R),
-                        Int32(rep_w1),
-                        stream,
-                    )
+                    split_k_w1 = int(force_dec_split_k)
+                    if split_k_w1 <= 0 and self.tile_layout in ("hyb_4x32", "hyb_n32k64") and R <= 16 and rep_w1 == 1:
+                        gx = (self.intermediate + 31) // 32
+                        if gx * R < eff_sms:
+                            split_k_w1 = 4 if (gx * R * 2 < eff_sms and (self.hidden // 64) >= 8) else 2
+                        else:
+                            split_k_w1 = 1
+                    if split_k_w1 > 1 and progs.dec_w1_n16_splitk is not None and R <= 16:
+                        p_sk = _ptr(v("d_w1_splitk"))
+                        progs.dec_w1_n16_splitk(
+                            p_w1c,
+                            p_w1o,
+                            p_w1r,
+                            p_lut,
+                            p_pa,
+                            p_sf,
+                            p_ids,
+                            p_sk,
+                            Int32(R),
+                            Int32(rep_w1),
+                            Int32(min(split_k_w1, 4)),
+                            stream,
+                        )
+                        progs.dec_w1_splitk_reduce(
+                            p_sk,
+                            p_w1s,
+                            p_ids,
+                            p_act,
+                            Int32(R),
+                            Int32(min(split_k_w1, 4)),
+                            stream,
+                        )
+                    else:
+                        progs.dec_w1_n16(
+                            p_w1c,
+                            p_w1o,
+                            p_w1r,
+                            p_w1s,
+                            p_lut,
+                            p_pa,
+                            p_sf,
+                            p_ids,
+                            p_act,
+                            Int32(R),
+                            Int32(rep_w1),
+                            stream,
+                        )
 
                 n64_tiles = self.hidden // 64
                 if force_dec_n_rep <= 0 and R <= 8:
@@ -1471,6 +1580,7 @@ class Bvt33Pair8kNativeTPMoE:
         force_regime: int = -1,
         force_m16_w1: str = "",
         force_dec_n_rep: int = 0,
+        force_dec_split_k: int = 0,
     ) -> torch.Tensor:
         del config
         validate_reserve_sms(reserve_sms)
