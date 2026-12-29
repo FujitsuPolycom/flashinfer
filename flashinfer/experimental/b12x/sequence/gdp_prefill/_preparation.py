@@ -22,7 +22,15 @@ from ._impl import (
 from ._tuning import GdpPrefillConfig, GdpPrefillQuery, TUNING
 
 _INVOCATION_FIELDS = frozenset(
-    ("a_dtype", "b_dtype", "a_log_dtype", "dt_bias_dtype", "state_indices_dtype")
+    (
+        "a_dtype",
+        "b_dtype",
+        "a_log_dtype",
+        "dt_bias_dtype",
+        "state_indices_dtype",
+        "conv_weight_dtype",
+        "conv_bias_dtype",
+    )
 )
 
 
@@ -33,38 +41,46 @@ def invocation_from_tensors(
     initial_state_indices: torch.Tensor,
     A_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
     **unused,
 ) -> FrozenMapping:
     """Extract parameter and index dtypes that specialize GDP prefill kernels."""
     del unused
-    return FrozenMapping(
-        {
-            "a_dtype": str(a.dtype).removeprefix("torch."),
-            "b_dtype": str(b.dtype).removeprefix("torch."),
-            "a_log_dtype": (
-                "float32" if A_log is None else str(A_log.dtype).removeprefix("torch.")
-            ),
-            "dt_bias_dtype": (
-                "float32"
-                if dt_bias is None
-                else str(dt_bias.dtype).removeprefix("torch.")
-            ),
-            "state_indices_dtype": str(initial_state_indices.dtype).removeprefix(
-                "torch."
-            ),
-        }
-    )
+    payload: dict[str, object] = {
+        "a_dtype": str(a.dtype).removeprefix("torch."),
+        "b_dtype": str(b.dtype).removeprefix("torch."),
+        "a_log_dtype": (
+            "float32" if A_log is None else str(A_log.dtype).removeprefix("torch.")
+        ),
+        "dt_bias_dtype": (
+            "float32" if dt_bias is None else str(dt_bias.dtype).removeprefix("torch.")
+        ),
+        "state_indices_dtype": str(initial_state_indices.dtype).removeprefix("torch."),
+    }
+    if conv_weight is not None or conv_bias is not None:
+        payload["conv_weight_dtype"] = (
+            "bfloat16"
+            if conv_weight is None
+            else str(conv_weight.dtype).removeprefix("torch.")
+        )
+        payload["conv_bias_dtype"] = (
+            None if conv_bias is None else str(conv_bias.dtype).removeprefix("torch.")
+        )
+    return FrozenMapping(payload)
 
 
 def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> GdpPrefillQuery:
     if set(invocation) - _INVOCATION_FIELDS:
         raise ValueError("unknown GDP prefill invocation metadata")
-    defaults = {
+    defaults: dict[str, object] = {
         "a_dtype": "bfloat16" if caps.fused_gate else "float32",
         "b_dtype": "bfloat16" if caps.fused_gate else "float32",
         "a_log_dtype": "float32",
         "dt_bias_dtype": "float32",
         "state_indices_dtype": "int32",
+        "conv_weight_dtype": "bfloat16",
+        "conv_bias_dtype": None,
     }
     defaults.update(dict(invocation))
     return GdpPrefillQuery(
@@ -77,6 +93,8 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> GdpPrefillQuery:
         fused_gate=caps.fused_gate,
         checkpoint_export=caps.checkpoint_export,
         null_state_index=caps.null_state_index,
+        fuse_short_conv=caps.fuse_short_conv,
+        conv_round_before_silu=caps.conv_round_before_silu,
         **defaults,
     )
 
@@ -93,6 +111,8 @@ def _caps_from_query(query: GdpPrefillQuery, ordinal: int) -> Caps:
         fused_gate=query.fused_gate,
         checkpoint_export=query.checkpoint_export,
         null_state_index=query.null_state_index,
+        fuse_short_conv=query.fuse_short_conv,
+        conv_round_before_silu=query.conv_round_before_silu,
     )
 
 
@@ -156,6 +176,22 @@ class _GdpPrefillState:
                 f"GDP prefill state_indices dtype {binding.initial_state_indices.dtype} "
                 f"differs from prepared {q.state_indices_dtype}"
             )
+        if q.fuse_short_conv:
+            if (
+                binding.conv_weight is None
+                or str(binding.conv_weight.dtype).removeprefix("torch.")
+                != q.conv_weight_dtype
+            ):
+                raise ValueError(
+                    "GDP prefill conv_weight dtype differs from preparation"
+                )
+            actual_bias_dtype = (
+                None
+                if binding.conv_bias is None
+                else str(binding.conv_bias.dtype).removeprefix("torch.")
+            )
+            if actual_bias_dtype != q.conv_bias_dtype:
+                raise ValueError("GDP prefill conv_bias dtype differs from preparation")
 
     def bind(self, **kwargs) -> Binding:
         binding = _bind(self.layout, **kwargs)

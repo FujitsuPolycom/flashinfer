@@ -371,11 +371,129 @@ def prefill_gdp(
     return output
 
 
+def fused_short_conv_prefill_gdp(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    recurrent_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    num_seqs: torch.Tensor | int,
+    num_tokens: torch.Tensor | int,
+    *,
+    conv_weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_state_indices: torch.Tensor,
+    conv_state_is_fresh: torch.Tensor,
+    conv_bias: torch.Tensor | None = None,
+    conv_round_before_silu: bool = False,
+    final_state_indices: torch.Tensor | None = None,
+    checkpoint_state_indices: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    output: torch.Tensor | None = None,
+    scale: float | None = None,
+    eps: float = 1e-6,
+    qk_l2norm: bool = True,
+    fused_gate: bool = True,
+    decay_lower_bound: float | None = None,
+    null_state_index: int | None = None,
+) -> torch.Tensor:
+    """Apply causal 4-tap depthwise conv + SiLU + sequential FP32 GDP oracle.
+
+    Updates ``conv_state`` in place (shifting history for ``q_len < 3``,
+    respecting ``conv_state_is_fresh``, leaving ``q_len == 0`` and negative
+    ``conv_state_indices`` untouched, and zeroing trailing speculative slots
+    when ``conv_state.shape[2] > 3``).
+    """
+    tokens, heads, _ = q.shape
+    h_count = k.shape[2]
+    q_dim = heads * KEY_HEAD_DIM
+    k_dim = heads * h_count * KEY_HEAD_DIM
+    v_dim = heads * h_count * VALUE_HEAD_DIM
+    conv_dim = q_dim + k_dim + v_dim
+    raw = torch.cat(
+        (
+            q.reshape(tokens, q_dim),
+            k.reshape(tokens, k_dim),
+            v.reshape(tokens, v_dim),
+        ),
+        dim=1,
+    )
+    convolved = torch.zeros_like(raw)
+    live_seqs = max(0, min(_scalar_int(num_seqs), int(cu_seqlens.numel()) - 1))
+    w_f32 = conv_weight.float()
+    b_f32 = None if conv_bias is None else conv_bias.float()
+
+    for seq in range(live_seqs):
+        start = int(cu_seqlens[seq].item())
+        end = int(cu_seqlens[seq + 1].item())
+        q_len = max(0, end - start)
+        if q_len == 0:
+            continue
+        slot = int(conv_state_indices[seq].item())
+        slot_is_null = _is_null_slot(slot, null_state_index)
+        fresh = bool(conv_state_is_fresh[seq].item())
+        if not slot_is_null and not fresh:
+            hist = conv_state[slot, :, :3].clone()
+        else:
+            hist = torch.zeros((conv_dim, 3), dtype=raw.dtype, device=raw.device)
+        seq_in = torch.cat((hist, raw[start:end].transpose(0, 1)), dim=1)
+        conv_out = F.conv1d(
+            seq_in.unsqueeze(0).float(),
+            w_f32.unsqueeze(1),
+            bias=b_f32,
+            groups=conv_dim,
+        ).squeeze(0)
+        if conv_round_before_silu:
+            conv_out = conv_out.to(torch.bfloat16).float()
+        act = F.silu(conv_out).transpose(0, 1).to(raw.dtype)
+        convolved[start:end] = act
+        if not slot_is_null:
+            conv_state[slot, :, :3] = seq_in[:, q_len : q_len + 3]
+            if conv_state.shape[2] > 3:
+                conv_state[slot, :, 3:] = 0
+
+    q_conv = convolved[:, :q_dim].view(tokens, heads, KEY_HEAD_DIM)
+    k_conv = convolved[:, q_dim : q_dim + k_dim].view(
+        tokens, heads, h_count, KEY_HEAD_DIM
+    )
+    v_conv = convolved[:, q_dim + k_dim :].view(tokens, heads, h_count, VALUE_HEAD_DIM)
+    return prefill_gdp(
+        q_conv,
+        k_conv,
+        v_conv,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        recurrent_state,
+        cu_seqlens,
+        initial_state_indices,
+        num_seqs,
+        num_tokens,
+        final_state_indices=final_state_indices,
+        checkpoint_state_indices=checkpoint_state_indices,
+        checkpoint_offsets=checkpoint_offsets,
+        output=output,
+        scale=scale,
+        eps=eps,
+        qk_l2norm=qk_l2norm,
+        fused_gate=fused_gate,
+        decay_lower_bound=decay_lower_bound,
+        null_state_index=null_state_index,
+    )
+
+
 __all__ = [
     "CHUNK_TOKENS",
     "KEY_HEAD_DIM",
     "VALUE_HEAD_DIM",
     "chunk_mirror",
+    "fused_short_conv_prefill_gdp",
     "gdp_beta",
     "gdp_log_decay",
     "prefill_gdp",

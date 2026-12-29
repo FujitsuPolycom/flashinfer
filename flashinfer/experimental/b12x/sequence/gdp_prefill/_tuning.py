@@ -22,6 +22,8 @@ KEY_HEAD_DIM = 128
 VALUE_HEAD_DIM = 64
 CHUNK_TOKENS = 16
 MAX_HOUSEHOLDER = 4
+CONV_KERNEL_SIZE = 4
+CONV_STATE_LENGTH = CONV_KERNEL_SIZE - 1
 V_SPLIT_CHOICES = (16, 32, 64)
 STAGE_CHOICES = (2, 3, 4)
 
@@ -147,6 +149,10 @@ class GdpPrefillQuery:
     fused_gate: bool = True
     checkpoint_export: bool = False
     null_state_index: int | None = None
+    fuse_short_conv: bool = False
+    conv_round_before_silu: bool = False
+    conv_weight_dtype: str = "bfloat16"
+    conv_bias_dtype: str | None = None
     a_dtype: str = "bfloat16"
     b_dtype: str = "bfloat16"
     a_log_dtype: str = "float32"
@@ -256,9 +262,24 @@ def _validate_query(query: GdpPrefillQuery, _device: DeviceIdentity | None) -> N
         )
     if query.max_seqs > 4096:
         raise ValueError("GDP prefill max_seqs must be at most 4096")
-    for flag in ("qk_l2norm", "fused_gate", "checkpoint_export"):
+    for flag in (
+        "qk_l2norm",
+        "fused_gate",
+        "checkpoint_export",
+        "fuse_short_conv",
+        "conv_round_before_silu",
+    ):
         if type(getattr(query, flag)) is not bool:
             raise TypeError(f"GDP prefill {flag} must be boolean")
+    if query.conv_weight_dtype not in ("bfloat16", "float32"):
+        raise ValueError("GDP prefill conv_weight_dtype must be bfloat16 or float32")
+    if query.conv_bias_dtype is not None and query.conv_bias_dtype not in (
+        "bfloat16",
+        "float32",
+    ):
+        raise ValueError(
+            "GDP prefill conv_bias_dtype must be None, bfloat16, or float32"
+        )
     if query.fused_gate:
         for name in ("a_dtype", "b_dtype", "a_log_dtype", "dt_bias_dtype"):
             if getattr(query, name) not in ("bfloat16", "float32"):
@@ -372,7 +393,7 @@ def _encode_query(query: GdpPrefillQuery) -> dict[str, object]:
 
 TUNING = TuningContract(
     component_id="sequence.gdp_prefill",
-    query_schema_version=22,
+    query_schema_version=23,
     config_schema_version=22,
     query_fields=_KEY_FIELDS,
     config_fields=frozenset({"backend", "v_split", "stages", "window_tiles"}),
@@ -395,6 +416,8 @@ TUNING = TuningContract(
 __all__ = [
     "BACKEND",
     "CHUNK_TOKENS",
+    "CONV_KERNEL_SIZE",
+    "CONV_STATE_LENGTH",
     "GdpPrefillConfig",
     "GdpPrefillQuery",
     "KEY_HEAD_DIM",

@@ -23,7 +23,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Boolean, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Boolean, Float32, Int32, Int64, Uint8, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -31,17 +31,21 @@ from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.intrinsics.atomics import ld_shared_f32, ld_shared_v4_f32
+from b12x._lib.intrinsics.math import cvt_f32_to_bf16_bits, rcp_approx_ftz
 from b12x._lib.intrinsics.memory import (
     cp_async_bulk_g2s_mbar,
+    ld_global_nc_v2_u32,
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     ldmatrix_m8n8x4_trans_b16,
     shared_ptr_to_u32,
+    st_global_cs_v4_u32,
     st_global_u32,
     st_global_v2_f32,
     st_global_v2_u32,
     st_global_v4_u32,
     st_shared_v4_u32,
+    u32_as_f32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
@@ -52,17 +56,26 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
-from ._tuning import CHUNK_TOKENS, KEY_HEAD_DIM, RecordLayout, VALUE_HEAD_DIM
+from ._tuning import (
+    CHUNK_TOKENS,
+    CONV_STATE_LENGTH,
+    KEY_HEAD_DIM,
+    RecordLayout,
+    VALUE_HEAD_DIM,
+)
 
 _PROLOGUE_THREADS = 256
 _PREPARE_THREADS = 128
+_COMMIT_CONV_THREADS = 128
 
 _PROLOGUE_CACHE: dict[tuple[object, ...], Callable[..., None]] = {}
 _PREPARE_CACHE: dict[tuple[object, ...], Callable[..., None]] = {}
 _RECURRENCE_CACHE: dict[tuple[object, ...], Callable[..., None]] = {}
+_COMMIT_CONV_CACHE: dict[tuple[object, ...], Callable[..., None]] = {}
 register_program_cache(_PROLOGUE_CACHE)
 register_program_cache(_PREPARE_CACHE)
 register_program_cache(_RECURRENCE_CACHE)
+register_program_cache(_COMMIT_CONV_CACHE)
 
 
 def _add(left: Float32, right: Float32) -> Float32:
@@ -193,6 +206,105 @@ def _stmatrix_x4_trans(
 
 
 @dsl_user_op
+def _ex2_approx_ftz(a: Float32, *, loc=None, ip=None) -> Float32:
+    """Fast base-2 exponential using PTX ``ex2.approx.ftz.f32``."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Float32(a).ir_value(loc=loc, ip=ip)],
+            "ex2.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+def _fast_silu(x: Float32) -> Float32:
+    """Fast-SFU SiLU ``x / (1 + exp(-x))`` using ``ex2.approx.ftz`` and ``rcp.approx.ftz``."""
+    e_neg = _ex2_approx_ftz(-x * Float32(1.4426950408889634))
+    return x * rcp_approx_ftz(Float32(1.0) + e_neg)
+
+
+@cute.jit
+def _is_null_slot(slot: Int64, has_null: bool, null_state_index: int) -> Boolean:
+    result = slot < Int64(0)
+    if cutlass.const_expr(has_null):
+        result = result | (slot == Int64(null_state_index))
+    return result
+
+
+@cute.jit
+def _load_conv_weights_4(
+    conv_weight: cute.Pointer, ch: Int64, w_aligned: Boolean, is_bf16: bool
+) -> tuple[Float32, Float32, Float32, Float32]:
+    base = ch * Int64(4)
+    w0 = Float32(0.0)
+    w1 = Float32(0.0)
+    w2 = Float32(0.0)
+    w3 = Float32(0.0)
+    if cutlass.const_expr(is_bf16):
+        if w_aligned:
+            w01, w23 = ld_global_nc_v2_u32(_pointer_address(conv_weight, base))
+            w0, w1 = _bf16x2_to_f32x2(w01)
+            w2, w3 = _bf16x2_to_f32x2(w23)
+        else:
+            w0 = Float32(conv_weight[base + Int64(0)])
+            w1 = Float32(conv_weight[base + Int64(1)])
+            w2 = Float32(conv_weight[base + Int64(2)])
+            w3 = Float32(conv_weight[base + Int64(3)])
+    else:
+        w0 = Float32(conv_weight[base + Int64(0)])
+        w1 = Float32(conv_weight[base + Int64(1)])
+        w2 = Float32(conv_weight[base + Int64(2)])
+        w3 = Float32(conv_weight[base + Int64(3)])
+    return w0, w1, w2, w3
+
+
+@cute.jit
+def _conv4_silu(
+    x0: Float32,
+    x1: Float32,
+    x2: Float32,
+    x3: Float32,
+    w0: Float32,
+    w1: Float32,
+    w2: Float32,
+    w3: Float32,
+    bias: Float32,
+    has_bias: bool,
+    round_before_silu: bool,
+) -> Float32:
+    acc = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3
+    if cutlass.const_expr(has_bias):
+        acc = acc + bias
+    if cutlass.const_expr(round_before_silu):
+        acc = u32_as_f32(cvt_f32_to_bf16_bits(acc) << Uint32(16))
+    return _fast_silu(acc)
+
+
+@dsl_user_op
+def _ld_shared_bf16_as_f32(smem_addr: Int32, *, loc=None, ip=None) -> Float32:
+    """Load one BF16 from shared memory at a 32-bit byte address and widen to FP32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 h; .reg .b32 t; ld.shared.b16 h, [$1]; cvt.u32.u16 t, h; shl.b32 t, t, 16; mov.b32 $0, t; }",
+            "=f,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _st_shared_bf16(smem_addr: Int32, value: BFloat16, *, loc=None, ip=None):
     """Store one BF16 to shared memory at a 32-bit byte address."""
     bits = llvm.bitcast(
@@ -290,6 +402,8 @@ def _numeric_type(dtype: torch.dtype) -> type[cutlass.Numeric]:
         return Int64
     if dtype == torch.int8:
         return cutlass.Int8
+    if dtype == torch.bool:
+        return Uint8
     raise TypeError(f"unsupported GDP prefill dtype {dtype}")
 
 
@@ -548,6 +662,11 @@ class _PrepareKernel:
         qk_l2norm: bool,
         fused_gate: bool,
         use_pdl: bool = False,
+        fuse_short_conv: bool = False,
+        has_conv_bias: bool = False,
+        conv_weight_is_bf16: bool = True,
+        conv_round_before_silu: bool = False,
+        null_state_index: int | None = None,
     ) -> None:
         self.heads = int(heads)
         self.num_householder = int(num_householder)
@@ -561,6 +680,12 @@ class _PrepareKernel:
         self.qk_l2norm = bool(qk_l2norm)
         self.fused_gate = bool(fused_gate)
         self.use_pdl = bool(use_pdl)
+        self.fuse_short_conv = bool(fuse_short_conv)
+        self.has_conv_bias = bool(has_conv_bias)
+        self.conv_weight_is_bf16 = bool(conv_weight_is_bf16)
+        self.conv_round_before_silu = bool(conv_round_before_silu)
+        self.has_null = null_state_index is not None
+        self.null_state_index = 0 if null_state_index is None else int(null_state_index)
         # Compile-time list of (is_mqk, blk_i, blk_j) tensor-core 16x16x128 blocks.
         tasks: list[tuple[bool, int, int]] = []
         for bi in range(self.num_householder):
@@ -569,6 +694,409 @@ class _PrepareKernel:
         for bj in range(self.num_householder):
             tasks.append((True, 0, bj))
         self.mma_tasks = tuple(tasks)
+
+    @cute.jit
+    def _compute_gates(
+        self,
+        tid: Int32,
+        rows: Int32,
+        start: Int32,
+        head: Int32,
+        a: cute.Pointer,
+        b: cute.Pointer,
+        A_log: cute.Pointer,
+        dt_bias: cute.Pointer,
+        a_tok_stride: Int64,
+        b_tok_stride: Int64,
+        has_lower_bound: Int32,
+        decay_lower_bound: Float32,
+        s_g: cute.Tensor,
+        s_beta: cute.Tensor,
+        ws_f32: cute.Pointer,
+        rec_f32: Int64,
+    ):
+        H = self.num_householder
+        M = CHUNK_TOKENS * H
+        if tid < Int32(CHUNK_TOKENS):
+            g_val = Float32(0.0)
+            if tid < rows:
+                raw_a = Float32(
+                    a[(start + tid).to(Int64) * a_tok_stride + head.to(Int64)]
+                )
+                if cutlass.const_expr(self.fused_gate):
+                    rate = cute.math.exp(Float32(A_log[head]), fastmath=False)
+                    x = raw_a + Float32(dt_bias[head])
+                    sp = x
+                    if x <= Float32(20.0):
+                        sp = cute.math.log1p(
+                            cute.math.exp(x, fastmath=False), fastmath=False
+                        )
+                    g_val = -rate * sp
+                else:
+                    g_val = raw_a
+                if has_lower_bound != Int32(0):
+                    g_val = cutlass.max(g_val, decay_lower_bound)
+            s_g[tid] = g_val
+
+        if tid < Int32(M):
+            tok_rel = tid // Int32(H)
+            h_idx = tid % Int32(H)
+            beta_val = Float32(0.0)
+            if tok_rel < rows:
+                raw_b = Float32(
+                    b[
+                        (start + tok_rel).to(Int64) * b_tok_stride
+                        + (head * Int32(H) + h_idx).to(Int64)
+                    ]
+                )
+                if cutlass.const_expr(self.fused_gate):
+                    beta_val = Float32(1.0) / (
+                        Float32(1.0) + cute.math.exp(-raw_b, fastmath=False)
+                    )
+                else:
+                    beta_val = raw_b
+            s_beta[tid] = beta_val
+            ws_f32[rec_f32 + Int64(self.rec.beta // 4) + tid.to(Int64)] = beta_val
+
+    @cute.jit
+    def _stage_qk_fused_conv(
+        self,
+        tid: Int32,
+        head: Int32,
+        seq: Int32,
+        local: Int32,
+        seq_start: Int32,
+        start: Int32,
+        end: Int32,
+        rows: Int32,
+        q: cute.Pointer,
+        k: cute.Pointer,
+        a: cute.Pointer,
+        b: cute.Pointer,
+        A_log: cute.Pointer,
+        dt_bias: cute.Pointer,
+        q_tok_stride: Int64,
+        k_tok_stride: Int64,
+        a_tok_stride: Int64,
+        b_tok_stride: Int64,
+        q_aligned: Boolean,
+        k_aligned: Boolean,
+        has_lower_bound: Int32,
+        decay_lower_bound: Float32,
+        conv_weight: cute.Pointer,
+        conv_bias: cute.Pointer,
+        conv_state: cute.Pointer,
+        conv_state_indices: cute.Pointer,
+        conv_state_is_fresh: cute.Pointer,
+        conv_state_slot_stride: Int64,
+        conv_state_ch_stride: Int64,
+        conv_idx_stride: Int64,
+        conv_fresh_stride: Int64,
+        s_raw: cute.Tensor,
+        s_L: cute.Tensor,
+        s_g: cute.Tensor,
+        s_beta: cute.Tensor,
+        ws_f32: cute.Pointer,
+        rec_f32: Int64,
+    ):
+        # Zero-extra-SMEM fused causal 4-tap short_conv + fast-SFU SiLU for Q and K:
+        # alias the 19x128 BF16 (4,864 B) staging window onto dead s_L (6,144 B for H=3)
+        # one kind at a time, overlapping 64-bit conv_w loads with cp.async.16.
+        H = self.num_householder
+        s_in = cute.make_tensor(
+            cute.recast_ptr(s_L.iterator, dtype=BFloat16),
+            cute.make_layout((19 * KEY_HEAD_DIM,), stride=(1,)),
+        )
+        in_addr = shared_ptr_to_u32(s_L.iterator)
+        conv_slot = Int64(conv_state_indices[seq.to(Int64) * conv_idx_stride])
+        is_fresh = conv_state_is_fresh[seq.to(Int64) * conv_fresh_stride].to(
+            Int32
+        ) != Int32(0)
+        use_hist = (
+            not _is_null_slot(conv_slot, self.has_null, self.null_state_index)
+        ) & (not is_fresh)
+        st_slot_base = conv_slot * conv_state_slot_stride
+        q_dim_i64 = Int64(self.heads * KEY_HEAD_DIM)
+        w_aligned = (Int64(conv_weight.toint()) & Int64(7)) == Int64(0)
+        col_chunk_tid = tid >> Int32(3)
+        col_in_chunk_tid = tid & Int32(7)
+        seq_len_i32 = cutlass.max(end - seq_start, Int32(1))
+
+        for kind in cutlass.range_constexpr(1 + H):
+            is_q = kind == 0
+            h_idx = 0 if is_q else kind - 1
+            src_ptr = q if is_q else k
+            src_tok_stride = q_tok_stride if is_q else k_tok_stride
+            src_aligned = q_aligned if is_q else k_aligned
+            if cutlass.const_expr(is_q):
+                src_head_off = head.to(Int64) * Int64(KEY_HEAD_DIM)
+                kind_ch_base = src_head_off
+            else:
+                src_head_off = (head * Int32(H) + Int32(h_idx)).to(Int64) * Int64(
+                    KEY_HEAD_DIM
+                )
+                kind_ch_base = q_dim_i64 + src_head_off
+
+            for item in cutlass.range_constexpr(3):
+                chunk = tid + Int32(item * _PREPARE_THREADS)
+                if chunk < Int32(19 * 16):
+                    r = chunk // Int32(16)
+                    cc = chunk % Int32(16)
+                    tok_in_seq = local * Int32(CHUNK_TOKENS) + r - Int32(3)
+                    dst_byte = in_addr + chunk * Int32(16)
+                    if tok_in_seq >= Int32(0):
+                        is_live = (r - Int32(3)) < rows
+                        live_tok = seq_start + cutlass.min(
+                            tok_in_seq, seq_len_i32 - Int32(1)
+                        )
+                        if src_aligned:
+                            src_bytes = Int32(16)
+                            if not is_live:
+                                src_bytes = Int32(0)
+                            _cp_async_16_zfill(
+                                dst_byte,
+                                _pointer_address(
+                                    src_ptr,
+                                    live_tok.to(Int64) * src_tok_stride
+                                    + src_head_off
+                                    + (cc * Int32(8)).to(Int64),
+                                ),
+                                src_bytes,
+                            )
+                        else:
+                            for e in cutlass.range_constexpr(8):
+                                val = BFloat16(0.0)
+                                if is_live:
+                                    val = BFloat16(
+                                        src_ptr[
+                                            live_tok.to(Int64) * src_tok_stride
+                                            + src_head_off
+                                            + (cc * Int32(8) + Int32(e)).to(Int64)
+                                        ]
+                                    )
+                                s_in[chunk * Int32(8) + Int32(e)] = val
+                    elif use_hist:
+                        for e in cutlass.range_constexpr(8):
+                            ch_e = kind_ch_base + (cc * Int32(8) + Int32(e)).to(Int64)
+                            s_in[chunk * Int32(8) + Int32(e)] = BFloat16(
+                                conv_state[
+                                    st_slot_base
+                                    + ch_e * conv_state_ch_stride
+                                    + r.to(Int64)
+                                ]
+                            )
+                    else:
+                        st_shared_v4_u32(
+                            dst_byte, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+
+            cute.arch.cp_async_commit_group()
+
+            my_ch = kind_ch_base + tid.to(Int64)
+            w0, w1, w2, w3 = _load_conv_weights_4(
+                conv_weight, my_ch, w_aligned, self.conv_weight_is_bf16
+            )
+            bias_val = Float32(0.0)
+            if cutlass.const_expr(self.has_conv_bias):
+                bias_val = Float32(conv_bias[my_ch])
+
+            if cutlass.const_expr(is_q):
+                self._compute_gates(
+                    tid,
+                    rows,
+                    start,
+                    head,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    a_tok_stride,
+                    b_tok_stride,
+                    has_lower_bound,
+                    decay_lower_bound,
+                    s_g,
+                    s_beta,
+                    ws_f32,
+                    rec_f32,
+                )
+
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_threads()
+
+            x0 = _ld_shared_bf16_as_f32(in_addr + tid * Int32(2))
+            x1 = _ld_shared_bf16_as_f32(
+                in_addr + (Int32(KEY_HEAD_DIM) + tid) * Int32(2)
+            )
+            x2 = _ld_shared_bf16_as_f32(
+                in_addr + (Int32(2 * KEY_HEAD_DIM) + tid) * Int32(2)
+            )
+            for t in cutlass.range_constexpr(CHUNK_TOKENS):
+                x3 = _ld_shared_bf16_as_f32(
+                    in_addr + (Int32((t + 3) * KEY_HEAD_DIM) + tid) * Int32(2)
+                )
+                out_val = _conv4_silu(
+                    x0,
+                    x1,
+                    x2,
+                    x3,
+                    w0,
+                    w1,
+                    w2,
+                    w3,
+                    bias_val,
+                    self.has_conv_bias,
+                    self.conv_round_before_silu,
+                )
+                if Int32(t) >= rows:
+                    out_val = Float32(0.0)
+                if cutlass.const_expr(is_q):
+                    swiz_c = col_chunk_tid ^ Int32(t & 7)
+                    dst_off = (Int32(t * 16) + swiz_c) * Int32(8) + col_in_chunk_tid
+                else:
+                    sub_k = t * H + h_idx
+                    blk_k = sub_k // CHUNK_TOKENS
+                    r_k = sub_k % CHUNK_TOKENS
+                    swiz_c = col_chunk_tid ^ Int32(r_k & 7)
+                    dst_off = (Int32((1 + blk_k) * 256 + r_k * 16) + swiz_c) * Int32(
+                        8
+                    ) + col_in_chunk_tid
+                s_raw[dst_off] = BFloat16(out_val)
+                x0, x1, x2 = x1, x2, x3
+            cute.arch.sync_threads()
+
+    @cute.jit
+    def _stage_qk_unfused(
+        self,
+        tid: Int32,
+        head: Int32,
+        start: Int32,
+        rows: Int32,
+        q: cute.Pointer,
+        k: cute.Pointer,
+        a: cute.Pointer,
+        b: cute.Pointer,
+        A_log: cute.Pointer,
+        dt_bias: cute.Pointer,
+        q_tok_stride: Int64,
+        k_tok_stride: Int64,
+        a_tok_stride: Int64,
+        b_tok_stride: Int64,
+        q_aligned: Boolean,
+        k_aligned: Boolean,
+        has_lower_bound: Int32,
+        decay_lower_bound: Float32,
+        s_raw: cute.Tensor,
+        raw_addr: Int32,
+        s_g: cute.Tensor,
+        s_beta: cute.Tensor,
+        ws_f32: cute.Pointer,
+        rec_f32: Int64,
+    ):
+        H = self.num_householder
+        # Stage Q (16 x 128) into s_raw[0 : 2048], XOR-swizzled by row & 7.
+        q_head_off = head.to(Int64) * Int64(KEY_HEAD_DIM)
+        for item in cutlass.range_constexpr(2):
+            chunk = tid + Int32(item * _PREPARE_THREADS)
+            row = chunk // Int32(16)
+            col_chunk = chunk % Int32(16)
+            live_row = cutlass.min(row, cutlass.max(rows - Int32(1), Int32(0)))
+            swiz = row * Int32(16) + (col_chunk ^ (row & Int32(7)))
+            if q_aligned:
+                src_bytes = Int32(16)
+                if row >= rows:
+                    src_bytes = Int32(0)
+                _cp_async_16_zfill(
+                    raw_addr + swiz * Int32(16),
+                    _pointer_address(
+                        q,
+                        (start + live_row).to(Int64) * q_tok_stride
+                        + q_head_off
+                        + (col_chunk * Int32(8)).to(Int64),
+                    ),
+                    src_bytes,
+                )
+            else:
+                for e in cutlass.range_constexpr(8):
+                    val = BFloat16(0.0)
+                    if row < rows:
+                        val = BFloat16(
+                            q[
+                                (start + row).to(Int64) * q_tok_stride
+                                + q_head_off
+                                + (col_chunk * Int32(8) + Int32(e)).to(Int64)
+                            ]
+                        )
+                    s_raw[swiz * Int32(8) + Int32(e)] = val
+
+        # Stage K (16*H x 128) into s_raw[2048 : (1+H)*2048], block-swizzled by r & 7.
+        for item in cutlass.range_constexpr(2 * H):
+            chunk = tid + Int32(item * _PREPARE_THREADS)
+            blk = chunk // Int32(256)
+            lchunk = chunk % Int32(256)
+            r = lchunk // Int32(16)
+            col_chunk = lchunk % Int32(16)
+            sub = blk * Int32(16) + r
+            tok_rel = sub // Int32(H)
+            h_idx = sub % Int32(H)
+            live_t = cutlass.min(tok_rel, cutlass.max(rows - Int32(1), Int32(0)))
+            swiz = (
+                (Int32(1) + blk) * Int32(256)
+                + r * Int32(16)
+                + (col_chunk ^ (r & Int32(7)))
+            )
+            kh_off = (head * Int32(H) + h_idx).to(Int64) * Int64(KEY_HEAD_DIM)
+            if k_aligned:
+                src_bytes = Int32(16)
+                if tok_rel >= rows:
+                    src_bytes = Int32(0)
+                _cp_async_16_zfill(
+                    raw_addr + swiz * Int32(16),
+                    _pointer_address(
+                        k,
+                        (start + live_t).to(Int64) * k_tok_stride
+                        + kh_off
+                        + (col_chunk * Int32(8)).to(Int64),
+                    ),
+                    src_bytes,
+                )
+            else:
+                for e in cutlass.range_constexpr(8):
+                    val = BFloat16(0.0)
+                    if tok_rel < rows:
+                        val = BFloat16(
+                            k[
+                                (start + tok_rel).to(Int64) * k_tok_stride
+                                + kh_off
+                                + (col_chunk * Int32(8) + Int32(e)).to(Int64)
+                            ]
+                        )
+                    s_raw[swiz * Int32(8) + Int32(e)] = val
+
+        cute.arch.cp_async_commit_group()
+
+        # Compute FP32 per-token log-decays and strictly FP32 post-sigmoid beta
+        # while cp.async transfers Q and K.
+        self._compute_gates(
+            tid,
+            rows,
+            start,
+            head,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            a_tok_stride,
+            b_tok_stride,
+            has_lower_bound,
+            decay_lower_bound,
+            s_g,
+            s_beta,
+            ws_f32,
+            rec_f32,
+        )
+
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.sync_threads()
 
     @cute.jit
     def __call__(
@@ -584,10 +1112,19 @@ class _PrepareKernel:
         pos_local: cute.Pointer,
         ws_bf16: cute.Pointer,
         ws_f32: cute.Pointer,
+        conv_weight: cute.Pointer,
+        conv_bias: cute.Pointer,
+        conv_state: cute.Pointer,
+        conv_state_indices: cute.Pointer,
+        conv_state_is_fresh: cute.Pointer,
         q_tok_stride: Int64,
         k_tok_stride: Int64,
         a_tok_stride: Int64,
         b_tok_stride: Int64,
+        conv_state_slot_stride: Int64,
+        conv_state_ch_stride: Int64,
+        conv_idx_stride: Int64,
+        conv_fresh_stride: Int64,
         scale: Float32,
         eps: Float32,
         has_lower_bound: Int32,
@@ -607,10 +1144,19 @@ class _PrepareKernel:
             pos_local,
             ws_bf16,
             ws_f32,
+            conv_weight,
+            conv_bias,
+            conv_state,
+            conv_state_indices,
+            conv_state_is_fresh,
             q_tok_stride,
             k_tok_stride,
             a_tok_stride,
             b_tok_stride,
+            conv_state_slot_stride,
+            conv_state_ch_stride,
+            conv_idx_stride,
+            conv_fresh_stride,
             scale,
             eps,
             has_lower_bound,
@@ -637,10 +1183,19 @@ class _PrepareKernel:
         pos_local: cute.Pointer,
         ws_bf16: cute.Pointer,
         ws_f32: cute.Pointer,
+        conv_weight: cute.Pointer,
+        conv_bias: cute.Pointer,
+        conv_state: cute.Pointer,
+        conv_state_indices: cute.Pointer,
+        conv_state_is_fresh: cute.Pointer,
         q_tok_stride: Int64,
         k_tok_stride: Int64,
         a_tok_stride: Int64,
         b_tok_stride: Int64,
+        conv_state_slot_stride: Int64,
+        conv_state_ch_stride: Int64,
+        conv_idx_stride: Int64,
+        conv_fresh_stride: Int64,
         scale: Float32,
         eps: Float32,
         has_lower_bound: Int32,
@@ -676,9 +1231,14 @@ class _PrepareKernel:
                 layout=cute.make_layout(((1 + H) * tile_elems,), stride=(1,)),
                 byte_alignment=128,
             )
+            s_L_elems = (
+                max(tri_blocks * 256, 19 * 64)
+                if self.fuse_short_conv
+                else tri_blocks * 256
+            )
             s_L = allocator.allocate_tensor(
                 element_type=Float32,
-                layout=cute.make_layout((tri_blocks * 256,), stride=(1,)),
+                layout=cute.make_layout((s_L_elems,), stride=(1,)),
                 byte_alignment=128,
             )
             s_decay = allocator.allocate_tensor(
@@ -708,9 +1268,13 @@ class _PrepareKernel:
             )
             raw_addr = shared_ptr_to_u32(s_raw.iterator)
 
-            start = cu_seqlens[seq].to(Int32) + local * Int32(CHUNK_TOKENS)
+            seq_start = cu_seqlens[seq].to(Int32)
+            start = seq_start + local * Int32(CHUNK_TOKENS)
             end = cu_seqlens[seq + Int32(1)].to(Int32)
             rows = cutlass.min(Int32(CHUNK_TOKENS), end - start)
+            record = local_tile.to(Int64) * Int64(self.heads) + head.to(Int64)
+            rec_bf16 = record * Int64(self.rec.record_bytes // 2)
+            rec_f32 = record * Int64(self.rec.record_bytes // 4)
 
             q_base_bytes = Int64(q.toint())
             k_base_bytes = Int64(k.toint())
@@ -721,137 +1285,73 @@ class _PrepareKernel:
                 (k_tok_stride & Int64(7)) == Int64(0)
             )
 
-            # Stage Q (16 x 128) into s_raw[0 : 2048], XOR-swizzled by row & 7.
-            q_head_off = head.to(Int64) * Int64(KEY_HEAD_DIM)
-            for item in cutlass.range_constexpr(2):
-                chunk = tid + Int32(item * _PREPARE_THREADS)
-                row = chunk // Int32(16)
-                col_chunk = chunk % Int32(16)
-                live_row = cutlass.min(row, cutlass.max(rows - Int32(1), Int32(0)))
-                swiz = row * Int32(16) + (col_chunk ^ (row & Int32(7)))
-                if q_aligned:
-                    src_bytes = Int32(16)
-                    if row >= rows:
-                        src_bytes = Int32(0)
-                    _cp_async_16_zfill(
-                        raw_addr + swiz * Int32(16),
-                        _pointer_address(
-                            q,
-                            (start + live_row).to(Int64) * q_tok_stride
-                            + q_head_off
-                            + (col_chunk * Int32(8)).to(Int64),
-                        ),
-                        src_bytes,
-                    )
-                else:
-                    for e in cutlass.range_constexpr(8):
-                        val = BFloat16(0.0)
-                        if row < rows:
-                            val = BFloat16(
-                                q[
-                                    (start + row).to(Int64) * q_tok_stride
-                                    + q_head_off
-                                    + (col_chunk * Int32(8) + Int32(e)).to(Int64)
-                                ]
-                            )
-                        s_raw[swiz * Int32(8) + Int32(e)] = val
-
-            # Stage K (16*H x 128) into s_raw[2048 : (1+H)*2048], block-swizzled by r & 7.
-            for item in cutlass.range_constexpr(2 * H):
-                chunk = tid + Int32(item * _PREPARE_THREADS)
-                blk = chunk // Int32(256)
-                lchunk = chunk % Int32(256)
-                r = lchunk // Int32(16)
-                col_chunk = lchunk % Int32(16)
-                sub = blk * Int32(16) + r
-                tok_rel = sub // Int32(H)
-                h_idx = sub % Int32(H)
-                live_t = cutlass.min(tok_rel, cutlass.max(rows - Int32(1), Int32(0)))
-                swiz = (
-                    (Int32(1) + blk) * Int32(256)
-                    + r * Int32(16)
-                    + (col_chunk ^ (r & Int32(7)))
+            if cutlass.const_expr(self.fuse_short_conv):
+                self._stage_qk_fused_conv(
+                    tid,
+                    head,
+                    seq,
+                    local,
+                    seq_start,
+                    start,
+                    end,
+                    rows,
+                    q,
+                    k,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    q_tok_stride,
+                    k_tok_stride,
+                    a_tok_stride,
+                    b_tok_stride,
+                    q_aligned,
+                    k_aligned,
+                    has_lower_bound,
+                    decay_lower_bound,
+                    conv_weight,
+                    conv_bias,
+                    conv_state,
+                    conv_state_indices,
+                    conv_state_is_fresh,
+                    conv_state_slot_stride,
+                    conv_state_ch_stride,
+                    conv_idx_stride,
+                    conv_fresh_stride,
+                    s_raw,
+                    s_L,
+                    s_g,
+                    s_beta,
+                    ws_f32,
+                    rec_f32,
                 )
-                kh_off = (head * Int32(H) + h_idx).to(Int64) * Int64(KEY_HEAD_DIM)
-                if k_aligned:
-                    src_bytes = Int32(16)
-                    if tok_rel >= rows:
-                        src_bytes = Int32(0)
-                    _cp_async_16_zfill(
-                        raw_addr + swiz * Int32(16),
-                        _pointer_address(
-                            k,
-                            (start + live_t).to(Int64) * k_tok_stride
-                            + kh_off
-                            + (col_chunk * Int32(8)).to(Int64),
-                        ),
-                        src_bytes,
-                    )
-                else:
-                    for e in cutlass.range_constexpr(8):
-                        val = BFloat16(0.0)
-                        if tok_rel < rows:
-                            val = BFloat16(
-                                k[
-                                    (start + tok_rel).to(Int64) * k_tok_stride
-                                    + kh_off
-                                    + (col_chunk * Int32(8) + Int32(e)).to(Int64)
-                                ]
-                            )
-                        s_raw[swiz * Int32(8) + Int32(e)] = val
-
-            cute.arch.cp_async_commit_group()
-
-            # Compute FP32 per-token log-decays and strictly FP32 post-sigmoid beta
-            # while cp.async transfers Q and K.
-            record = local_tile.to(Int64) * Int64(self.heads) + head.to(Int64)
-            rec_bf16 = record * Int64(self.rec.record_bytes // 2)
-            rec_f32 = record * Int64(self.rec.record_bytes // 4)
-
-            if tid < Int32(CHUNK_TOKENS):
-                g_val = Float32(0.0)
-                if tid < rows:
-                    raw_a = Float32(
-                        a[(start + tid).to(Int64) * a_tok_stride + head.to(Int64)]
-                    )
-                    if cutlass.const_expr(self.fused_gate):
-                        rate = cute.math.exp(Float32(A_log[head]), fastmath=False)
-                        bias = Float32(dt_bias[head])
-                        x = raw_a + bias
-                        sp = x
-                        if x <= Float32(20.0):
-                            sp = cute.math.log1p(
-                                cute.math.exp(x, fastmath=False), fastmath=False
-                            )
-                        g_val = -rate * sp
-                    else:
-                        g_val = raw_a
-                    if has_lower_bound != Int32(0):
-                        g_val = cutlass.max(g_val, decay_lower_bound)
-                s_g[tid] = g_val
-
-            if tid < Int32(M):
-                tok_rel = tid // Int32(H)
-                h_idx = tid % Int32(H)
-                beta_val = Float32(0.0)
-                if tok_rel < rows:
-                    raw_b = Float32(
-                        b[
-                            (start + tok_rel).to(Int64) * b_tok_stride
-                            + (head * Int32(H) + h_idx).to(Int64)
-                        ]
-                    )
-                    if cutlass.const_expr(self.fused_gate):
-                        beta_val = Float32(1.0) / (
-                            Float32(1.0) + cute.math.exp(-raw_b, fastmath=False)
-                        )
-                    else:
-                        beta_val = raw_b
-                s_beta[tid] = beta_val
-                ws_f32[rec_f32 + Int64(self.rec.beta // 4) + tid.to(Int64)] = beta_val
-
-            cute.arch.cp_async_wait_group(0)
-            cute.arch.sync_threads()
+            else:
+                self._stage_qk_unfused(
+                    tid,
+                    head,
+                    start,
+                    rows,
+                    q,
+                    k,
+                    a,
+                    b,
+                    A_log,
+                    dt_bias,
+                    q_tok_stride,
+                    k_tok_stride,
+                    a_tok_stride,
+                    b_tok_stride,
+                    q_aligned,
+                    k_aligned,
+                    has_lower_bound,
+                    decay_lower_bound,
+                    s_raw,
+                    raw_addr,
+                    s_g,
+                    s_beta,
+                    ws_f32,
+                    rec_f32,
+                )
 
             # Compute cumulative prefix/suffix decays in FP32 (summed directly to avoid
             # cancellation under strong decay).
@@ -973,12 +1473,12 @@ class _PrepareKernel:
 
             # Write expanded sub-step decay arrays LAM_SUB and LAM_R_SUB.
             if tid < Int32(M):
-                tok_rel = tid // Int32(H)
+                sub_tok = tid // Int32(H)
                 ws_f32[rec_f32 + Int64(self.rec.lam_sub // 4) + tid.to(Int64)] = s_lam[
-                    tok_rel
+                    sub_tok
                 ]
                 ws_f32[rec_f32 + Int64(self.rec.lam_r_sub // 4) + tid.to(Int64)] = (
-                    s_lam_r[tok_rel]
+                    s_lam_r[sub_tok]
                 )
 
             # Tensor-core Gram products: lower-triangular L blocks and causal M_qk blocks
@@ -1226,6 +1726,10 @@ class _RecurrenceKernel:
         checkpoint_export: bool,
         null_state_index: int | None,
         use_pdl: bool = False,
+        fuse_short_conv: bool = False,
+        has_conv_bias: bool = False,
+        conv_weight_is_bf16: bool = True,
+        conv_round_before_silu: bool = False,
     ) -> None:
         self.heads = int(heads)
         self.num_householder = int(num_householder)
@@ -1242,17 +1746,19 @@ class _RecurrenceKernel:
         self.threads = self.mma_threads + 32
         self.stage_bytes = self.rec.stage_bytes(self.v_split)
         self.v_chunks_per_row = self.v_split // 8
+        self.v_conv_reps = max(1, self.v_split // 32)
         self.checkpoint_export = bool(checkpoint_export)
         self.has_null = null_state_index is not None
         self.null_state_index = 0 if null_state_index is None else int(null_state_index)
         self.use_pdl = bool(use_pdl)
+        self.fuse_short_conv = bool(fuse_short_conv)
+        self.has_conv_bias = bool(has_conv_bias)
+        self.conv_weight_is_bf16 = bool(conv_weight_is_bf16)
+        self.conv_round_before_silu = bool(conv_round_before_silu)
 
     @cute.jit
     def _is_null(self, slot: Int64) -> Boolean:
-        result = slot < Int64(0)
-        if cutlass.const_expr(self.has_null):
-            result = result | (slot == Int64(self.null_state_index))
-        return result
+        return _is_null_slot(slot, self.has_null, self.null_state_index)
 
     @cute.jit
     def _load_state(
@@ -1340,26 +1846,21 @@ class _RecurrenceKernel:
             )
 
     @cute.jit
-    def _issue_tile(
+    def _load_v_stage_chunks(
         self,
-        ws: cute.Pointer,
         v: cute.Pointer,
         v_aligned: Boolean,
-        stage_addr: Int32,
-        local_tile: Int32,
+        v_addr: Int32,
         head: Int32,
         token_base: Int32,
         rows_live: Int32,
         split_elements: Int64,
         v_stride: Int64,
-        full_bar_u32: Int32,
-        full_bar_ptr: cute.Pointer,
         lane: Int32,
     ):
         H = self.num_householder
         chunks_per_row = self.v_chunks_per_row
         total_v_chunks = CHUNK_TOKENS * H * chunks_per_row
-        v_addr = stage_addr + Int32(self.rec.head_bytes)
         if v_aligned:
             for item in cutlass.range_constexpr(total_v_chunks // 32):
                 chunk = lane + Int32(item * 32)
@@ -1386,7 +1887,6 @@ class _RecurrenceKernel:
                     + (col8 & Int32(1)) * Int32(16)
                 )
                 _cp_async_16_zfill(dst, _pointer_address(v, elem), src_bytes)
-            _cp_async_mbarrier_arrive_noinc(full_bar_u32)
         else:
             for item in cutlass.range_constexpr(total_v_chunks // 32):
                 chunk = lane + Int32(item * 32)
@@ -1414,6 +1914,39 @@ class _RecurrenceKernel:
                         )
                         val = BFloat16(v[elem])
                     _st_shared_bf16(dst + Int32(e * 2), val)
+
+    @cute.jit
+    def _issue_tile(
+        self,
+        ws: cute.Pointer,
+        v: cute.Pointer,
+        v_aligned: Boolean,
+        stage_addr: Int32,
+        local_tile: Int32,
+        head: Int32,
+        token_base: Int32,
+        rows_live: Int32,
+        split_elements: Int64,
+        v_stride: Int64,
+        full_bar_u32: Int32,
+        full_bar_ptr: cute.Pointer,
+        lane: Int32,
+    ):
+        v_addr = stage_addr + Int32(self.rec.head_bytes)
+        self._load_v_stage_chunks(
+            v,
+            v_aligned,
+            v_addr,
+            head,
+            token_base,
+            rows_live,
+            split_elements,
+            v_stride,
+            lane,
+        )
+        if v_aligned:
+            _cp_async_mbarrier_arrive_noinc(full_bar_u32)
+        else:
             cute.arch.sync_warp()
             cute.arch.mbarrier_arrive(full_bar_ptr)
 
@@ -1433,6 +1966,182 @@ class _RecurrenceKernel:
             )
 
     @cute.jit
+    def _issue_tile_fused_conv(
+        self,
+        ws: cute.Pointer,
+        v: cute.Pointer,
+        v_aligned: Boolean,
+        stage_addr: Int32,
+        local_tile: Int32,
+        head: Int32,
+        token_base: Int32,
+        rows_live: Int32,
+        split_elements: Int64,
+        v_stride: Int64,
+        full_bar_u32: Int32,
+        full_bar_ptr: cute.Pointer,
+        lane: Int32,
+        w_reg: cute.Tensor,
+        b_reg: cute.Tensor,
+        hist_reg: cute.Tensor,
+    ):
+        H = self.num_householder
+        v_addr = stage_addr + Int32(self.rec.head_bytes)
+
+        # Launch TMA of ws first so it overlaps cp.async.16 of raw V and in-place SMEM conv.
+        if lane == Int32(0):
+            record = local_tile.to(Int64) * Int64(self.heads) + head.to(Int64)
+            record_base = record * Int64(self.rec.record_bytes)
+            cute.arch.mbarrier_arrive_and_expect_tx(
+                full_bar_ptr, Int32(self.rec.head_bytes)
+            )
+            cute.arch.fence_proxy("async.global")
+            cp_async_bulk_g2s_mbar(
+                stage_addr,
+                _pointer_address(ws, record_base),
+                Int32(self.rec.head_bytes),
+                full_bar_u32,
+            )
+
+        self._load_v_stage_chunks(
+            v,
+            v_aligned,
+            v_addr,
+            head,
+            token_base,
+            rows_live,
+            split_elements,
+            v_stride,
+            lane,
+        )
+        if v_aligned:
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+        cute.arch.sync_warp()
+
+        # In-place SMEM rolling 4-tap causal conv + fast-SFU SiLU (0 extra SMEM).
+        for h_idx in cutlass.range_constexpr(H):
+            for rep in cutlass.range_constexpr(self.v_conv_reps):
+                v_col = Int32(rep * 32) + lane
+                if v_col < Int32(self.v_split):
+                    col8 = v_col >> Int32(3)
+                    col_in8 = v_col & Int32(7)
+                    grp = col8 >> Int32(1)
+                    col_byte = (col8 & Int32(1)) * Int32(16) + col_in8 * Int32(2)
+                    w0 = w_reg[h_idx, rep, 0]
+                    w1 = w_reg[h_idx, rep, 1]
+                    w2 = w_reg[h_idx, rep, 2]
+                    w3 = w_reg[h_idx, rep, 3]
+                    x0 = hist_reg[h_idx, rep, 0]
+                    x1 = hist_reg[h_idx, rep, 1]
+                    x2 = hist_reg[h_idx, rep, 2]
+                    for t in cutlass.range_constexpr(CHUNK_TOKENS):
+                        sub = t * H + h_idx
+                        blk = sub // CHUNK_TOKENS
+                        r = sub % CHUNK_TOKENS
+                        addr = (
+                            v_addr
+                            + (Int32(blk * self.row_groups) + grp) * Int32(512)
+                            + Int32(r * 32)
+                            + col_byte
+                        )
+                        x3 = _ld_shared_bf16_as_f32(addr)
+                        out_v = _conv4_silu(
+                            x0,
+                            x1,
+                            x2,
+                            x3,
+                            w0,
+                            w1,
+                            w2,
+                            w3,
+                            b_reg[h_idx, rep],
+                            self.has_conv_bias,
+                            self.conv_round_before_silu,
+                        )
+                        if Int32(t) >= rows_live:
+                            out_v = Float32(0.0)
+                        _st_shared_bf16(addr, BFloat16(out_v))
+                        x0, x1, x2 = x1, x2, x3
+                    hist_reg[h_idx, rep, 0] = x0
+                    hist_reg[h_idx, rep, 1] = x1
+                    hist_reg[h_idx, rep, 2] = x2
+        cute.arch.sync_warp()
+        cute.arch.mbarrier_arrive(full_bar_ptr)
+
+    @cute.jit
+    def _init_v_conv_regs(
+        self,
+        v: cute.Pointer,
+        v_stride: Int64,
+        conv_weight: cute.Pointer,
+        conv_bias: cute.Pointer,
+        conv_state: cute.Pointer,
+        conv_state_indices: cute.Pointer,
+        conv_state_is_fresh: cute.Pointer,
+        conv_state_slot_stride: Int64,
+        conv_state_ch_stride: Int64,
+        conv_idx_stride: Int64,
+        conv_fresh_stride: Int64,
+        head: Int32,
+        seq: Int32,
+        start: Int32,
+        l_begin: Int32,
+        split_elements: Int64,
+        lane: Int32,
+        w_reg: cute.Tensor,
+        b_reg: cute.Tensor,
+        hist_reg: cute.Tensor,
+    ):
+        H = self.num_householder
+        v_ch_offset = Int64(self.heads * (1 + H) * KEY_HEAD_DIM)
+        w_aligned = (Int64(conv_weight.toint()) & Int64(7)) == Int64(0)
+        conv_slot = Int64(conv_state_indices[seq.to(Int64) * conv_idx_stride])
+        is_fresh = conv_state_is_fresh[seq.to(Int64) * conv_fresh_stride].to(
+            Int32
+        ) != Int32(0)
+        use_hist = (not self._is_null(conv_slot)) & (not is_fresh)
+        st_slot_base = conv_slot * conv_state_slot_stride
+        tok0 = start + l_begin * Int32(CHUNK_TOKENS)
+        for h_idx in cutlass.range_constexpr(H):
+            v_head_off = (head * Int32(H) + Int32(h_idx)).to(Int64) * Int64(
+                VALUE_HEAD_DIM
+            )
+            for rep in cutlass.range_constexpr(self.v_conv_reps):
+                v_col = Int32(rep * 32) + lane
+                if v_col < Int32(self.v_split):
+                    ch = v_ch_offset + v_head_off + split_elements + v_col.to(Int64)
+                    (
+                        w_reg[h_idx, rep, 0],
+                        w_reg[h_idx, rep, 1],
+                        w_reg[h_idx, rep, 2],
+                        w_reg[h_idx, rep, 3],
+                    ) = _load_conv_weights_4(
+                        conv_weight, ch, w_aligned, self.conv_weight_is_bf16
+                    )
+                    if cutlass.const_expr(self.has_conv_bias):
+                        b_reg[h_idx, rep] = Float32(conv_bias[ch])
+                    if l_begin == Int32(0):
+                        if use_hist:
+                            st_ch = st_slot_base + ch * conv_state_ch_stride
+                            for tap in cutlass.range_constexpr(3):
+                                hist_reg[h_idx, rep, tap] = Float32(
+                                    conv_state[st_ch + Int64(tap)]
+                                )
+                        else:
+                            for tap in cutlass.range_constexpr(3):
+                                hist_reg[h_idx, rep, tap] = Float32(0.0)
+                    else:
+                        v_elem_off = v_head_off + split_elements + v_col.to(Int64)
+                        for tap in cutlass.range_constexpr(3):
+                            hist_reg[h_idx, rep, tap] = Float32(
+                                v[
+                                    (tok0 - Int32(3 - tap)).to(Int64) * v_stride
+                                    + v_elem_off
+                                ]
+                            )
+
+    @cute.jit
     def __call__(
         self,
         v: cute.Pointer,
@@ -1448,12 +2157,21 @@ class _RecurrenceKernel:
         ws: cute.Pointer,
         recurrent_state: cute.Pointer,
         output: cute.Pointer,
+        conv_weight: cute.Pointer,
+        conv_bias: cute.Pointer,
+        conv_state: cute.Pointer,
+        conv_state_indices: cute.Pointer,
+        conv_state_is_fresh: cute.Pointer,
         v_stride: Int64,
         out_stride: Int64,
         slot_stride: Int64,
         init_stride: Int64,
         final_stride: Int64,
         cp_stride: Int64,
+        conv_state_slot_stride: Int64,
+        conv_state_ch_stride: Int64,
+        conv_idx_stride: Int64,
+        conv_fresh_stride: Int64,
         window: Int32,
         seq_capacity: Int32,
         stream: cuda.CUstream,
@@ -1472,12 +2190,21 @@ class _RecurrenceKernel:
             ws,
             recurrent_state,
             output,
+            conv_weight,
+            conv_bias,
+            conv_state,
+            conv_state_indices,
+            conv_state_is_fresh,
             v_stride,
             out_stride,
             slot_stride,
             init_stride,
             final_stride,
             cp_stride,
+            conv_state_slot_stride,
+            conv_state_ch_stride,
+            conv_idx_stride,
+            conv_fresh_stride,
             window,
             seq_capacity,
         ).launch(
@@ -1503,12 +2230,21 @@ class _RecurrenceKernel:
         ws: cute.Pointer,
         recurrent_state: cute.Pointer,
         output: cute.Pointer,
+        conv_weight: cute.Pointer,
+        conv_bias: cute.Pointer,
+        conv_state: cute.Pointer,
+        conv_state_indices: cute.Pointer,
+        conv_state_is_fresh: cute.Pointer,
         v_stride: Int64,
         out_stride: Int64,
         slot_stride: Int64,
         init_stride: Int64,
         final_stride: Int64,
         cp_stride: Int64,
+        conv_state_slot_stride: Int64,
+        conv_state_ch_stride: Int64,
+        conv_idx_stride: Int64,
+        conv_fresh_stride: Int64,
         window: Int32,
         seq_capacity: Int32,
     ):
@@ -1639,6 +2375,32 @@ class _RecurrenceKernel:
             prod_phase = Int32(1)
             count = Int32(0)
             if has_tiles:
+                if cutlass.const_expr(self.fuse_short_conv):
+                    w_reg = cute.make_rmem_tensor((H, self.v_conv_reps, 4), Float32)
+                    b_reg = cute.make_rmem_tensor((H, self.v_conv_reps), Float32)
+                    hist_reg = cute.make_rmem_tensor((H, self.v_conv_reps, 3), Float32)
+                    self._init_v_conv_regs(
+                        v,
+                        v_stride,
+                        conv_weight,
+                        conv_bias,
+                        conv_state,
+                        conv_state_indices,
+                        conv_state_is_fresh,
+                        conv_state_slot_stride,
+                        conv_state_ch_stride,
+                        conv_idx_stride,
+                        conv_fresh_stride,
+                        head,
+                        seq,
+                        start,
+                        l_begin,
+                        split_elements,
+                        lane,
+                        w_reg,
+                        b_reg,
+                        hist_reg,
+                    )
                 step = Int32(0)
                 while step < l_end - l_begin:
                     local = l_begin + step
@@ -1649,21 +2411,41 @@ class _RecurrenceKernel:
                     cute.arch.sync_warp()
                     token_base = start + local * Int32(CHUNK_TOKENS)
                     rows_live = cutlass.min(Int32(CHUNK_TOKENS), end - token_base)
-                    self._issue_tile(
-                        ws,
-                        v,
-                        v_aligned,
-                        stage_base + stage * Int32(self.stage_bytes),
-                        local_tile,
-                        head,
-                        token_base,
-                        rows_live,
-                        split_elements,
-                        v_stride,
-                        shared_ptr_to_u32(full_bar + stage),
-                        full_bar + stage,
-                        lane,
-                    )
+                    if cutlass.const_expr(self.fuse_short_conv):
+                        self._issue_tile_fused_conv(
+                            ws,
+                            v,
+                            v_aligned,
+                            stage_base + stage * Int32(self.stage_bytes),
+                            local_tile,
+                            head,
+                            token_base,
+                            rows_live,
+                            split_elements,
+                            v_stride,
+                            shared_ptr_to_u32(full_bar + stage),
+                            full_bar + stage,
+                            lane,
+                            w_reg,
+                            b_reg,
+                            hist_reg,
+                        )
+                    else:
+                        self._issue_tile(
+                            ws,
+                            v,
+                            v_aligned,
+                            stage_base + stage * Int32(self.stage_bytes),
+                            local_tile,
+                            head,
+                            token_base,
+                            rows_live,
+                            split_elements,
+                            v_stride,
+                            shared_ptr_to_u32(full_bar + stage),
+                            full_bar + stage,
+                            lane,
+                        )
                     if stage == Int32(self.stages - 1):
                         prod_phase = prod_phase ^ Int32(1)
                     count += Int32(1)
@@ -1998,9 +2780,22 @@ class _RecurrenceKernel:
                                     + (store_chunk * Int32(8)).to(Int64)
                                 )
                                 if out_aligned:
-                                    st_global_v4_u32(
-                                        _pointer_address(output, o_elem), c0, c1, c2, c3
-                                    )
+                                    if cutlass.const_expr(self.fuse_short_conv):
+                                        st_global_cs_v4_u32(
+                                            _pointer_address(output, o_elem),
+                                            c0,
+                                            c1,
+                                            c2,
+                                            c3,
+                                        )
+                                    else:
+                                        st_global_v4_u32(
+                                            _pointer_address(output, o_elem),
+                                            c0,
+                                            c1,
+                                            c2,
+                                            c3,
+                                        )
                                 else:
                                     f0, f1 = _bf16x2_to_f32x2(c0)
                                     f2, f3 = _bf16x2_to_f32x2(c1)
@@ -2155,6 +2950,232 @@ class _RecurrenceKernel:
                     empty_rank += Int32(self.rows)
 
 
+class _CommitConvStateKernel:
+    """Commit the final 3 raw Q/K/V tokens per sequence into ``conv_state``."""
+
+    def __init__(
+        self,
+        *,
+        heads: int,
+        num_householder: int,
+        max_seqs: int,
+        null_state_index: int | None = None,
+        use_pdl: bool = False,
+    ) -> None:
+        self.heads = int(heads)
+        self.num_householder = int(num_householder)
+        self.max_seqs = int(max_seqs)
+        self.q_dim = self.heads * KEY_HEAD_DIM
+        self.k_dim = self.heads * self.num_householder * KEY_HEAD_DIM
+        self.v_dim = self.heads * self.num_householder * VALUE_HEAD_DIM
+        self.conv_dim = self.q_dim + self.k_dim + self.v_dim
+        self.ch_blocks = (
+            self.conv_dim + _COMMIT_CONV_THREADS - 1
+        ) // _COMMIT_CONV_THREADS
+        self.has_null = null_state_index is not None
+        self.null_state_index = 0 if null_state_index is None else int(null_state_index)
+        self.use_pdl = bool(use_pdl)
+
+    @cute.jit
+    def _load_raw(
+        self,
+        q: cute.Pointer,
+        k: cute.Pointer,
+        v: cute.Pointer,
+        tok: Int32,
+        ch: Int32,
+        qs: Int64,
+        ks: Int64,
+        vs: Int64,
+    ) -> BFloat16:
+        t64 = tok.to(Int64)
+        out = BFloat16(0.0)
+        if ch < Int32(self.q_dim):
+            out = BFloat16(q[t64 * qs + ch.to(Int64)])
+        elif ch < Int32(self.q_dim + self.k_dim):
+            out = BFloat16(k[t64 * ks + (ch - Int32(self.q_dim)).to(Int64)])
+        else:
+            out = BFloat16(
+                v[t64 * vs + (ch - Int32(self.q_dim + self.k_dim)).to(Int64)]
+            )
+        return out
+
+    @cute.jit
+    def __call__(
+        self,
+        q: cute.Pointer,
+        k: cute.Pointer,
+        v: cute.Pointer,
+        cu_seqlens: cute.Pointer,
+        conv_state: cute.Pointer,
+        conv_state_indices: cute.Pointer,
+        conv_state_is_fresh: cute.Pointer,
+        num_seqs: cute.Pointer,
+        q_tok_stride: Int64,
+        k_tok_stride: Int64,
+        v_tok_stride: Int64,
+        conv_state_slot_stride: Int64,
+        conv_state_ch_stride: Int64,
+        conv_idx_stride: Int64,
+        conv_fresh_stride: Int64,
+        conv_state_width: Int32,
+        seq_capacity: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            q,
+            k,
+            v,
+            cu_seqlens,
+            conv_state,
+            conv_state_indices,
+            conv_state_is_fresh,
+            num_seqs,
+            q_tok_stride,
+            k_tok_stride,
+            v_tok_stride,
+            conv_state_slot_stride,
+            conv_state_ch_stride,
+            conv_idx_stride,
+            conv_fresh_stride,
+            conv_state_width,
+            seq_capacity,
+        ).launch(
+            grid=(self.ch_blocks, self.max_seqs, 1),
+            block=(_COMMIT_CONV_THREADS, 1, 1),
+            use_pdl=self.use_pdl,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        q: cute.Pointer,
+        k: cute.Pointer,
+        v: cute.Pointer,
+        cu_seqlens: cute.Pointer,
+        conv_state: cute.Pointer,
+        conv_state_indices: cute.Pointer,
+        conv_state_is_fresh: cute.Pointer,
+        num_seqs: cute.Pointer,
+        q_tok_stride: Int64,
+        k_tok_stride: Int64,
+        v_tok_stride: Int64,
+        conv_state_slot_stride: Int64,
+        conv_state_ch_stride: Int64,
+        conv_idx_stride: Int64,
+        conv_fresh_stride: Int64,
+        conv_state_width: Int32,
+        seq_capacity: Int32,
+    ):
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+            cute.arch.griddepcontrol_launch_dependents()
+
+        bx, seq, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        ch = Int32(bx) * Int32(_COMMIT_CONV_THREADS) + Int32(tid)
+        seq = Int32(seq)
+        live_seqs = cutlass.max(
+            Int32(0), cutlass.min(num_seqs[Int32(0)].to(Int32), seq_capacity)
+        )
+        if (seq < live_seqs) & (ch < Int32(self.conv_dim)):
+            conv_slot = Int64(conv_state_indices[seq.to(Int64) * conv_idx_stride])
+            start = cu_seqlens[seq].to(Int32)
+            end = cu_seqlens[seq + Int32(1)].to(Int32)
+            q_len = cutlass.max(Int32(0), end - start)
+            if (not _is_null_slot(conv_slot, self.has_null, self.null_state_index)) & (
+                q_len > Int32(0)
+            ):
+                is_fresh = conv_state_is_fresh[seq.to(Int64) * conv_fresh_stride].to(
+                    Int32
+                ) != Int32(0)
+                st = (
+                    conv_slot * conv_state_slot_stride
+                    + ch.to(Int64) * conv_state_ch_stride
+                )
+                h1 = BFloat16(0.0)
+                h2 = BFloat16(0.0)
+                if (q_len < Int32(CONV_STATE_LENGTH)) & (not is_fresh):
+                    h1 = BFloat16(conv_state[st + Int64(1)])
+                    h2 = BFloat16(conv_state[st + Int64(2)])
+
+                out0 = h1
+                if q_len >= Int32(3):
+                    out0 = self._load_raw(
+                        q,
+                        k,
+                        v,
+                        end - Int32(3),
+                        ch,
+                        q_tok_stride,
+                        k_tok_stride,
+                        v_tok_stride,
+                    )
+                elif q_len == Int32(2):
+                    out0 = h2
+                out1 = (
+                    self._load_raw(
+                        q,
+                        k,
+                        v,
+                        end - Int32(2),
+                        ch,
+                        q_tok_stride,
+                        k_tok_stride,
+                        v_tok_stride,
+                    )
+                    if q_len >= Int32(2)
+                    else h2
+                )
+                out2 = self._load_raw(
+                    q,
+                    k,
+                    v,
+                    end - Int32(1),
+                    ch,
+                    q_tok_stride,
+                    k_tok_stride,
+                    v_tok_stride,
+                )
+
+                conv_state[st + Int64(0)] = out0
+                conv_state[st + Int64(1)] = out1
+                conv_state[st + Int64(2)] = out2
+                tail = Int32(CONV_STATE_LENGTH)
+                while tail < conv_state_width:
+                    conv_state[st + tail.to(Int64)] = BFloat16(0.0)
+                    tail += Int32(1)
+
+
+def _conv_launch_args(binding, fuse_conv, conv_w_type, conv_b_type, idx_type):
+    if not fuse_conv:
+        return (
+            _fake_pointer(conv_w_type),
+            _fake_pointer(conv_b_type),
+            _fake_pointer(BFloat16),
+            _fake_pointer(idx_type),
+            _fake_pointer(Uint8),
+            1,
+            1,
+            1,
+            1,
+        )
+    return (
+        _pointer(binding.conv_weight, conv_w_type),
+        _pointer(binding.conv_bias, conv_b_type)
+        if binding.conv_bias is not None
+        else _fake_pointer(conv_b_type),
+        _pointer(binding.conv_state, BFloat16),
+        _pointer(binding.conv_state_indices, idx_type),
+        _pointer(binding.conv_state_is_fresh, Uint8),
+        binding.conv_state.stride(0),
+        binding.conv_state.stride(1),
+        binding.conv_state_indices.stride(0),
+        binding.conv_state_is_fresh.stride(0),
+    )
+
+
 def compile_prefill_kernels(
     layout,
     query,
@@ -2162,7 +3183,7 @@ def compile_prefill_kernels(
     *,
     use_pdl: bool | None = None,
 ) -> tuple:
-    """Compile prologue, prepare, and recurrence kernels for one GDP prefill plan."""
+    """Compile prologue, prepare, recurrence, and optional conv-commit kernels."""
     caps = layout.caps
     pdl = _pdl_enabled(ordinal) if use_pdl is None else bool(use_pdl)
     a_type = _numeric_type(getattr(torch, query.a_dtype))
@@ -2170,6 +3191,20 @@ def compile_prefill_kernels(
     a_log_type = _numeric_type(getattr(torch, query.a_log_dtype))
     dt_bias_type = _numeric_type(getattr(torch, query.dt_bias_dtype))
     idx_type = _numeric_type(getattr(torch, query.state_indices_dtype))
+    fuse_conv = bool(caps.fuse_short_conv)
+    has_conv_bias = fuse_conv and query.conv_bias_dtype is not None
+    conv_w_type = (
+        _numeric_type(getattr(torch, query.conv_weight_dtype))
+        if fuse_conv
+        else BFloat16
+    )
+    conv_b_type = (
+        _numeric_type(getattr(torch, query.conv_bias_dtype))
+        if has_conv_bias
+        else BFloat16
+    )
+    conv_idx_type = idx_type if fuse_conv else Int32
+    conv_w_is_bf16 = (not fuse_conv) or (query.conv_weight_dtype == "bfloat16")
 
     # 1. Prologue
     p_key = (
@@ -2230,6 +3265,12 @@ def compile_prefill_kernels(
         query.b_dtype,
         query.a_log_dtype,
         query.dt_bias_dtype,
+        fuse_conv,
+        query.conv_weight_dtype if fuse_conv else None,
+        query.conv_bias_dtype if fuse_conv else None,
+        caps.conv_round_before_silu if fuse_conv else False,
+        query.state_indices_dtype if fuse_conv else None,
+        caps.null_state_index if fuse_conv else None,
         pdl,
     )
     prep_cache = (ordinal, *prep_key)
@@ -2243,6 +3284,11 @@ def compile_prefill_kernels(
             qk_l2norm=caps.qk_l2norm,
             fused_gate=caps.fused_gate,
             use_pdl=pdl,
+            fuse_short_conv=fuse_conv,
+            has_conv_bias=has_conv_bias,
+            conv_weight_is_bf16=conv_w_is_bf16,
+            conv_round_before_silu=caps.conv_round_before_silu,
+            null_state_index=caps.null_state_index if fuse_conv else None,
         )
         raise_if_kernel_resolution_frozen(
             "cute.compile", target=prepk, cache_key=prep_cache
@@ -2260,7 +3306,12 @@ def compile_prefill_kernels(
             _fake_pointer(Int32),
             _fake_pointer(BFloat16),
             _fake_pointer(Float32),
-            *(Int64(1) for _ in range(4)),
+            _fake_pointer(conv_w_type),
+            _fake_pointer(conv_b_type),
+            _fake_pointer(BFloat16),
+            _fake_pointer(conv_idx_type),
+            _fake_pointer(Uint8),
+            *(Int64(1) for _ in range(8)),
             Float32(1.0),
             Float32(1e-6),
             Int32(0),
@@ -2268,7 +3319,7 @@ def compile_prefill_kernels(
             Int32(0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdp_prefill.prepare", 2, prep_key
+                "sequence.gdp_prefill.prepare", 3, prep_key
             ),
         )
 
@@ -2292,6 +3343,19 @@ def compile_prefill_kernels(
                 if binding.dt_bias is not None
                 else _fake_pointer(dt_bias_type)
             )
+            (
+                cw_ptr,
+                cb_ptr,
+                cs_ptr,
+                ci_ptr,
+                cf_ptr,
+                cs_slot_stride,
+                cs_ch_stride,
+                ci_stride,
+                cf_stride,
+            ) = _conv_launch_args(
+                binding, fuse_conv, conv_w_type, conv_b_type, conv_idx_type
+            )
             raw_prep(
                 _pointer(binding.q, BFloat16),
                 _pointer(binding.k, BFloat16),
@@ -2304,10 +3368,19 @@ def compile_prefill_kernels(
                 _pointer(binding.pos_local, Int32),
                 _pointer(binding.ws, BFloat16),
                 _pointer(binding.ws, Float32),
+                cw_ptr,
+                cb_ptr,
+                cs_ptr,
+                ci_ptr,
+                cf_ptr,
                 binding.q.stride(0),
                 binding.k.stride(0),
                 binding.a.stride(0),
                 binding.b.stride(0),
+                cs_slot_stride,
+                cs_ch_stride,
+                ci_stride,
+                cf_stride,
                 float(scale),
                 float(eps),
                 has_lb,
@@ -2332,6 +3405,10 @@ def compile_prefill_kernels(
         caps.checkpoint_export,
         caps.null_state_index,
         query.state_indices_dtype,
+        fuse_conv,
+        query.conv_weight_dtype if fuse_conv else None,
+        query.conv_bias_dtype if fuse_conv else None,
+        caps.conv_round_before_silu if fuse_conv else False,
         pdl,
     )
     rec_cache = (ordinal, *rec_key)
@@ -2348,6 +3425,10 @@ def compile_prefill_kernels(
             checkpoint_export=caps.checkpoint_export,
             null_state_index=caps.null_state_index,
             use_pdl=pdl,
+            fuse_short_conv=fuse_conv,
+            has_conv_bias=has_conv_bias,
+            conv_weight_is_bf16=conv_w_is_bf16,
+            conv_round_before_silu=caps.conv_round_before_silu,
         )
         raise_if_kernel_resolution_frozen(
             "cute.compile", target=rk, cache_key=rec_cache
@@ -2367,12 +3448,17 @@ def compile_prefill_kernels(
             _fake_pointer(cutlass.Int8),
             _fake_pointer(Float32),
             _fake_pointer(BFloat16),
-            *(Int64(1) for _ in range(6)),
+            _fake_pointer(conv_w_type),
+            _fake_pointer(conv_b_type),
+            _fake_pointer(BFloat16),
+            _fake_pointer(idx_type),
+            _fake_pointer(Uint8),
+            *(Int64(1) for _ in range(10)),
             Int32(0),
             Int32(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdp_prefill.recurrence", 2, rec_key
+                "sequence.gdp_prefill.recurrence", 3, rec_key
             ),
         )
 
@@ -2392,6 +3478,19 @@ def compile_prefill_kernels(
                 if binding.checkpoint_state_indices is not None
                 else 1
             )
+            (
+                cw_ptr,
+                cb_ptr,
+                cs_ptr,
+                ci_ptr,
+                cf_ptr,
+                cs_slot_stride,
+                cs_ch_stride,
+                ci_stride,
+                cf_stride,
+            ) = _conv_launch_args(
+                binding, fuse_conv, conv_w_type, conv_b_type, idx_type
+            )
             raw_rec(
                 _pointer(binding.v, BFloat16),
                 _pointer(binding.cu_seqlens, Int32),
@@ -2406,12 +3505,21 @@ def compile_prefill_kernels(
                 _pointer(binding.ws, cutlass.Int8),
                 _pointer(binding.recurrent_state, Float32),
                 _pointer(binding.output, BFloat16),
+                cw_ptr,
+                cb_ptr,
+                cs_ptr,
+                ci_ptr,
+                cf_ptr,
                 binding.v.stride(0),
                 binding.output.stride(0),
                 binding.recurrent_state.stride(0),
                 binding.initial_state_indices.stride(0),
                 binding.final_state_indices.stride(0),
                 cp_stride,
+                cs_slot_stride,
+                cs_ch_stride,
+                ci_stride,
+                cf_stride,
                 int(window),
                 binding.seq_capacity,
                 current_cuda_stream(),
@@ -2421,7 +3529,77 @@ def compile_prefill_kernels(
         _RECURRENCE_CACHE[rec_cache] = launch_recurrence
         recurrence_fn = launch_recurrence
 
-    return (prologue_fn, prepare_fn, recurrence_fn)
+    if not fuse_conv:
+        return (prologue_fn, prepare_fn, recurrence_fn)
+
+    # 4. Commit conv_state (fused short_conv only)
+    commit_key = (
+        caps.heads,
+        caps.num_householder,
+        caps.max_seqs,
+        caps.null_state_index,
+        query.state_indices_dtype,
+        pdl,
+    )
+    commit_cache = (ordinal, *commit_key)
+    commit_fn = _COMMIT_CONV_CACHE.get(commit_cache)
+    if commit_fn is None:
+        ck = _CommitConvStateKernel(
+            heads=caps.heads,
+            num_householder=caps.num_householder,
+            max_seqs=caps.max_seqs,
+            null_state_index=caps.null_state_index,
+            use_pdl=pdl,
+        )
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=ck, cache_key=commit_cache
+        )
+        raw_commit = b12x_compile(
+            ck,
+            _fake_pointer(BFloat16),
+            _fake_pointer(BFloat16),
+            _fake_pointer(BFloat16),
+            _fake_pointer(Int32),
+            _fake_pointer(BFloat16),
+            _fake_pointer(idx_type),
+            _fake_pointer(Uint8),
+            _fake_pointer(Int32),
+            *(Int64(1) for _ in range(7)),
+            Int32(CONV_STATE_LENGTH),
+            Int32(1),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "sequence.gdp_prefill.commit_conv_state", 1, commit_key
+            ),
+        )
+
+        def launch_commit_conv(binding) -> None:
+            raw_commit(
+                _pointer(binding.q, BFloat16),
+                _pointer(binding.k, BFloat16),
+                _pointer(binding.v, BFloat16),
+                _pointer(binding.cu_seqlens, Int32),
+                _pointer(binding.conv_state, BFloat16),
+                _pointer(binding.conv_state_indices, idx_type),
+                _pointer(binding.conv_state_is_fresh, Uint8),
+                _pointer(binding.num_seqs, Int32),
+                binding.q.stride(0),
+                binding.k.stride(0),
+                binding.v.stride(0),
+                binding.conv_state.stride(0),
+                binding.conv_state.stride(1),
+                binding.conv_state_indices.stride(0),
+                binding.conv_state_is_fresh.stride(0),
+                int(binding.conv_state.shape[2]),
+                binding.seq_capacity,
+                current_cuda_stream(),
+            )
+
+        attach_programs(launch_commit_conv, raw_commit)
+        _COMMIT_CONV_CACHE[commit_cache] = launch_commit_conv
+        commit_fn = launch_commit_conv
+
+    return (prologue_fn, prepare_fn, recurrence_fn, commit_fn)
 
 
 def run_prefill(
@@ -2433,7 +3611,7 @@ def run_prefill(
     decay_lower_bound: float | None,
     windows: int,
 ) -> None:
-    prologue, prepare, recurrence = programs
+    prologue, prepare, recurrence = programs[:3]
     prologue(binding)
     for window in range(windows):
         prepare(
@@ -2444,12 +3622,15 @@ def run_prefill(
             window=window,
         )
         recurrence(binding, window=window)
+    if len(programs) == 4:
+        programs[3](binding)
 
 
 def clear_caches() -> None:
     _PROLOGUE_CACHE.clear()
     _PREPARE_CACHE.clear()
     _RECURRENCE_CACHE.clear()
+    _COMMIT_CONV_CACHE.clear()
 
 
 __all__ = ["clear_caches", "compile_prefill_kernels", "run_prefill"]

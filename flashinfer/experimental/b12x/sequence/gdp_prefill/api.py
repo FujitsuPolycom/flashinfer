@@ -6,7 +6,7 @@ from ..._lib.gating import default_is_supported
 from . import reference
 from ._cute_kernels import clear_caches
 from ._impl import Binding, Caps, Plan, bind, plan, run
-from ._ops import gdp_prefill_out
+from ._ops import gdp_prefill_fused_conv_out, gdp_prefill_out
 from ._preparation import invocation_from_tensors
 from ._tuning import GdpPrefillConfig, GdpPrefillQuery
 
@@ -24,6 +24,7 @@ __all__ = [
     "Plan",
     "bind",
     "clear_caches",
+    "gdp_prefill_fused_conv_out",
     "gdp_prefill_out",
     "invocation_from_tensors",
     "is_supported",

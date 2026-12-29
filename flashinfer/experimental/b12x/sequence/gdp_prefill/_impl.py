@@ -19,6 +19,7 @@ from b12x.preparation import FrozenMapping, Plan
 from b12x.preparation.types import require_prepared
 
 from .._shared.tensors import (
+    byte_interval,
     canonical_device,
     overlaps,
     positive,
@@ -26,9 +27,11 @@ from .._shared.tensors import (
     require_row_contiguous,
     require_tensor,
 )
-from ._ops import gdp_prefill_out
+from ._ops import gdp_prefill_fused_conv_out, gdp_prefill_out
 from ._tuning import (
     CHUNK_TOKENS,
+    CONV_KERNEL_SIZE,
+    CONV_STATE_LENGTH,
     GdpPrefillConfig,
     KEY_HEAD_DIM,
     MAX_HOUSEHOLDER,
@@ -59,6 +62,9 @@ class Caps:
     checkpoint_export: bool = False
     null_state_index: int | None = None
     chunk_tokens: int = CHUNK_TOKENS
+    fuse_short_conv: bool = False
+    conv_kernel_size: int = CONV_KERNEL_SIZE
+    conv_round_before_silu: bool = False
 
     def __post_init__(self) -> None:
         device = canonical_device(self.device)
@@ -104,6 +110,17 @@ class Caps:
         object.__setattr__(self, "qk_l2norm", bool(self.qk_l2norm))
         object.__setattr__(self, "fused_gate", bool(self.fused_gate))
         object.__setattr__(self, "checkpoint_export", bool(self.checkpoint_export))
+        object.__setattr__(self, "fuse_short_conv", bool(self.fuse_short_conv))
+        object.__setattr__(
+            self, "conv_round_before_silu", bool(self.conv_round_before_silu)
+        )
+        if (
+            type(self.conv_kernel_size) is not int
+            or self.conv_kernel_size != CONV_KERNEL_SIZE
+        ):
+            raise ValueError(
+                f"GDP prefill conv_kernel_size must be {CONV_KERNEL_SIZE}, got {self.conv_kernel_size}"
+            )
         if self.null_state_index is not None:
             if isinstance(self.null_state_index, bool):
                 raise TypeError("null_state_index must be an integer or None")
@@ -125,6 +142,13 @@ class Caps:
     def tiles_capacity(self) -> int:
         """Upper bound on packed 16-token chunk tiles across ``max_seqs`` sequences."""
         return tiles_capacity(self.max_tokens, self.max_seqs)
+
+    @property
+    def conv_dim(self) -> int:
+        """Total concatenated Q/K/V channel count for fused causal short convolution."""
+        return self.heads * (
+            KEY_HEAD_DIM + self.num_householder * (KEY_HEAD_DIM + VALUE_HEAD_DIM)
+        )
 
 
 @dataclass(frozen=True)
@@ -252,6 +276,11 @@ class Binding:
     token_capacity: int
     seq_capacity: int
     plan: Plan | None = None
+    conv_weight: torch.Tensor | None = None
+    conv_bias: torch.Tensor | None = None
+    conv_state: torch.Tensor | None = None
+    conv_state_indices: torch.Tensor | None = None
+    conv_state_is_fresh: torch.Tensor | None = None
 
 
 def _record_view(
@@ -308,6 +337,11 @@ def _bind(
     final_state_indices: torch.Tensor | None = None,
     checkpoint_state_indices: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    conv_weight: torch.Tensor | None = None,
+    conv_bias: torch.Tensor | None = None,
+    conv_state: torch.Tensor | None = None,
+    conv_state_indices: torch.Tensor | None = None,
+    conv_state_is_fresh: torch.Tensor | None = None,
 ) -> Binding:
     """Bind caller tensors to a materialized GDP prefill layout without launching work."""
     if not isinstance(layout, _Layout):
@@ -473,6 +507,85 @@ def _bind(
         device=device,
         dtypes=(torch.bfloat16,),
     )
+    if caps.fuse_short_conv:
+        if (
+            conv_weight is None
+            or conv_state is None
+            or conv_state_indices is None
+            or conv_state_is_fresh is None
+        ):
+            raise ValueError(
+                "fuse_short_conv=True requires conv_weight, conv_state, "
+                "conv_state_indices, and conv_state_is_fresh"
+            )
+        conv_dim = caps.conv_dim
+        require_tensor(
+            "conv_weight",
+            conv_weight,
+            shape=(conv_dim, CONV_KERNEL_SIZE),
+            device=device,
+            dtypes=(torch.bfloat16, torch.float32),
+        )
+        if conv_bias is not None:
+            require_tensor(
+                "conv_bias",
+                conv_bias,
+                shape=(conv_dim,),
+                device=device,
+                dtypes=(torch.bfloat16, torch.float32),
+            )
+        if conv_state.ndim != 3:
+            raise ValueError(
+                f"conv_state must be 3D [slots, conv_dim, width], got {tuple(conv_state.shape)}"
+            )
+        conv_state_width = int(conv_state.shape[2])
+        if conv_state_width < CONV_STATE_LENGTH:
+            raise ValueError(
+                f"conv_state width must be >= {CONV_STATE_LENGTH}, got {conv_state_width}"
+            )
+        require_tensor(
+            "conv_state",
+            conv_state,
+            shape=(caps.max_state_slots, conv_dim, conv_state_width),
+            device=device,
+            dtypes=(torch.bfloat16,),
+            contiguous=False,
+        )
+        if (
+            conv_state.stride(2) != 1
+            or conv_state.stride(1) < conv_state_width
+            or conv_state.stride(0) < conv_dim * conv_state.stride(1)
+        ):
+            raise ValueError(
+                f"conv_state must have unit last stride and non-overlapping "
+                f"channel/slot strides, got shape={tuple(conv_state.shape)} "
+                f"strides={tuple(conv_state.stride())}"
+            )
+        _require_1d_indices(
+            "conv_state_indices",
+            conv_state_indices,
+            length=seq_capacity,
+            device=device,
+            dtypes=(initial_state_indices.dtype,),
+        )
+        _require_1d_indices(
+            "conv_state_is_fresh",
+            conv_state_is_fresh,
+            length=seq_capacity,
+            device=device,
+            dtypes=(torch.bool,),
+        )
+    elif any(
+        t is not None
+        for t in (
+            conv_weight,
+            conv_bias,
+            conv_state,
+            conv_state_indices,
+            conv_state_is_fresh,
+        )
+    ):
+        raise ValueError("conv_* operands require Caps.fuse_short_conv=True")
 
     views = {
         "band_base": _record_view(
@@ -498,11 +611,13 @@ def _bind(
         ),
     }
 
-    mutable = (
+    mutable: list[tuple[str, torch.Tensor]] = [
         ("scratch", storage),
         ("recurrent_state", recurrent_state),
         ("output", output),
-    )
+    ]
+    if conv_state is not None:
+        mutable.append(("conv_state", conv_state))
     read_only: list[tuple[str, torch.Tensor]] = [
         ("q", q),
         ("k", k),
@@ -523,15 +638,23 @@ def _bind(
         read_only.append(("checkpoint_state_indices", checkpoint_state_indices))
     if checkpoint_offsets is not None:
         read_only.append(("checkpoint_offsets", checkpoint_offsets))
+    if conv_weight is not None:
+        read_only.append(("conv_weight", conv_weight))
+    if conv_bias is not None:
+        read_only.append(("conv_bias", conv_bias))
+    if conv_state_indices is not None:
+        read_only.append(("conv_state_indices", conv_state_indices))
+    if conv_state_is_fresh is not None:
+        read_only.append(("conv_state_is_fresh", conv_state_is_fresh))
 
     for i, (left_name, left) in enumerate(mutable):
         for right_name, right in mutable[i + 1 :]:
-            if overlaps(left, right):
+            if _tensors_overlap(left, right):
                 raise ValueError(
                     f"mutable buffers {left_name} and {right_name} must not overlap"
                 )
         for right_name, right in read_only:
-            if overlaps(left, right):
+            if _tensors_overlap(left, right):
                 raise ValueError(
                     f"mutable buffer {left_name} must not overlap read-only tensor {right_name}"
                 )
@@ -559,7 +682,40 @@ def _bind(
         output=output,
         token_capacity=token_capacity,
         seq_capacity=seq_capacity,
+        conv_weight=conv_weight,
+        conv_bias=conv_bias,
+        conv_state=conv_state,
+        conv_state_indices=conv_state_indices,
+        conv_state_is_fresh=conv_state_is_fresh,
     )
+
+
+def _tensors_overlap(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Return True if ``left`` and ``right`` may share any storage byte.
+
+    Extends bounding-box ``overlaps`` with an exact O(1) periodic-slot test so
+    interleaved per-slot state pools (e.g. ``[slot, (recurrent_state, conv_state)]``
+    sharing one outer byte stride) are recognized as byte-disjoint while still
+    catching intra-slot and cross-slot aliasing.
+    """
+    if not overlaps(left, right):
+        return False
+    if left.ndim >= 1 and right.ndim >= 1:
+        left_slots = int(left.shape[0])
+        right_slots = int(right.shape[0])
+        slot_bytes = int(left.stride(0)) * int(left.element_size())
+        if (
+            left_slots > 0
+            and right_slots > 0
+            and slot_bytes > 0
+            and slot_bytes == int(right.stride(0)) * int(right.element_size())
+        ):
+            l_start, l_end = byte_interval(left[0])
+            r_start, r_end = byte_interval(right[0])
+            k_min = ((r_start - l_end) // slot_bytes) + 1
+            k_max = (r_end - l_start - 1) // slot_bytes
+            return max(k_min, -(right_slots - 1)) <= min(k_max, left_slots - 1)
+    return True
 
 
 def _check_run_scalars(
@@ -614,8 +770,13 @@ def run(
     bounds on the device counts that limit how many windows are launched. A
     sequence spanning multiple windows keeps its running state in its final
     state slot between windows, so its final slot must be non-null. Zero-length
-    sequences copy initial state to final state; a null initial slot supplies
-    zero state, and null destinations remain untouched.
+    sequences copy initial state to final state and leave ``conv_state``
+    untouched; a null initial slot supplies zero state, and null destinations
+    remain untouched. With ``Caps.fuse_short_conv=True``, null
+    ``conv_state_indices`` (``< 0`` or ``== Caps.null_state_index``) supply
+    zero convolution history and suppress ``conv_state`` commits while still
+    convolving live tokens (unlike standalone ``b12x.sequence.short_conv``,
+    which zeroes outputs for negative slots).
     """
     if not isinstance(binding, Binding):
         raise TypeError("binding must be gdp_prefill.Binding")
@@ -625,7 +786,7 @@ def run(
     state._check(binding)
     scale_val, eps_val, lb_val = _check_run_scalars(scale, eps, decay_lower_bound)
     state.layout.launched_windows(max_live_tokens, max_live_seqs)
-    gdp_prefill_out(
+    common_tensors = (
         binding.scratch,
         binding.q,
         binding.k,
@@ -643,6 +804,8 @@ def run(
         binding.num_seqs,
         binding.num_tokens,
         binding.output,
+    )
+    common_scalars = (
         binding.plan.handle,
         scale_val,
         eps_val,
@@ -650,6 +813,22 @@ def run(
         max_live_tokens,
         max_live_seqs,
     )
+    if state.layout.caps.fuse_short_conv:
+        assert binding.conv_weight is not None
+        assert binding.conv_state is not None
+        assert binding.conv_state_indices is not None
+        assert binding.conv_state_is_fresh is not None
+        gdp_prefill_fused_conv_out(
+            *common_tensors,
+            binding.conv_weight,
+            binding.conv_bias,
+            binding.conv_state,
+            binding.conv_state_indices,
+            binding.conv_state_is_fresh,
+            *common_scalars,
+        )
+    else:
+        gdp_prefill_out(*common_tensors, *common_scalars)
     return binding.output
 
 
