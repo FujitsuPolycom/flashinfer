@@ -79,7 +79,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 33
+BVT33_COMPILE_VERSION = 34
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 

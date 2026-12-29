@@ -399,7 +399,7 @@ def b3_st_global_f16_from_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -
     llvm.inline_asm(
         None,
         [Int64(addr).ir_value(loc=loc, ip=ip), Float32(val).ir_value(loc=loc, ip=ip)],
-        "{ .reg .b16 h; cvt.rn.f16.f32 h, $1; st.global.b16 [$0], h; }",
+        "{ .reg .f32 c; .reg .b16 h; min.f32 c, $1, 0f477FE000; max.f32 c, c, 0fC77FE000; cvt.rn.f16.f32 h, c; st.global.b16 [$0], h; }",
         "l,f",
         has_side_effects=True,
         is_align_stack=False,
@@ -1082,6 +1082,24 @@ def b3_pack_f32x2_to_h2(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
             T.i32(),
             [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
             "cvt.rn.f16x2.f32 $0, $2, $1;",
+            "=r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b3_pack_f32x2_to_h2_sat(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
+    """Pack two FP32 values to FP16x2 saturated to [-65504, 65504] (no +/-Inf, BVT4-008)."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
+            "{ .reg .f32 c1, c2; min.f32 c1, $1, 0f477FE000; max.f32 c1, c1, 0fC77FE000; min.f32 c2, $2, 0f477FE000; max.f32 c2, c2, 0fC77FE000; cvt.rn.f16x2.f32 $0, c2, c1; }",
             "=r,f,f",
             has_side_effects=False,
             is_align_stack=False,

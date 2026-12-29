@@ -48,6 +48,7 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_ld_shared_v2_u32,
     b3_ldmatrix_x4,
     b3_pack_f32x2_to_h2,
+    b3_pack_f32x2_to_h2_sat,
     b3_pow2_ceil_ue8m0,
     b3_shfl_xor_f32,
     b3_st_global_f16_from_f32,
@@ -2420,11 +2421,11 @@ class Bvt33DecW2FusedH128Kernel:
                 v0, v1, v2, v3 = b3_k32_perm_warp4(v0, v1, v2, v3, lane)
                 b3_st_shared_u32(
                     s_x_h2 + Uint32((col >> Int32(1)) * Int32(4)),
-                    b3_pack_f32x2_to_h2(v0, v1),
+                    b3_pack_f32x2_to_h2_sat(v0, v1),
                 )
                 b3_st_shared_u32(
                     s_x_h2 + Uint32(((col >> Int32(1)) + Int32(1)) * Int32(4)),
-                    b3_pack_f32x2_to_h2(v2, v3),
+                    b3_pack_f32x2_to_h2_sat(v2, v3),
                 )
                 blk = blk + Int32(4)
             cute.arch.sync_threads()

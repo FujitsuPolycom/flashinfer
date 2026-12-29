@@ -379,7 +379,7 @@ def b33_e4m3x2x4_dot_h2x4_f32(
     loc=None,
     ip=None,
 ) -> Float32:
-    """Blackwell native cvt.rn.f16x2.e4m3x2 x 4 directly from 4x u16 pairs + half2 FMA dot -> FP32."""
+    """Blackwell cvt.rn.f16x2.e4m3x2 x 4 + streamed dual-acc FP32 FMA dot (zero FP16 overflow, BVT4-008)."""
     return Float32(
         llvm.inline_asm(
             T.f32(),
@@ -389,26 +389,42 @@ def b33_e4m3x2x4_dot_h2x4_f32(
             ],
             """
             {
-                .reg .b16 q0, q1, q2, q3;
-                .reg .b32 w0, w1, w2, w3, acc;
-                .reg .b16 h0, h1;
-                .reg .f32 f0, f1;
-                cvt.u16.u32 q0, $1;
-                cvt.u16.u32 q1, $2;
-                cvt.u16.u32 q2, $3;
-                cvt.u16.u32 q3, $4;
-                cvt.rn.f16x2.e4m3x2 w0, q0;
-                cvt.rn.f16x2.e4m3x2 w1, q1;
-                cvt.rn.f16x2.e4m3x2 w2, q2;
-                cvt.rn.f16x2.e4m3x2 w3, q3;
-                mul.rn.f16x2 acc, w0, $5;
-                fma.rn.f16x2 acc, w1, $6, acc;
-                fma.rn.f16x2 acc, w2, $7, acc;
-                fma.rn.f16x2 acc, w3, $8, acc;
-                mov.b32 {h0, h1}, acc;
-                cvt.f32.f16 f0, h0;
-                cvt.f32.f16 f1, h1;
-                add.f32 $0, f0, f1;
+                .reg .b16 q, wh0, wh1, xh0, xh1;
+                .reg .b32 w;
+                .reg .f32 wf0, wf1, xf0, xf1, acc0, acc1;
+                cvt.u16.u32 q, $1;
+                cvt.rn.f16x2.e4m3x2 w, q;
+                mov.b32 {wh0, wh1}, w;
+                mov.b32 {xh0, xh1}, $5;
+                cvt.f32.f16 wf0, wh0; cvt.f32.f16 xf0, xh0;
+                cvt.f32.f16 wf1, wh1; cvt.f32.f16 xf1, xh1;
+                mul.f32 acc0, wf0, xf0;
+                mul.f32 acc1, wf1, xf1;
+                cvt.u16.u32 q, $2;
+                cvt.rn.f16x2.e4m3x2 w, q;
+                mov.b32 {wh0, wh1}, w;
+                mov.b32 {xh0, xh1}, $6;
+                cvt.f32.f16 wf0, wh0; cvt.f32.f16 xf0, xh0;
+                cvt.f32.f16 wf1, wh1; cvt.f32.f16 xf1, xh1;
+                fma.rn.f32 acc0, wf0, xf0, acc0;
+                fma.rn.f32 acc1, wf1, xf1, acc1;
+                cvt.u16.u32 q, $3;
+                cvt.rn.f16x2.e4m3x2 w, q;
+                mov.b32 {wh0, wh1}, w;
+                mov.b32 {xh0, xh1}, $7;
+                cvt.f32.f16 wf0, wh0; cvt.f32.f16 xf0, xh0;
+                cvt.f32.f16 wf1, wh1; cvt.f32.f16 xf1, xh1;
+                fma.rn.f32 acc0, wf0, xf0, acc0;
+                fma.rn.f32 acc1, wf1, xf1, acc1;
+                cvt.u16.u32 q, $4;
+                cvt.rn.f16x2.e4m3x2 w, q;
+                mov.b32 {wh0, wh1}, w;
+                mov.b32 {xh0, xh1}, $8;
+                cvt.f32.f16 wf0, wh0; cvt.f32.f16 xf0, xh0;
+                cvt.f32.f16 wf1, wh1; cvt.f32.f16 xf1, xh1;
+                fma.rn.f32 acc0, wf0, xf0, acc0;
+                fma.rn.f32 acc1, wf1, xf1, acc1;
+                add.f32 $0, acc0, acc1;
             }
             """,
             "=f,r,r,r,r,r,r,r,r",
@@ -419,7 +435,6 @@ def b33_e4m3x2x4_dot_h2x4_f32(
             ip=ip,
         )
     )
-
 
 @dsl_user_op
 def b33_mma_4x_e4m3_sfb127(
