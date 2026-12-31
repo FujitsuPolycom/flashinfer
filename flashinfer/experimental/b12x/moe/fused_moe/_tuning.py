@@ -2129,10 +2129,25 @@ def _sm121_csf_default_config(
         if not _csf_inline_eligible(query, config):
             return config
         # Wide-expert scale planes spill SM121 L2 even at low active token
-        # counts; smaller experts keep expanded scales resident in L2.
-        if query.intermediate_size >= 1024 and (
-            query.hidden_size >= 7168
-            or (query.hidden_size >= 6144 and query.num_tokens >= 8)
+        # counts, as do high-expert-count LatentMoE tables (e.g. Hy4.1-flash
+        # E=512, top_k=16, H=1536, I=768 -> 113.2 MiB expanded scale planes vs
+        # 24 MiB SM121 L2), where separate CSF expansion loses 1.13x-1.59x on
+        # GB10 (measured M=1..32: -0.75 to -46.69 ms across 41 layers).
+        expanded_nvfp4_scale_bytes = query.num_experts * (
+            moe_activation_w1_rows(query.activation, query.intermediate_size)
+            * ((query.hidden_size + 15) // 16)
+            + query.hidden_size * ((query.intermediate_size + 15) // 16)
+        )
+        if (
+            query.intermediate_size >= 1024
+            and (
+                query.hidden_size >= 7168
+                or (query.hidden_size >= 6144 and query.num_tokens >= 8)
+            )
+        ) or (
+            query.num_experts >= 256
+            and query.top_k >= 16
+            and expanded_nvfp4_scale_bytes > 24 * 1024 * 1024
         ):
             return replace(config, csf_inline_scales=True)
         return config
