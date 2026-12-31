@@ -35,8 +35,10 @@ from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global_l2hint,
     create_l2_evict_first_policy,
     get_ptr_as_int64,
+    ld_global_nc_v4_u32,
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
+    st_shared_v4_u32,
 )
 from b12x._lib.intrinsics.mma import mma_m16n8k32_f32_e4m3
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
@@ -66,7 +68,9 @@ _WARPS = _THREADS // 32
 _PAGES_PER_STEP = 4
 _STEP_TOKENS = _PAGES_PER_STEP * _PAGE_SIZE
 _TOPK_MAX = 2048
-_MAX_HEADS = 14
+_INLINE_MAX_HEADS = 14
+_Q_HEAD_CHUNK = 8
+_MAX_HEADS = 16
 _MAX_SPLITS = 24
 _MAX_SPLITS_GROUPED = 48
 _GROUPED_SPLIT_MIN_Q_CNT = 4
@@ -1078,6 +1082,8 @@ class _FP8GroupedScoreKernel:
         carry_cap: int,
     ):
         self.num_heads = int(num_heads)
+        self.chunked_heads = self.num_heads > _INLINE_MAX_HEADS
+        self.q_smem_heads = _Q_HEAD_CHUNK if self.chunked_heads else self.num_heads
         self.topk = int(topk)
         self.carry_slots = int(carry_slots)
         self.carry_cap = int(carry_cap)
@@ -1164,6 +1170,8 @@ class _FP8GroupedScoreKernel:
         groups_per_wave = grid_dim // safe_splits
 
         num_heads = self.num_heads
+        chunked_heads = self.chunked_heads
+        q_smem_heads = self.q_smem_heads
         q_tile = _Q_TILE
         carry_slots = self.carry_slots
         topk_static = self.topk
@@ -1187,7 +1195,7 @@ class _FP8GroupedScoreKernel:
         smem = cutlass.utils.SmemAllocator()
         s_q = smem.allocate_tensor(
             cutlass.Uint8,
-            cute.make_layout((q_tile * num_heads * _INDEX_HEAD_DIM,)),
+            cute.make_layout((q_tile * q_smem_heads * _INDEX_HEAD_DIM,)),
             byte_alignment=128,
         )
         s_union = smem.allocate_tensor(
@@ -1343,30 +1351,31 @@ class _FP8GroupedScoreKernel:
                 s_w[v] = wv
                 v += Int32(threads)
 
-            v = tx
-            while v < Int32(total_q_vecs):
-                col = v & Int32(7)
-                row_vh = v >> Int32(3)
-                ql = row_vh // Int32(num_heads)
-                h = row_vh - ql * Int32(num_heads)
-                qg = Int32(s_q_rows[ql])
-                safe_qg = qg if qg >= Int32(0) else Int32(0)
-                dst_addr = (
-                    s_q_base
-                    + h * Int32(16 * _INDEX_HEAD_DIM)
-                    + _permuted_offset_128b(ql, col, Int32(8)) * Int32(16)
-                )
-                src_off = Int64(safe_qg) * Int64(num_heads * _INDEX_HEAD_DIM) + Int64(
-                    h * _INDEX_HEAD_DIM + col * 16
-                )
-                cp_async4_shared_global_pred(
-                    dst_addr,
-                    get_ptr_as_int64(q_bytes, src_off),
-                    Int32(1) if qg >= Int32(0) else Int32(0),
-                )
-                v += Int32(threads)
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_wait_group(0)
+            if cutlass.const_expr(not chunked_heads):
+                v = tx
+                while v < Int32(total_q_vecs):
+                    col = v & Int32(7)
+                    row_vh = v >> Int32(3)
+                    ql = row_vh // Int32(num_heads)
+                    h = row_vh - ql * Int32(num_heads)
+                    qg = Int32(s_q_rows[ql])
+                    safe_qg = qg if qg >= Int32(0) else Int32(0)
+                    dst_addr = (
+                        s_q_base
+                        + h * Int32(16 * _INDEX_HEAD_DIM)
+                        + _permuted_offset_128b(ql, col, Int32(8)) * Int32(16)
+                    )
+                    src_off = Int64(safe_qg) * Int64(num_heads * _INDEX_HEAD_DIM) + Int64(
+                        h * _INDEX_HEAD_DIM + col * 16
+                    )
+                    cp_async4_shared_global_pred(
+                        dst_addr,
+                        get_ptr_as_int64(q_bytes, src_off),
+                        Int32(1) if qg >= Int32(0) else Int32(0),
+                    )
+                    v += Int32(threads)
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
             cute.arch.sync_threads()
 
             if warp == Int32(0):
@@ -1411,6 +1420,43 @@ class _FP8GroupedScoreKernel:
                         w_hi_reg[h] = Float32(
                             s_w[q_hi_local * Int32(num_heads) + Int32(h)]
                         )
+
+                if cutlass.const_expr(chunked_heads):
+                    num_h_chunks_pre = (num_heads + q_smem_heads - 1) // q_smem_heads
+                    q_chunk_slots = (16 * q_smem_heads * 8 + threads - 1) // threads
+                    q_reg = cute.make_rmem_tensor(
+                        cute.make_layout((num_h_chunks_pre * q_chunk_slots * 4,)),
+                        Uint32,
+                    )
+                    for hc in cutlass.range_constexpr(num_h_chunks_pre):
+                        h_chunk_len = min(q_smem_heads, num_heads - hc * q_smem_heads)
+                        chunk_q_vecs = 16 * h_chunk_len * 8
+                        hc_slots = (chunk_q_vecs + threads - 1) // threads
+                        for slot in cutlass.range_constexpr(hc_slots):
+                            v = tx + Int32(slot * threads)
+                            reg_base = (hc * q_chunk_slots + slot) * 4
+                            q0 = Uint32(0)
+                            q1 = Uint32(0)
+                            q2 = Uint32(0)
+                            q3 = Uint32(0)
+                            if v < Int32(chunk_q_vecs):
+                                col = v & Int32(7)
+                                row_vh = v >> Int32(3)
+                                ql = row_vh // Int32(h_chunk_len)
+                                h_loc = row_vh - ql * Int32(h_chunk_len)
+                                h_glb = Int32(hc * q_smem_heads) + h_loc
+                                qg = Int32(s_q_rows[ql])
+                                if qg >= Int32(0):
+                                    src_off = (
+                                        Int64(qg) * Int64(num_heads) + Int64(h_glb)
+                                    ) * Int64(_INDEX_HEAD_DIM) + Int64(col * Int32(16))
+                                    q0, q1, q2, q3 = ld_global_nc_v4_u32(
+                                        get_ptr_as_int64(q_bytes, src_off)
+                                    )
+                            q_reg[reg_base] = q0
+                            q_reg[reg_base + 1] = q1
+                            q_reg[reg_base + 2] = q2
+                            q_reg[reg_base + 3] = q3
 
                 # Stream K-index pages and scales evict-first so long-context
                 # indexer scans do not displace resident weights from L2.
@@ -1482,29 +1528,103 @@ class _FP8GroupedScoreKernel:
                     my_valid = Int32(
                         s_ctrl[Int32(6) + cur_stage * Int32(4) + my_page_slot]
                     )
-                    if my_valid != Int32(0):
-                        cur_k_base = s_k_base0 if cur_stage == Int32(0) else s_k_base1
-                        cur_p_my = p_end - Int32(1) - Int32(4) * step - my_page_slot
-                        ks_stage_base = (
-                            cur_stage * Int32(step_tokens)
-                            + k_tok_off_base
-                            + Int32(2) * tid
-                        )
-                        k_global_base = (
-                            cur_p_my * Int32(_PAGE_SIZE)
-                            + k_tok_base_in_page
-                            + Int32(2) * tid
-                        )
+                    cur_k_base = s_k_base0 if cur_stage == Int32(0) else s_k_base1
+                    sum_lo0 = Float32(0.0)
+                    sum_lo1 = Float32(0.0)
+                    sum_lo2 = Float32(0.0)
+                    sum_lo3 = Float32(0.0)
+                    sum_hi0 = Float32(0.0)
+                    sum_hi1 = Float32(0.0)
+                    sum_hi2 = Float32(0.0)
+                    sum_hi3 = Float32(0.0)
 
-                        sum_lo0 = Float32(0.0)
-                        sum_lo1 = Float32(0.0)
-                        sum_lo2 = Float32(0.0)
-                        sum_lo3 = Float32(0.0)
-                        sum_hi0 = Float32(0.0)
-                        sum_hi1 = Float32(0.0)
-                        sum_hi2 = Float32(0.0)
-                        sum_hi3 = Float32(0.0)
-
+                    if cutlass.const_expr(chunked_heads):
+                        num_h_chunks = (num_heads + q_smem_heads - 1) // q_smem_heads
+                        q_chunk_slots = (16 * q_smem_heads * 8 + threads - 1) // threads
+                        for hc in cutlass.range_constexpr(num_h_chunks):
+                            h_chunk_len = min(q_smem_heads, num_heads - hc * q_smem_heads)
+                            chunk_q_vecs = 16 * h_chunk_len * 8
+                            hc_slots = (chunk_q_vecs + threads - 1) // threads
+                            for slot in cutlass.range_constexpr(hc_slots):
+                                v = tx + Int32(slot * threads)
+                                if v < Int32(chunk_q_vecs):
+                                    col = v & Int32(7)
+                                    row_vh = v >> Int32(3)
+                                    ql = row_vh // Int32(h_chunk_len)
+                                    h_loc = row_vh - ql * Int32(h_chunk_len)
+                                    dst_addr = (
+                                        s_q_base
+                                        + h_loc * Int32(16 * _INDEX_HEAD_DIM)
+                                        + _permuted_offset_128b(ql, col, Int32(8))
+                                        * Int32(16)
+                                    )
+                                    reg_base = (hc * q_chunk_slots + slot) * 4
+                                    st_shared_v4_u32(
+                                        dst_addr,
+                                        q_reg[reg_base],
+                                        q_reg[reg_base + 1],
+                                        q_reg[reg_base + 2],
+                                        q_reg[reg_base + 3],
+                                    )
+                            cute.arch.sync_threads()
+                            if my_valid != Int32(0):
+                                for h_loc in cutlass.range_constexpr(h_chunk_len):
+                                    h_glb = hc * q_smem_heads + h_loc
+                                    a00 = Float32(0.0)
+                                    a01 = Float32(0.0)
+                                    a02 = Float32(0.0)
+                                    a03 = Float32(0.0)
+                                    a10 = Float32(0.0)
+                                    a11 = Float32(0.0)
+                                    a12 = Float32(0.0)
+                                    a13 = Float32(0.0)
+                                    q_head_base = s_q_base + Int32(
+                                        h_loc * 16 * _INDEX_HEAD_DIM
+                                    )
+                                    for k_step in cutlass.range_constexpr(4):
+                                        qa0, qa1, qa2, qa3 = ldmatrix_m8n8x4_b16(
+                                            _smem_addr_from_b128_offset(
+                                                q_head_base,
+                                                _permuted_offset_128b(
+                                                    q_row_ldm,
+                                                    Int32(2 * k_step) + q_half_ldm,
+                                                    Int32(8),
+                                                ),
+                                            )
+                                        )
+                                        b00, b01, b10, b11 = ldmatrix_m8n8x4_b16(
+                                            _smem_addr_from_b128_offset(
+                                                cur_k_base,
+                                                _permuted_offset_128b(
+                                                    k_row_ldm_base,
+                                                    Int32(2 * k_step) + k_half_ldm,
+                                                    Int32(8),
+                                                ),
+                                            )
+                                        )
+                                        a00, a01, a02, a03 = mma_m16n8k32_f32_e4m3(
+                                            a00, a01, a02, a03, qa0, qa1, qa2, qa3, b00, b01
+                                        )
+                                        a10, a11, a12, a13 = mma_m16n8k32_f32_e4m3(
+                                            a10, a11, a12, a13, qa0, qa1, qa2, qa3, b10, b11
+                                        )
+                                    wl = Float32(
+                                        s_w[q_lo_local * Int32(num_heads) + Int32(h_glb)]
+                                    )
+                                    wh = Float32(
+                                        s_w[q_hi_local * Int32(num_heads) + Int32(h_glb)]
+                                    )
+                                    sum_lo0 = sum_lo0 + fmax_f32(a00, Float32(0.0)) * wl
+                                    sum_lo1 = sum_lo1 + fmax_f32(a01, Float32(0.0)) * wl
+                                    sum_hi0 = sum_hi0 + fmax_f32(a02, Float32(0.0)) * wh
+                                    sum_hi1 = sum_hi1 + fmax_f32(a03, Float32(0.0)) * wh
+                                    sum_lo2 = sum_lo2 + fmax_f32(a10, Float32(0.0)) * wl
+                                    sum_lo3 = sum_lo3 + fmax_f32(a11, Float32(0.0)) * wl
+                                    sum_hi2 = sum_hi2 + fmax_f32(a12, Float32(0.0)) * wh
+                                    sum_hi3 = sum_hi3 + fmax_f32(a13, Float32(0.0)) * wh
+                            if cutlass.const_expr(hc + 1 < num_h_chunks):
+                                cute.arch.sync_threads()
+                    elif my_valid != Int32(0):
                         for h in cutlass.range_constexpr(num_heads):
                             a00 = Float32(0.0)
                             a01 = Float32(0.0)
@@ -1560,6 +1680,19 @@ class _FP8GroupedScoreKernel:
                             sum_lo3 = sum_lo3 + fmax_f32(a11, Float32(0.0)) * wl
                             sum_hi2 = sum_hi2 + fmax_f32(a12, Float32(0.0)) * wh
                             sum_hi3 = sum_hi3 + fmax_f32(a13, Float32(0.0)) * wh
+
+                    if my_valid != Int32(0):
+                        cur_p_my = p_end - Int32(1) - Int32(4) * step - my_page_slot
+                        ks_stage_base = (
+                            cur_stage * Int32(step_tokens)
+                            + k_tok_off_base
+                            + Int32(2) * tid
+                        )
+                        k_global_base = (
+                            cur_p_my * Int32(_PAGE_SIZE)
+                            + k_tok_base_in_page
+                            + Int32(2) * tid
+                        )
 
                         ks0 = Float32(s_ks[ks_stage_base])
                         ks1 = Float32(s_ks[ks_stage_base + Int32(1)])
@@ -2698,9 +2831,10 @@ def run_fp8_grouped_decode(
         )
         score_spec = KernelCompileSpec.from_key(
             "attention.dsa_indexer.fp8_grouped_score",
-            4,
+            5,
             (
                 num_heads,
+                k_score.q_smem_heads,
                 topk,
                 eff_slots,
                 carry_cap,
@@ -2708,7 +2842,7 @@ def run_fp8_grouped_decode(
                 tensor_compile_fact("w", w_flat, dynamic_dims=(0,)),
                 tensor_compile_fact("k", k_1page, dynamic_dims=(0,)),
             ),
-            labels=("num_heads", "topk", "carry_slots", "carry_cap", "q", "w", "k"),
+            labels=("num_heads", "q_smem_heads", "topk", "carry_slots", "carry_cap", "q", "w", "k"),
         )
         merge_spec = KernelCompileSpec.from_key(
             "attention.dsa_indexer.fp8_grouped_merge",

@@ -266,7 +266,7 @@ def test_grouped_route_validation_rejects_ineligible_plans() -> None:
             ),
         )
 
-    # Physical-slot output, head count > 14, topk > 2048, and MSA score_mode.
+    # Physical-slot output, head count > 16 (chunked Q supports 15..16), topk > 2048, and MSA score_mode.
     with pytest.raises(ValueError, match="logical"):
         dsa_indexer.Caps(
             device="cpu",
@@ -277,10 +277,19 @@ def test_grouped_route_validation_rejects_ineligible_plans() -> None:
             output_index_space="physical",
             route="paged_grouped",
         )
+    caps_16h = dsa_indexer.Caps(
+        device="cpu",
+        num_q_heads=16,
+        max_q_rows=8,
+        max_page_table_width=16,
+        topk=512,
+        route="paged_grouped",
+    )
+    assert caps_16h.num_q_heads == 16
     with pytest.raises(ValueError, match="num_q_heads"):
         dsa_indexer.Caps(
             device="cpu",
-            num_q_heads=16,
+            num_q_heads=17,
             max_q_rows=8,
             max_page_table_width=16,
             topk=64,
