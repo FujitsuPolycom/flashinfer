@@ -32,6 +32,16 @@ from ._fused_act_prep import (
     plan_fused_act,
     run_fused_act,
 )
+from ._fused_sigmoid_mul_mxfp8 import (
+    FusedSigmoidMulCaps,
+    FusedSigmoidMulMxfp8Kernel,
+    FusedSigmoidMulMxfp8Query,
+    clear_fused_sigmoid_mul_mxfp8_cache,
+    compile_fused_sigmoid_mul_mxfp8,
+    launch_fused_sigmoid_mul_mxfp8,
+    plan_fused_sigmoid_mul,
+    run_fused_sigmoid_mul,
+)
 from ._fused_rmsnorm_mxfp8 import (
     FusedRmsNormMxfp8Kernel,
     FusedRmsNormMxfp8Outputs,
@@ -61,6 +71,7 @@ from ._preparation import (
 
 SUPPORTS_FUSED_ACT_MXFP8 = True
 SUPPORTS_FUSED_RMSNORM_MXFP8 = True
+SUPPORTS_FUSED_SIGMOID_MUL_MXFP8 = True
 
 
 def dense_rows_storage_shapes(
@@ -170,6 +181,7 @@ def clear_caches() -> None:
     """Clear compiled fused activation and RMSNorm MXFP8 caches."""
     clear_fused_act_mxfp8_cache()
     clear_fused_rmsnorm_mxfp8_cache()
+    clear_fused_sigmoid_mul_mxfp8_cache()
 
 
 def is_supported(device=None) -> bool:
