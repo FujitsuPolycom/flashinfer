@@ -2128,11 +2128,21 @@ def _sm121_csf_default_config(
     if config.backend == "micro" and config.nvfp4_decode_tc:
         if not _csf_inline_eligible(query, config):
             return config
-        # Wide-expert scale planes spill SM121 L2 even at low active token
-        # counts; smaller experts keep expanded scales resident in L2.
-        if query.intermediate_size >= 1024 and (
-            query.hidden_size >= 7168
-            or (query.hidden_size >= 6144 and query.num_tokens >= 8)
+        # Wide-expert scale planes and high-expert-count tables (E >= 256,
+        # top_k >= 16) whose expected active expanded NVFP4 scale bytes exceed
+        # SM121 L2 spill out of L2 during decode; smaller active working sets
+        # keep expanded scales resident in L2.
+        if (
+            query.intermediate_size >= 1024
+            and (
+                query.hidden_size >= 7168
+                or (query.hidden_size >= 6144 and query.num_tokens >= 8)
+            )
+        ) or (
+            query.num_experts >= 256
+            and query.top_k >= 16
+            and _nvfp4_expected_active_scale_bytes(query)
+            > resolve_l2_cache_bytes(device, compute_capability=(12, 1))
         ):
             return replace(config, csf_inline_scales=True)
         return config
@@ -2190,6 +2200,30 @@ def _sm121_csf_default_config(
 
 
 _SM120_SMALL_EXPERT_EXPANDED_CSF_MAX_SCALE_BYTES = 48 * 1024 * 1024
+
+
+def _expected_active_experts(num_tokens: int, top_k: int, num_experts: int) -> float:
+    """Return expected unique active experts under uniform top-k routing."""
+    if num_tokens <= 0 or top_k <= 0 or num_experts <= 0:
+        return 0.0
+    if top_k >= num_experts:
+        return float(num_experts)
+    if num_tokens == 1:
+        return float(top_k)
+    expected = num_experts * (1.0 - ((num_experts - top_k) / num_experts) ** num_tokens)
+    return min(float(num_experts), max(float(top_k), expected))
+
+
+def _nvfp4_expected_active_scale_bytes(query: MoeDecodeQuery) -> float:
+    """Return expected active expanded E4M3 scale-plane bytes for NVFP4."""
+    w1_rows = moe_activation_w1_rows(query.activation, query.intermediate_size)
+    bytes_per_expert = w1_rows * ((query.hidden_size + 15) // 16) + (
+        query.hidden_size * ((query.intermediate_size + 15) // 16)
+    )
+    return (
+        _expected_active_experts(query.num_tokens, query.top_k, query.num_experts)
+        * bytes_per_expert
+    )
 
 
 def _w4a8_mx_expanded_scale_bytes(query: MoeDecodeQuery) -> int:
