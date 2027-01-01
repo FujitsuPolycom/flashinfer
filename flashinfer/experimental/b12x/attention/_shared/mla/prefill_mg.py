@@ -20,7 +20,7 @@ import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import torch
 from cutlass import Boolean, Float32, Int32, Int64, Uint32
-from cutlass._mlir.dialects import llvm
+from cutlass._mlir.dialects import llvm, nvvm
 import cutlass._mlir.ir as ir
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -154,6 +154,10 @@ _IO_REGS = 32
 _MATH_REGS = 232
 _H32_IO_REGS = 24
 _H32_MATH_REGS = 240
+# Dedicated named barrier for producer setmaxnreg.dec -> consumer setmaxnreg.inc
+# handoff. Barriers 0 (CTA init), 1 (IO/math), 2 (S0 Q-stage), and 3 (math-only)
+# are used elsewhere in UnifiedPrefillMGKernel.
+_REG_ALLOC_BARRIER_ID = 4
 _DSV4_IO_STRIDE = 576
 _DSV4_ROPE_GMEM_OFFSET = 448
 # GLM (ARBITRARY_FP32) per-token record: 512 e4m3 nope + 16 inline fp32 scales +
@@ -170,6 +174,24 @@ _NVFP4_FP8_ROPE_IO_STRIDE = 368
 _NVFP4_FP8_ROPE_SCALE_OFFSET = 288
 _NVFP4_SCALE_OFFSET = 256
 _NVFP4_SCALE_GROUP = 16
+
+
+@dsl_user_op
+def _barrier_sync_unaligned(
+    *,
+    barrier_id: int,
+    number_of_threads: int,
+    loc=None,
+    ip=None,
+):
+    """Synchronize warp-specialized CTA participants at distinct PCs."""
+    nvvm.barrier_cta_sync(
+        Int32(barrier_id).ir_value(loc=loc, ip=ip),
+        thread_count=Int32(number_of_threads).ir_value(loc=loc, ip=ip),
+        aligned=False,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -12496,6 +12518,8 @@ class UnifiedPrefillMGKernel:
             section_len = Int32(self.topk)
         is_empty_row = section_len == Int32(0)
         actual_tiles = (section_len + Int32(_CAND_WINDOW - 1)) // Int32(_CAND_WINDOW)
+        if cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
+            actual_tiles = cute.arch.make_warp_uniform(actual_tiles)
         swa_sub_tiles = (section_len + Int32(31)) // Int32(32)
 
         # Dual-cache (has_extra) union: run only the exact valid tiles for both
@@ -12519,6 +12543,8 @@ class UnifiedPrefillMGKernel:
             if cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
                 num_extra_tiles = cute.arch.make_warp_uniform(num_extra_tiles)
             loop_tiles = active_main_tiles + num_extra_tiles
+            if cutlass.const_expr(is_dsv41 and not dsv41_fp8_pv):
+                loop_tiles = cute.arch.make_warp_uniform(loop_tiles)
         else:
             extra_section_len = section_len
             num_extra_tiles = Int32(0)
@@ -12538,30 +12564,6 @@ class UnifiedPrefillMGKernel:
             )
         else:
             extra_row = topk_row
-        q_token = cute.make_tensor(
-            q_all.iterator + token_idx.to(Int64) * Int64(self.q_stride_row),
-            cute.make_layout(
-                (self.num_heads, q_head_dim),
-                stride=(self.q_stride_head, self.q_stride_dim),
-            ),
-        )
-        if cutlass.const_expr(fuse_q_rope):
-            q_angles_row = cute.make_tensor(
-                q_angles.iterator
-                + token_idx.to(Int64) * Int64(self.q_angles_stride_row),
-                cute.make_layout(64),
-            )
-        else:
-            q_angles_row = None
-        if cutlass.const_expr(fuse_mxfp8_out):
-            inv_rope_angles_row = cute.make_tensor(
-                inv_rope_angles.iterator
-                + token_idx.to(Int64) * Int64(self.inv_rope_angles_stride_row),
-                cute.make_layout(64),
-            )
-        else:
-            inv_rope_angles_row = None
-        warp_first_cand = warp_id * Int32(8)
         use_240_24_reg_budget = cutlass.const_expr(
             self.use_h32_240_24_reg_budget
             or self.blk320
@@ -12573,6 +12575,13 @@ class UnifiedPrefillMGKernel:
                 cute.arch.setmaxregister_decrease(_H32_IO_REGS)
             else:
                 cute.arch.setmaxregister_decrease(_IO_REGS)
+            # Signal register release to math warps without blocking IO warps
+            # so math setmaxnreg.inc succeeds on the first try without spinning.
+            cute.arch.barrier_arrive(
+                barrier_id=_REG_ALLOC_BARRIER_ID,
+                number_of_threads=self.block_threads,
+                aligned=False,
+            )
             io_lane = tid - Int32(self.math_threads)
 
             # PROLOGUE: gather tile 0. When has_extra and active_main_tiles==0
@@ -12963,7 +12972,7 @@ class UnifiedPrefillMGKernel:
                                         valid_mask_dst_addr=idx_mask_base + Int32(16),
                                         use_u64_valid_mask=dsv41_idx_u64_mask,
                                     )
-                            cute.arch.barrier(
+                            _barrier_sync_unaligned(
                                 barrier_id=1, number_of_threads=self.io_barrier_threads
                             )
                             if next_swa < active_main_tiles:
@@ -13095,7 +13104,7 @@ class UnifiedPrefillMGKernel:
                                     + idx_phys_offset * Int32(8),
                                     use_u64_valid_mask=dsv41_idx_u64_mask,
                                 )
-                                cute.arch.barrier(
+                                _barrier_sync_unaligned(
                                     barrier_id=1,
                                     number_of_threads=self.io_barrier_threads,
                                 )
@@ -13399,15 +13408,43 @@ class UnifiedPrefillMGKernel:
                                     io_threads=_PREFILL_IO_THREADS,
                                     coherent_loads=self.use_pdl,
                                 )
-                    cute.arch.barrier(
+                    _barrier_sync_unaligned(
                         barrier_id=1, number_of_threads=self.block_threads
                     )
 
         else:
+            _barrier_sync_unaligned(
+                barrier_id=_REG_ALLOC_BARRIER_ID,
+                number_of_threads=self.block_threads,
+            )
             if cutlass.const_expr(use_240_24_reg_budget):
                 cute.arch.setmaxregister_increase(_H32_MATH_REGS)
             else:
                 cute.arch.setmaxregister_increase(_MATH_REGS)
+            q_token = cute.make_tensor(
+                q_all.iterator + token_idx.to(Int64) * Int64(self.q_stride_row),
+                cute.make_layout(
+                    (self.num_heads, q_head_dim),
+                    stride=(self.q_stride_head, self.q_stride_dim),
+                ),
+            )
+            if cutlass.const_expr(fuse_q_rope):
+                q_angles_row = cute.make_tensor(
+                    q_angles.iterator
+                    + token_idx.to(Int64) * Int64(self.q_angles_stride_row),
+                    cute.make_layout(64),
+                )
+            else:
+                q_angles_row = None
+            if cutlass.const_expr(fuse_mxfp8_out):
+                inv_rope_angles_row = cute.make_tensor(
+                    inv_rope_angles.iterator
+                    + token_idx.to(Int64) * Int64(self.inv_rope_angles_stride_row),
+                    cute.make_layout(64),
+                )
+            else:
+                inv_rope_angles_row = None
+            warp_first_cand = warp_id * Int32(8)
             n_acc_tiles = int(t.n_v_chunks) * int(t.nt_per_warp_xv)
             if cutlass.const_expr(bf16_qk):
                 vec_q = cutlass.const_expr(
@@ -14024,7 +14061,7 @@ class UnifiedPrefillMGKernel:
                             )
                             cute.arch.fence_view_async_shared()
                             if cutlass.const_expr(hybrid_dsv41_kv):
-                                cute.arch.barrier(
+                                _barrier_sync_unaligned(
                                     barrier_id=1,
                                     number_of_threads=self.io_barrier_threads,
                                 )
@@ -14033,7 +14070,7 @@ class UnifiedPrefillMGKernel:
                     if cutlass.const_expr(not hybrid_dsv41_kv and has_extra):
                         if num_extra_tiles > Int32(0):
                             cute.arch.fence_view_async_shared()
-                            cute.arch.barrier(
+                            _barrier_sync_unaligned(
                                 barrier_id=1,
                                 number_of_threads=self.io_barrier_threads,
                             )
@@ -15253,7 +15290,7 @@ class UnifiedPrefillMGKernel:
                         cute.arch.mbarrier_arrive(mbar_base + Int32(n_buf) + buf)
                     else:
                         cute.arch.fence_view_async_shared()
-                        cute.arch.barrier(
+                        _barrier_sync_unaligned(
                             barrier_id=1, number_of_threads=self.block_threads
                         )
                     next_lc = ci + Int32(1)
