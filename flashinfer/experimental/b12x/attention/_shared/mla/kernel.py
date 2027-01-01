@@ -19,7 +19,7 @@ import cutlass.utils as cutlass_utils
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.cute.runtime import from_dlpack
 
 from b12x.attention._shared.cute.ops import LOG2_E
@@ -36,7 +36,6 @@ from b12x._lib.compiler import (
 )
 from b12x._lib.compile_plan import compile_only_launches_enabled
 from b12x._lib.intrinsics.atomics import (
-    atom_add_acq_rel_gpu_u32,
     ld_shared_u32,
     st_shared_u32,
     store_v4_bf16x2,
@@ -53,7 +52,6 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.intrinsics.sync import (
-    fence_acq_rel_gpu,
     st_relaxed_gpu_u32,
 )
 from b12x._lib.utils.device import (
@@ -240,6 +238,59 @@ def _unified_reduction_offsets(s_count: int) -> tuple[int, ...]:
     return (16, 8, 4, 2, 1)
 
 
+@dsl_user_op
+def _fence_release_gpu(*, loc=None, ip=None):
+    """GPU-scope release fence ordering CTA partial writes before split arrival."""
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.release.gpu;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _fence_acquire_gpu(*, loc=None, ip=None):
+    """GPU-scope acquire fence ordering winning CTA partial reads after arrival."""
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.acquire.gpu;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _atom_add_relaxed_gpu_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> Uint32:
+    """GPU-scope relaxed global uint32 atomic add. Returns prior value."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint32(val).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.relaxed.gpu.global.add.u32 $0, [$1], $2;",
+            "=r,l,r,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def _unified_split_arrive_elect_last(
     split_arrive: cute.Tensor,
@@ -253,14 +304,15 @@ def _unified_split_arrive_elect_last(
     """Lock-free last-CTA-wins split arrival across math warps."""
     cute.arch.barrier(barrier_id=3, number_of_threads=math_threads)
     if tid == Int32(0):
-        fence_acq_rel_gpu()
+        _fence_release_gpu()
         arrive_ptr = get_ptr_as_int64(
             split_arrive,
             slot_idx.to(Int64) * Int64(_UNIFIED_FUSED_MERGE_ARRIVE_STRIDE),
         )
-        prev = atom_add_acq_rel_gpu_u32(arrive_ptr, Uint32(1))
+        prev = _atom_add_relaxed_gpu_u32(arrive_ptr, Uint32(1))
         is_last = Uint32(0)
         if prev == (num_splits - Int32(1)).to(Uint32):
+            _fence_acquire_gpu()
             st_relaxed_gpu_u32(arrive_ptr, Uint32(0))
             is_last = Uint32(1)
         st_shared_u32(is_last_smem_addr, is_last)
