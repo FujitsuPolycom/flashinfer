@@ -107,7 +107,12 @@ def _round_bf16_f32(x: Float32, *, loc=None, ip=None) -> Float32:
 
 @dsl_user_op
 def _silu_to_bf16_u16(x: Float32, *, loc=None, ip=None) -> Uint32:
-    """Compute SiLU and round to BF16 using the same PTX sequence as Triton."""
+    """Compute SiLU and round to BF16 using FTZ ``ex2.approx.ftz.f32``.
+
+    Flushing subnormal ``2**(-x * log2(e))`` values (< 2**-126) to zero before
+    adding ``1.0f`` is bit-identical to non-FTZ ``ex2.approx.f32`` across all
+    65,536 BF16 values and avoids ptxas's 4-instruction denormal wrapper.
+    """
     return Uint32(
         llvm.inline_asm(
             T.i32(),
@@ -115,13 +120,13 @@ def _silu_to_bf16_u16(x: Float32, *, loc=None, ip=None) -> Uint32:
             """{
                 .reg .f32 t0, t1, t2, t3, t4;
                 .reg .b16 b0;
-                mul.f32         t0, $1, 0fBFB8AA3B;
-                ex2.approx.f32  t1, t0;
-                add.f32         t2, t1, 0f3F800000;
-                div.full.f32    t3, 0f3F800000, t2;
-                mul.f32         t4, t3, $1;
-                cvt.rn.bf16.f32 b0, t4;
-                cvt.u32.u16     $0, b0;
+                mul.f32            t0, $1, 0fBFB8AA3B;
+                ex2.approx.ftz.f32 t1, t0;
+                add.f32            t2, t1, 0f3F800000;
+                div.full.f32       t3, 0f3F800000, t2;
+                mul.f32            t4, t3, $1;
+                cvt.rn.bf16.f32    b0, t4;
+                cvt.u32.u16        $0, b0;
             }""",
             "=r,f",
             has_side_effects=False,
