@@ -378,9 +378,9 @@ def dequant_kv_e4m3_pair_to_bf16x2(
 def cvt_e8m0_to_f32(e8m0_val: Uint32, *, loc=None, ip=None) -> Float32:
     """Convert a single E8M0 scale byte to its true f32 value 2**(byte-127).
 
-    Byte 0 maps to 0.0. Unlike packed_dequant_e8m0x4_* (which fold a 2**7 bias
-    into the MMA input), this returns the unbiased scale so callers can apply it
-    directly in an f32 accumulator.
+    Byte 0 maps to 0.0, bytes 1..254 map to exact 2**(byte-127), and byte 255
+    maps to +Inf (0x7f800000), matching the previous ex2.approx.f32 mapping
+    bit-for-bit via integer bit shift without SFU traffic.
     """
     return Float32(
         llvm.inline_asm(
@@ -388,17 +388,10 @@ def cvt_e8m0_to_f32(e8m0_val: Uint32, *, loc=None, ip=None) -> Float32:
             [Uint32(e8m0_val).ir_value(loc=loc, ip=ip)],
             """
             {
-                .reg .pred p0;
                 .reg .u32 b0;
-                .reg .s32 e0;
-                .reg .f32 ef0;
                 and.b32 b0, $1, 0x000000ff;
-                setp.eq.u32 p0, b0, 0;
-                cvt.s32.u32 e0, b0;
-                sub.s32 e0, e0, 127;
-                cvt.rn.f32.s32 ef0, e0;
-                ex2.approx.f32 $0, ef0;
-                selp.f32 $0, 0f00000000, $0, p0;
+                shl.b32 b0, b0, 23;
+                mov.b32 $0, b0;
             }
             """,
             "=f,r",
@@ -421,40 +414,19 @@ def cvt_e8m0x4_to_f32x4(
         [Uint32(packed).ir_value(loc=loc, ip=ip)],
         """
         {
-            .reg .pred p0, p1, p2, p3;
             .reg .u32 b0, b1, b2, b3;
-            .reg .s32 e0, e1, e2, e3;
-            .reg .f32 ef0, ef1, ef2, ef3;
             and.b32 b0, $4, 0x000000ff;
-            shr.u32 b1, $4, 8;
-            and.b32 b1, b1, 0x000000ff;
-            shr.u32 b2, $4, 16;
-            and.b32 b2, b2, 0x000000ff;
-            shr.u32 b3, $4, 24;
-            setp.eq.u32 p0, b0, 0;
-            setp.eq.u32 p1, b1, 0;
-            setp.eq.u32 p2, b2, 0;
-            setp.eq.u32 p3, b3, 0;
-            cvt.s32.u32 e0, b0;
-            cvt.s32.u32 e1, b1;
-            cvt.s32.u32 e2, b2;
-            cvt.s32.u32 e3, b3;
-            sub.s32 e0, e0, 127;
-            sub.s32 e1, e1, 127;
-            sub.s32 e2, e2, 127;
-            sub.s32 e3, e3, 127;
-            cvt.rn.f32.s32 ef0, e0;
-            cvt.rn.f32.s32 ef1, e1;
-            cvt.rn.f32.s32 ef2, e2;
-            cvt.rn.f32.s32 ef3, e3;
-            ex2.approx.f32 $0, ef0;
-            ex2.approx.f32 $1, ef1;
-            ex2.approx.f32 $2, ef2;
-            ex2.approx.f32 $3, ef3;
-            selp.f32 $0, 0f00000000, $0, p0;
-            selp.f32 $1, 0f00000000, $1, p1;
-            selp.f32 $2, 0f00000000, $2, p2;
-            selp.f32 $3, 0f00000000, $3, p3;
+            shl.b32 b0, b0, 23;
+            and.b32 b1, $4, 0x0000ff00;
+            shl.b32 b1, b1, 15;
+            and.b32 b2, $4, 0x00ff0000;
+            shl.b32 b2, b2, 7;
+            shr.u32 b3, $4, 1;
+            and.b32 b3, b3, 0x7f800000;
+            mov.b32 $0, b0;
+            mov.b32 $1, b1;
+            mov.b32 $2, b2;
+            mov.b32 $3, b3;
         }
         """,
         "=f,=f,=f,=f,r",
@@ -906,10 +878,12 @@ def cvt_f32_to_ue8m0(max_val: Float32, *, loc=None, ip=None) -> Uint32:
 @dsl_user_op
 def ue8m0_to_output_scale(ue8m0_val: Uint32, *, loc=None, ip=None) -> Float32:
     """
-    Convert UE8M0 to output_scale for MXFP4 quantization.
+    Convert UE8M0 to output_scale for MXFP4/MXFP8 quantization.
 
     UE8M0 value = 2^(ue8m0 - 127)
-    Returns 1 / 2^(ue8m0 - 127) = 2^(127 - ue8m0)
+    Returns 1 / 2^(ue8m0 - 127) = 2^(127 - ue8m0), with byte 0 mapping to 0.0,
+    bytes 1..253 constructed via exact exponent shift ``(254 - u) << 23``, and
+    bytes 254/255 returning exact FP32 subnormals ``2^-127`` / ``2^-128``.
     """
     return Float32(
         llvm.inline_asm(
@@ -917,18 +891,19 @@ def ue8m0_to_output_scale(ue8m0_val: Uint32, *, loc=None, ip=None) -> Float32:
             [Uint32(ue8m0_val).ir_value(loc=loc, ip=ip)],
             """
             {
-                .reg .pred p_zero;
-                .reg .s32 neg_exp;
-                .reg .f32 neg_exp_f, result;
+                .reg .pred p_zero, p_254, p_255;
+                .reg .u32 u, bits;
 
-                // Check for zero
-                setp.eq.u32 p_zero, $1, 0;
-
-                // Compute 2^(127 - ue8m0) = 1 / 2^(ue8m0 - 127)
-                sub.s32 neg_exp, 127, $1;
-                cvt.rn.f32.s32 neg_exp_f, neg_exp;
-                ex2.approx.f32 result, neg_exp_f;
-                selp.f32 $0, 0f00000000, result, p_zero;
+                and.b32 u, $1, 0x000000ff;
+                sub.u32 bits, 254, u;
+                shl.b32 bits, bits, 23;
+                setp.eq.u32 p_zero, u, 0;
+                setp.eq.u32 p_254, u, 254;
+                setp.eq.u32 p_255, u, 255;
+                selp.b32 bits, 0x00400000, bits, p_254;
+                selp.b32 bits, 0x00200000, bits, p_255;
+                selp.b32 bits, 0x00000000, bits, p_zero;
+                mov.b32 $0, bits;
             }
             """,
             "=f,r",
