@@ -64,7 +64,11 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
+from b12x._lib.intrinsics.atomics import (
+    ld_shared_u32,
+    red_add_shared_i32,
+    st_shared_u32,
+)
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.conversion import (
     cvt_f32x4_to_e4m3x4,
@@ -2725,7 +2729,7 @@ def _m5_dedup_lpt_cta(
     while p < total_pairs:
         e = ld_global_cg_i32(ids_base + Int64(p) * Int64(4))
         if e >= Int32(0) and e < Int32(experts):
-            _atomic_add_shared_i32(smem_base + (e << Int32(2)), Int32(1))
+            red_add_shared_i32(smem_base + (e << Int32(2)), Int32(1))
         p += Int32(num_threads)
     cute.arch.sync_threads()
 
