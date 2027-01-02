@@ -75,10 +75,10 @@ def situ_activate_f32(
                 ex2.approx.ftz.f32 t, t;
                 add.rn.f32 t, t, 0f3F800000;
                 rcp.approx.ftz.f32 sig, t;
-                div.rn.f32 gt, g, 0f40800000;
+                mul.rn.f32 gt, g, 0f3E800000;
                 tanh.approx.f32 gt, gt;
                 mul.rn.f32 gt, gt, 0f40800000;
-                div.rn.f32 ut, u, 0f41C80000;
+                mul.rn.f32 ut, u, 0f3D23D70A;
                 tanh.approx.f32 ut, ut;
                 mul.rn.f32 ut, ut, 0f41C80000;
                 mul.rn.f32 res, gt, sig;
