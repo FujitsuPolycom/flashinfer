@@ -67,6 +67,10 @@ from b12x.norm.mhc._kernels import (
     _warp_quad_allreduce_sum,
 )
 
+from b12x.moe._shared.p8.bvt32.ops import (
+    b3_f32x4_to_e4m3x4,
+    b3_pow2_ceil_ue8m0,
+)
 from ._tile_ar import TILE_COLS, TILE_PACKS
 
 EPILOGUE_FUSED_NEXT_PRE_ATTN = 0
@@ -1342,10 +1346,11 @@ def rmsnorm_mxfp8_tile_warp(
         # 4 consecutive lanes = 32 elements = 1 exact MXFP8 K32 block.
         max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
         max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
+        raw_max_abs = max_abs
         if const_expr(min_amax > 0.0):
             max_abs = fmax_f32(max_abs, Float32(min_amax))
         _, scale_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
-        if max_abs == Float32(0.0):
+        if raw_max_abs == Float32(0.0):
             scale_byte = Uint32(127)
         inv_sc = ue8m0_to_output_scale(scale_byte)
         word_base = Int64(row) * Int64(hidden_size // 4) + Int64(pack * Int32(2))
@@ -1383,6 +1388,245 @@ def rmsnorm_mxfp8_tile_warp(
                     + mma_tk * Int32(512)
                 )
                 scale_mma_u8_t[Int64(scale_mma_off)] = scale_u8
+
+
+@cute.jit
+def bvt33_h128_k32perm_mxfp8_warp8(
+    vals_f: cute.Tensor,
+    bvt_fp8_u32_t: cute.Tensor,
+    bvt_sf_u8_t: cute.Tensor,
+    row: Int32,
+    pack: Int32,
+    lane: Int32,
+    *,
+    hidden_size: cutlass.Constexpr[int],
+    apply_h128_in: cutlass.Constexpr[bool] = True,
+) -> None:
+    """In-register H128 + K32_PERM + MXFP8 quantization across 1 warp (256 cols, 8 elems/lane).
+
+    Input ``vals_f[0..7]`` holds 8 contiguous BF16-rounded FP32 elements owned by ``lane``
+    (lanes 0..15 = first 128-col block, lanes 16..31 = second 128-col block). Executes
+    3 intra-lane + 4 warp-butterfly stages for exact normalized ``H128``, 1 single
+    ``shfl.bfly(1)`` for exact ``K32_PERM``, and 4-lane ``UE8M0`` MXFP8 quantization with
+    0 B SMEM, 0 ``__syncthreads()``, and bit-exact parity with ``Bvt32PrepAMxfp8Kernel``.
+    """
+    v0 = vals_f[0]
+    v1 = vals_f[1]
+    v2 = vals_f[2]
+    v3 = vals_f[3]
+    v4 = vals_f[4]
+    v5 = vals_f[5]
+    v6 = vals_f[6]
+    v7 = vals_f[7]
+    if const_expr(apply_h128_in):
+        # Stage 0 (stride 1)
+        a0, a1 = v0 + v1, v0 - v1
+        a2, a3 = v2 + v3, v2 - v3
+        a4, a5 = v4 + v5, v4 - v5
+        a6, a7 = v6 + v7, v6 - v7
+        # Stage 1 (stride 2)
+        b0, b1 = a0 + a2, a1 + a3
+        b2, b3 = a0 - a2, a1 - a3
+        b4, b5 = a4 + a6, a5 + a7
+        b6, b7 = a4 - a6, a5 - a7
+        # Stage 2 (stride 4)
+        v0, v1, v2, v3 = b0 + b4, b1 + b5, b2 + b6, b3 + b7
+        v4, v5, v6, v7 = b0 - b4, b1 - b5, b2 - b6, b3 - b7
+        # Stages 3..6 (strides 8, 16, 32, 64 -> masks 1, 2, 4, 8; never crosses 128 boundary)
+        for s_idx in cutlass.range_constexpr(4):
+            m = 1 << s_idx
+            o0 = Float32(cute.arch.shuffle_sync_bfly(v0, offset=m))
+            o1 = Float32(cute.arch.shuffle_sync_bfly(v1, offset=m))
+            o2 = Float32(cute.arch.shuffle_sync_bfly(v2, offset=m))
+            o3 = Float32(cute.arch.shuffle_sync_bfly(v3, offset=m))
+            o4 = Float32(cute.arch.shuffle_sync_bfly(v4, offset=m))
+            o5 = Float32(cute.arch.shuffle_sync_bfly(v5, offset=m))
+            o6 = Float32(cute.arch.shuffle_sync_bfly(v6, offset=m))
+            o7 = Float32(cute.arch.shuffle_sync_bfly(v7, offset=m))
+            if (lane & Int32(m)) != Int32(0):
+                v0, v1, v2, v3 = o0 - v0, o1 - v1, o2 - v2, o3 - v3
+                v4, v5, v6, v7 = o4 - v4, o5 - v5, o6 - v6, o7 - v7
+            else:
+                v0, v1, v2, v3 = v0 + o0, v1 + o1, v2 + o2, v3 + o3
+                v4, v5, v6, v7 = v4 + o4, v5 + o5, v6 + o6, v7 + o7
+        inv_h = Float32(0.08838834764831845)
+        v0, v1, v2, v3 = v0 * inv_h, v1 * inv_h, v2 * inv_h, v3 * inv_h
+        v4, v5, v6, v7 = v4 * inv_h, v5 * inv_h, v6 * inv_h, v7 * inv_h
+
+    # Exact K32_PERM across 4 consecutive lanes (t4 = lane & 3, 32 elements total):
+    #   t4=0 -> (0,1,8,9, 4,5,12,13)
+    #   t4=1 -> (2,3,10,11, 6,7,14,15)
+    #   t4=2 -> (20,21,28,29, 16,17,24,25)
+    #   t4=3 -> (22,23,30,31, 18,19,26,27)
+    if (lane & Int32(2)) != Int32(0):
+        t0, t1, t2, t3 = v0, v1, v2, v3
+        v0, v1, v2, v3 = v4, v5, v6, v7
+        v4, v5, v6, v7 = t0, t1, t2, t3
+    is_odd = (lane & Int32(1)) != Int32(0)
+    s0 = v0 if is_odd else v2
+    s1 = v1 if is_odd else v3
+    s2 = v4 if is_odd else v6
+    s3 = v5 if is_odd else v7
+    r0 = Float32(cute.arch.shuffle_sync_bfly(s0, offset=1))
+    r1 = Float32(cute.arch.shuffle_sync_bfly(s1, offset=1))
+    r2 = Float32(cute.arch.shuffle_sync_bfly(s2, offset=1))
+    r3 = Float32(cute.arch.shuffle_sync_bfly(s3, offset=1))
+    p0 = r0 if is_odd else v0
+    p1 = r1 if is_odd else v1
+    p2 = v2 if is_odd else r0
+    p3 = v3 if is_odd else r1
+    p4 = r2 if is_odd else v4
+    p5 = r3 if is_odd else v5
+    p6 = v6 if is_odd else r2
+    p7 = v7 if is_odd else r3
+
+    # 4-lane max_abs -> exact b3_pow2_ceil_ue8m0 + b3_f32x4_to_e4m3x4 (bit-exact with BVT33!)
+    m01 = fmax_f32(fabs_f32(p0), fabs_f32(p1))
+    m23 = fmax_f32(fabs_f32(p2), fabs_f32(p3))
+    m45 = fmax_f32(fabs_f32(p4), fabs_f32(p5))
+    m67 = fmax_f32(fabs_f32(p6), fabs_f32(p7))
+    bmax = fmax_f32(fmax_f32(m01, m23), fmax_f32(m45, m67))
+    bmax = fmax_f32(bmax, Float32(cute.arch.shuffle_sync_bfly(bmax, offset=1)))
+    bmax = fmax_f32(bmax, Float32(cute.arch.shuffle_sync_bfly(bmax, offset=2)))
+    ue, inv_s = b3_pow2_ceil_ue8m0(bmax)
+    w_lo = b3_f32x4_to_e4m3x4(p0, p1, p2, p3, inv_s)
+    w_hi = b3_f32x4_to_e4m3x4(p4, p5, p6, p7, inv_s)
+    word_base = Int64(row) * Int64(hidden_size // 4) + Int64(pack * Int32(2))
+    st_global_v2_u32(get_ptr_as_int64(bvt_fp8_u32_t, word_base), w_lo, w_hi)
+    if (lane & Int32(3)) == Int32(0):
+        bvt_sf_u8_t[Int64(row) * Int64(hidden_size // 32) + Int64(pack >> Int32(2))] = (
+            ue.to(Uint8)
+        )
+
+
+@cute.jit
+def rmsnorm_bvt33_mxfp8_tile_warp(
+    y_pre_norm_ptr: cute.Pointer,
+    tile_sq_ptr: cute.Pointer,
+    norm_weight_ptr: cute.Pointer,
+    y_norm_out_ptr: cute.Pointer,
+    fp8_values_u32_t: cute.Tensor,
+    scale_rows_u8_t: cute.Tensor,
+    bvt_fp8_u32_t: cute.Tensor,
+    bvt_sf_u8_t: cute.Tensor,
+    row: Int32,
+    tile_t: Int32,
+    lane: Int32,
+    *,
+    hidden_size: cutlass.Constexpr[int],
+    num_tiles: cutlass.Constexpr[int],
+    norm_eps: cutlass.Constexpr[float],
+    norm_is_bf16: cutlass.Constexpr[bool],
+    emit_unrotated_mxfp8: cutlass.Constexpr[bool] = False,
+    apply_h128_in: cutlass.Constexpr[bool] = True,
+    use_reg_y: cutlass.Constexpr[bool] = False,
+    reg_y0: Uint32 = Uint32(0),
+    reg_y1: Uint32 = Uint32(0),
+    reg_y2: Uint32 = Uint32(0),
+    reg_y3: Uint32 = Uint32(0),
+) -> None:
+    """Pre-FFN RMSNorm + optional un-rotated MXFP8 (Shared Expert) + in-register BVT33 H128/K32_PERM MXFP8."""
+    t_sq = Float32(0.0)
+    tile_sq_row_base = Int64(tile_sq_ptr.toint()) + Int64(row) * Int64(
+        num_tiles
+    ) * Int64(4)
+    for tile_chunk in cutlass.range_constexpr((num_tiles + 31) // 32):
+        tile_idx = Int32(tile_chunk * 32) + lane
+        if tile_idx < Int32(num_tiles):
+            t_sq = t_sq + ld_global_cg_f32(
+                tile_sq_row_base + Int64(tile_idx) * Int64(4)
+            )
+    tot_sq = _warp_allreduce_sum(t_sq)
+    inv = cute.math.rsqrt(
+        tot_sq / Float32(hidden_size) + Float32(norm_eps), fastmath=True
+    )
+
+    row_bytes = Int64(hidden_size * 2)
+    pack = tile_t * Int32(TILE_PACKS) + lane
+    boff = Int64(pack) * Int64(16)
+    yw = (
+        (reg_y0, reg_y1, reg_y2, reg_y3)
+        if const_expr(use_reg_y)
+        else ld_global_v4_u32(
+            Int64(y_pre_norm_ptr.toint()) + Int64(row) * row_bytes + boff
+        )
+    )
+    norm_base = Int64(norm_weight_ptr.toint())
+
+    outw = cute.make_rmem_tensor((4,), Uint32)
+    vals_f = cute.make_rmem_tensor((8,), Float32)
+    if const_expr(norm_is_bf16):
+        ww = ld_global_nc_v4_u32(norm_base + boff)
+        for wd in cutlass.range_constexpr(4):
+            v0, v1 = unpack_bf16x2(yw[wd])
+            w0, w1 = unpack_bf16x2(ww[wd])
+            p_u32 = pack_f32x2_to_bfloat2(v0 * inv * w0, v1 * inv * w1)
+            outw[wd] = p_u32
+            vals_f[wd * 2] = u32_as_f32(p_u32 << Uint32(16))
+            vals_f[wd * 2 + 1] = u32_as_f32(p_u32 & Uint32(0xFFFF0000))
+    else:
+        wlo = ld_global_nc_v4_f32(norm_base + Int64(pack) * Int64(32))
+        whi = ld_global_nc_v4_f32(norm_base + Int64(pack) * Int64(32) + Int64(16))
+        ws = (wlo[0], wlo[1], wlo[2], wlo[3], whi[0], whi[1], whi[2], whi[3])
+        for wd in cutlass.range_constexpr(4):
+            v0, v1 = unpack_bf16x2(yw[wd])
+            p_u32 = pack_f32x2_to_bfloat2(
+                v0 * inv * ws[wd * 2], v1 * inv * ws[wd * 2 + 1]
+            )
+            outw[wd] = p_u32
+            vals_f[wd * 2] = u32_as_f32(p_u32 << Uint32(16))
+            vals_f[wd * 2 + 1] = u32_as_f32(p_u32 & Uint32(0xFFFF0000))
+
+    st_global_v4_u32(
+        Int64(y_norm_out_ptr.toint()) + Int64(row) * row_bytes + boff,
+        outw[0],
+        outw[1],
+        outw[2],
+        outw[3],
+    )
+
+    if const_expr(emit_unrotated_mxfp8):
+        max_abs = fabs_f32(vals_f[0])
+        for e in cutlass.range_constexpr(1, 8):
+            max_abs = fmax_f32(max_abs, fabs_f32(vals_f[e]))
+        max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
+        max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
+        is_zero_blk = max_abs == Float32(0.0)
+        eff_max = fmax_f32(max_abs, Float32(1e-4))
+        _, scale_byte = pow2_ceil_ue8m0(eff_max * Float32(1.0 / FLOAT8_E4M3_MAX))
+        if is_zero_blk:
+            scale_byte = Uint32(127)
+        inv_sc = ue8m0_to_output_scale(scale_byte)
+        word_base = Int64(row) * Int64(hidden_size // 4) + Int64(pack * Int32(2))
+        w_lo = cvt_f32x4_to_e4m3x4(
+            vals_f[0] * inv_sc,
+            vals_f[1] * inv_sc,
+            vals_f[2] * inv_sc,
+            vals_f[3] * inv_sc,
+        )
+        w_hi = cvt_f32x4_to_e4m3x4(
+            vals_f[4] * inv_sc,
+            vals_f[5] * inv_sc,
+            vals_f[6] * inv_sc,
+            vals_f[7] * inv_sc,
+        )
+        st_global_v2_u32(get_ptr_as_int64(fp8_values_u32_t, word_base), w_lo, w_hi)
+        if (lane & Int32(3)) == Int32(0):
+            groups_k = hidden_size // 32
+            scale_rows_u8_t[Int64(row) * Int64(groups_k) + Int64(pack >> Int32(2))] = (
+                scale_byte.to(Uint8)
+            )
+
+    bvt33_h128_k32perm_mxfp8_warp8(
+        vals_f,
+        bvt_fp8_u32_t,
+        bvt_sf_u8_t,
+        row,
+        pack,
+        lane,
+        hidden_size=hidden_size,
+        apply_h128_in=apply_h128_in,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1503,5 +1747,7 @@ __all__ = [
     "mhc_post_contract_norm_reference",
     "mhc_post_update_contract_tile_warp",
     "mhc_sinkhorn_finalize_warp",
+    "bvt33_h128_k32perm_mxfp8_warp8",
+    "rmsnorm_bvt33_mxfp8_tile_warp",
     "rmsnorm_mxfp8_tile_warp",
 ]

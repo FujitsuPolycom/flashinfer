@@ -995,10 +995,10 @@ def plan_moe_weight_preparation(
                     )
                 # Trellis payloads stay source-native. ``b12x_trellis``/``exl3``
                 # decode to fully scaled E4M3 with identity weight block
-                # scales; ``trellismx`` decodes to the E4M3 significand and
-                # consumes its released UE8M0 K32 scales.  The w4a8 trellis
-                # kernels window K and I in 16s and run the 128-wide
-                # activation boundary per intermediate chunk.
+                # scales and require 128-wide intermediate chunks; ``trellismx``
+                # decodes to the E4M3 significand, consumes its released UE8M0
+                # K32 scales, and supports 64-wide intermediate chunks (e.g.
+                # TP=4 tail-64 BVT33/HYB-E4M3 I_local=576).
                 trellismx = source_format == _TRELLISMX_SOURCE_FORMAT
                 expected_codebook = (
                     _TRELLIS_PROCEDURAL_NPK if trellismx else _TRELLIS_LUT_E4M3
@@ -1023,10 +1023,11 @@ def plan_moe_weight_preparation(
                         "uniform-rate profiles; mixed-rate profiles "
                         "require quant_mode='w4a16'"
                     )
-                if hidden_size % 128 != 0 or intermediate_size % 128 != 0:
+                min_inter_align = 64 if trellismx else 128
+                if hidden_size % 128 != 0 or intermediate_size % min_inter_align != 0:
                     raise ValueError(
                         "W4A8-MX trellis execution requires hidden_size % "
-                        "128 == 0 and intermediate_size % 128 == 0"
+                        f"128 == 0 and intermediate_size % {min_inter_align} == 0"
                     )
                 transforms.add(WeightPreparationTransform.W4A8_TRELLIS)
                 weight_layouts.add(PreparedWeightLayout.TRELLIS_NATIVE)

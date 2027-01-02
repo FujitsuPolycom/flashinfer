@@ -19492,16 +19492,74 @@ def _validate_trellismx_binding(
         raise ValueError("TrellisMX does not take expert route maps")
     if binding.activation_amax is not None:
         raise NotImplementedError("TrellisMX cannot collect activation amax")
+    rep = getattr(experts, "representation", None)
+    rep_val = getattr(rep, "value", None) if rep is not None else None
+    rep_p8 = getattr(rep_val, "p8", None) if rep_val is not None else None
+    rep_contract = getattr(rep_p8, "contract", None) if rep_p8 is not None else None
+    is_bvt_pair = (
+        rep_contract is not None
+        and str(getattr(rep_contract, "codec_contract", "")) == "bvt_pair_e4m3_v1"
+    )
+    act = getattr(experts.plan, "activation", "silu")
+    plan_activation = str(getattr(act, "nonlinearity", act))
     if (
-        binding.swiglu_limit is None
-        or float(binding.swiglu_limit) != _TRELLISMX_SWIGLU_LIMIT
-        or binding.swiglu_clamp_after_silu
+        rep_contract is not None
+        and getattr(rep_contract, "activation", None) is not None
+        and str(rep_contract.activation) != plan_activation
     ):
         raise ValueError(
-            "TrellisMX executes silu-cap10 (SwiGLU limit 10, clamp before SiLU); "
-            f"the binding declares limit={binding.swiglu_limit}, "
-            f"clamp_after_silu={binding.swiglu_clamp_after_silu}"
+            f"TrellisMX P8 contract activation {rep_contract.activation!r} differs "
+            f"from the prepared plan activation {plan_activation!r}"
         )
+    if plan_activation == "clamped_relu2":
+        if not is_bvt_pair or getattr(rep_contract, "swiglu_limit", None) is None:
+            raise ValueError(
+                "TrellisMX clamped_relu2 requires a bvt_pair_e4m3_v1 P8 attachment"
+            )
+        expected_scale = float(rep_contract.swiglu_limit)
+        if (
+            binding.swiglu_limit is not None
+            or binding.swiglu_clamp_after_silu
+            or binding.relu2_clamp_scale is None
+            or float(binding.relu2_clamp_scale) != expected_scale
+        ):
+            raise ValueError(
+                f"TrellisMX clamped_relu2 expects relu2_clamp_scale={expected_scale} "
+                f"with swiglu_limit=None; the binding declares "
+                f"relu2_clamp_scale={binding.relu2_clamp_scale}, "
+                f"swiglu_limit={binding.swiglu_limit}, "
+                f"clamp_after_silu={binding.swiglu_clamp_after_silu}"
+            )
+    else:
+        if binding.relu2_clamp_scale is not None:
+            raise ValueError(
+                f"TrellisMX {plan_activation} takes no relu2_clamp_scale; "
+                f"the binding declares relu2_clamp_scale={binding.relu2_clamp_scale}"
+            )
+        if plan_activation == "gated_relu2" and not is_bvt_pair:
+            raise ValueError(
+                "TrellisMX gated_relu2 requires a bvt_pair_e4m3_v1 P8 attachment"
+            )
+        if is_bvt_pair and getattr(rep_contract, "swiglu_limit", None) is not None:
+            expected_limit = float(rep_contract.swiglu_limit)
+        else:
+            expected_limit = _TRELLISMX_SWIGLU_LIMIT
+        if (
+            binding.swiglu_limit is None
+            or float(binding.swiglu_limit) != expected_limit
+            or binding.swiglu_clamp_after_silu
+        ):
+            if expected_limit == _TRELLISMX_SWIGLU_LIMIT:
+                raise ValueError(
+                    "TrellisMX executes silu-cap10 (SwiGLU limit 10, clamp before SiLU); "
+                    f"the binding declares limit={binding.swiglu_limit}, "
+                    f"clamp_after_silu={binding.swiglu_clamp_after_silu}"
+                )
+            raise ValueError(
+                f"TrellisMX expects SwiGLU limit {expected_limit} (clamp before activation); "
+                f"the binding declares limit={binding.swiglu_limit}, "
+                f"clamp_after_silu={binding.swiglu_clamp_after_silu}"
+            )
     if binding.swiglu_alpha not in (None, 1.0) or binding.swiglu_beta not in (
         None,
         0.0,

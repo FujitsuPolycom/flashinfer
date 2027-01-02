@@ -14,7 +14,9 @@ from ._tile_ar import _SUPPORTED_WIRE_MODES, resolve_tile_ar_transport
 class DecodeLayerQuery:
     """Immutable specialization query for persistent SM120 post-attention decode."""
 
-    backend: str = "w4a8"  # "w4a8" | "w4a8_ffn" | "trellismx_p8"
+    backend: str = (
+        "w4a8"  # "w4a8" | "w4a8_ffn" | "trellismx_p8" | "bvt33" | "bvt33_ffn"
+    )
     hidden_size: int = 5120
     inter_local: int = 576
     experts: int = 384
@@ -52,6 +54,13 @@ class DecodeLayerQuery:
     norm_eps: float = 1e-6
     sinkhorn_iters: int = 20
     swiglu_limit: float | None = None
+    tile_layout: str = "hyb_n32k64"
+    sign_xor_mode: str = "hash_msb_d2"
+    lut_entries: int = 4096
+    apply_h128_in: bool = True
+    apply_h128_mid: bool = True
+    rate_k_step: tuple[int, ...] = (3, 4, 5, 6, 7, 8)
+    rate_s_bits: tuple[int, ...] = (11, 11, 11, 10, 9, 8)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -66,7 +75,7 @@ def _default_config(query: DecodeLayerQuery, _device=None) -> DecodeLayerConfig:
     transport, _ = resolve_tile_ar_transport(
         query.max_tokens,
         query.world_size,
-        kind=("mlp" if query.backend == "w4a8_ffn" else "attn"),
+        kind=("mlp" if query.backend in ("w4a8_ffn", "bvt33_ffn") else "attn"),
     )
     return DecodeLayerConfig(
         transport=transport,
@@ -98,10 +107,10 @@ from ._tile_ar import validate_decode_geometry  # noqa: E402
 def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
     if not isinstance(query, DecodeLayerQuery):
         raise TypeError("query must be DecodeLayerQuery")
-    if query.backend not in ("w4a8", "w4a8_ffn", "trellismx_p8"):
+    if query.backend not in ("w4a8", "w4a8_ffn", "trellismx_p8", "bvt33", "bvt33_ffn"):
         raise ValueError(
             "DecodeLayerQuery requires concrete backend in "
-            f"('w4a8', 'w4a8_ffn', 'trellismx_p8'), got {query.backend!r}"
+            f"('w4a8', 'w4a8_ffn', 'trellismx_p8', 'bvt33', 'bvt33_ffn'), got {query.backend!r}"
         )
     if isinstance(query.rank, bool) or not isinstance(query.rank, int):
         raise ValueError(
@@ -132,6 +141,49 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
         p8_input_mode=query.p8_input_mode,
         rp2_stride=query.rp2_stride,
     )
+    if (
+        query.backend == "trellismx_p8"
+        and query.p8_input_mode == "bvt32_h128"
+        and not query.fp16_route_output
+    ):
+        raise ValueError("p8_input_mode='bvt32_h128' requires fp16_route_output=True")
+    if query.backend in ("bvt33", "bvt33_ffn"):
+        if str(query.tile_layout) != "hyb_n32k64":
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt33'/'bvt33_ffn' requires "
+                f"tile_layout='hyb_n32k64', got {query.tile_layout!r}"
+            )
+        if str(query.sign_xor_mode) not in ("hash_msb_d2", "pair_msb_swap"):
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt33'/'bvt33_ffn' requires "
+                "sign_xor_mode in ('hash_msb_d2', 'pair_msb_swap'), "
+                f"got {query.sign_xor_mode!r}"
+            )
+        if int(query.lut_entries) != 4096:
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt33'/'bvt33_ffn' requires "
+                f"lut_entries=4096, got {query.lut_entries!r}"
+            )
+        ks_tuple = tuple(int(x) for x in query.rate_k_step)
+        if ks_tuple != (3, 4, 5, 6, 7, 8):
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt33'/'bvt33_ffn' requires "
+                f"rate_k_step=(3, 4, 5, 6, 7, 8), got {ks_tuple!r}"
+            )
+        sb_tuple = tuple(int(x) for x in query.rate_s_bits)
+        if len(sb_tuple) != 6:
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt33'/'bvt33_ffn' requires "
+                f"6 rate_s_bits entries, got {list(sb_tuple)}"
+            )
+        for idx, (sb, ks) in enumerate(zip(sb_tuple, ks_tuple)):
+            if not (1 <= sb <= 15):
+                raise ValueError(f"rate_s_bits[{idx}]={sb} out of valid range [1, 15]")
+            if sb + ks > 18:
+                raise ValueError(
+                    f"rate_s_bits[{idx}]={sb} + k_step={ks} = {sb + ks} "
+                    "exceeds max L=18 window"
+                )
 
 
 def _validate_config(
@@ -159,7 +211,7 @@ def _parameters(query: DecodeLayerQuery, _device=None) -> dict[str, tuple[object
 
 TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=23,
+    query_schema_version=24,
     config_schema_version=23,
     query_fields=frozenset(DecodeLayerQuery.__dataclass_fields__),
     config_fields=frozenset(DecodeLayerConfig.__dataclass_fields__),

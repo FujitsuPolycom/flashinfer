@@ -10,6 +10,12 @@ from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation import CompileJob, load_programs
 from b12x.preparation.types import MemoryRequirements, Plan
 
+from ._bvt33_layer import (
+    Bvt33DecodeScratchLayout,
+    bvt33_decode_split_k_params,
+    compile_bvt33_decode_layer,
+    compute_bvt33_decode_scratch_layout,
+)
 from ._tile_ar import LAMPORT_NUM_BANKS, resolve_tile_ar_transport
 from ._trellismx_layer import (
     TrellisMXDecodeScratchLayout,
@@ -33,7 +39,11 @@ class PreparedDecodeState:
 
     query: DecodeLayerQuery
     config: DecodeLayerConfig
-    layout: W4A8DecodeScratchLayout | TrellisMXDecodeScratchLayout
+    layout: (
+        W4A8DecodeScratchLayout
+        | TrellisMXDecodeScratchLayout
+        | Bvt33DecodeScratchLayout
+    )
     runner: object
     post_runner: object | None = None
 
@@ -51,6 +61,43 @@ def _resolve_transport(
 
 
 def _build_layout(query: DecodeLayerQuery):
+    if query.backend in ("bvt33", "bvt33_ffn"):
+        (
+            fn_ctas,
+            wo_sk,
+            r_sk,
+            sh_sk,
+            fc1_sk,
+            sh_n_step,
+            max_group_rows,
+        ) = bvt33_decode_split_k_params(
+            max_tokens=query.max_tokens,
+            hidden_size=query.hidden_size,
+            local_groups=query.local_groups,
+            rank_dim=query.rank_dim,
+            group_width=query.group_width,
+            experts=query.experts,
+            shared_inter=query.shared_inter,
+            has_attn_fn=query.has_attn_fn,
+        )
+        return compute_bvt33_decode_scratch_layout(
+            max_tokens=query.max_tokens,
+            hidden_size=query.hidden_size,
+            local_groups=query.local_groups,
+            rank_dim=query.rank_dim,
+            experts=query.experts,
+            top_k=query.top_k,
+            inter_local=query.inter_local,
+            shared_inter=query.shared_inter,
+            max_group_rows=max_group_rows,
+            wo_a_split_k=wo_sk,
+            router_split_k=r_sk,
+            sh_fc1_split_k=sh_sk,
+            fc1_split_k=fc1_sk,
+            fn_ctas_override=fn_ctas,
+            sh_n_step=sh_n_step,
+            group_width=query.group_width,
+        )
     if query.backend == "trellismx_p8":
         wo_sk, r_sk, sh_sk = trellismx_decode_split_k_params(
             max_tokens=query.max_tokens,
@@ -109,6 +156,64 @@ def _build_layout(query: DecodeLayerQuery):
         sh_n_step=sh_n_step,
         group_width=query.group_width,
     )
+
+
+def _bvt33_compile_kwargs(
+    query: DecodeLayerQuery,
+    config: DecodeLayerConfig,
+    *,
+    device_slot_selection: bool = True,
+    slot_bias: int = 0,
+    num_banks: int = LAMPORT_NUM_BANKS,
+) -> dict[str, object]:
+    transport, eff_wire = _resolve_transport(query, config)
+    return {
+        "hidden_size": query.hidden_size,
+        "inter_local": query.inter_local,
+        "experts": query.experts,
+        "top_k": query.top_k,
+        "local_groups": query.local_groups,
+        "rank_dim": query.rank_dim,
+        "group_width": query.group_width,
+        "shared_inter": query.shared_inter,
+        "world_size": query.world_size,
+        "rank": query.rank,
+        "max_tokens": query.max_tokens,
+        "tile_layout": query.tile_layout,
+        "sign_xor_mode": query.sign_xor_mode,
+        "lut_entries": query.lut_entries,
+        "apply_h128_in": query.apply_h128_in,
+        "apply_h128_mid": query.apply_h128_mid,
+        "rate_k_step": tuple(int(x) for x in query.rate_k_step),
+        "rate_s_bits": tuple(int(x) for x in query.rate_s_bits),
+        "transport": transport,
+        "wire_mode": eff_wire,
+        "epilogue_mode": query.epilogue_mode,
+        "has_attn_fn": query.has_attn_fn,
+        "run_ffn_fn": query.run_ffn_fn,
+        "write_stream_mean": query.write_stream_mean,
+        "has_token_scale": query.has_token_scale,
+        "fuse_inv_rope": query.fuse_inv_rope,
+        "fn_is_bf16": query.fn_is_bf16,
+        "norm_is_bf16": query.norm_is_bf16,
+        "score_func": query.score_func,
+        "renormalize": query.renormalize,
+        "has_correction_bias": query.has_correction_bias,
+        "has_image_bias": query.has_image_bias,
+        "has_valid_tokens": query.has_valid_tokens,
+        "bias_is_bf16": query.bias_is_bf16,
+        "rms_eps": query.rms_eps,
+        "hc_eps": query.hc_eps,
+        "norm_eps": query.norm_eps,
+        "sinkhorn_iters": query.sinkhorn_iters,
+        "swiglu_limit": query.swiglu_limit,
+        "emit_next_mxfp8": query.emit_next_mxfp8,
+        "device_slot_selection": device_slot_selection,
+        "slot_bias": slot_bias,
+        "num_banks": num_banks,
+        "ffn_only": query.backend == "bvt33_ffn",
+        "use_pdl": config.use_pdl,
+    }
 
 
 def _w4a8_compile_kwargs(
@@ -230,6 +335,7 @@ def _trellismx_post_kwargs(
         "rank": query.rank,
         "max_tokens": query.max_tokens,
         "fp16_route_output": query.fp16_route_output,
+        "v9_direct_fp16": query.p8_input_mode == "bvt32_h128",
         "transport": transport,
         "wire_mode": eff_wire,
         "epilogue_mode": query.epilogue_mode,
@@ -271,6 +377,22 @@ def plan_decode_layer(
 
     def _compile_jobs(config: DecodeLayerConfig, _device) -> tuple[CompileJob, ...]:
         # Runtime rank & slot_mode allow all ranks & Lamport phases to share ONE cubin!
+        if query.backend in ("bvt33", "bvt33_ffn"):
+            bvt_kw = _bvt33_compile_kwargs(
+                query,
+                config,
+                device_slot_selection=True,
+                slot_bias=0,
+                num_banks=num_banks,
+            )
+            bvt_kw["rank"] = 0
+            return (
+                CompileJob.create(
+                    "b12x.decode._bvt33_layer:compile_bvt33_decode_layer",
+                    CompileJob.DEVICE_ORDINAL,
+                    **bvt_kw,
+                ),
+            )
         if query.backend == "trellismx_p8":
             pre_kw = _trellismx_pre_kwargs(
                 query,
@@ -324,6 +446,27 @@ def plan_decode_layer(
         ordinal = int(device.ordinal)
         cfg = selection.config
         with cuda_device_context(ordinal):
+            if query.backend in ("bvt33", "bvt33_ffn"):
+                runner = compile_bvt33_decode_layer(
+                    ordinal,
+                    **_bvt33_compile_kwargs(
+                        query,
+                        cfg,
+                        device_slot_selection=device_slot_selection,
+                        slot_bias=eff_slot_bias,
+                        num_banks=num_banks,
+                    ),
+                )
+                load_programs(runner)
+                if hasattr(runner, "_refresh_measured_bpsm"):
+                    runner._refresh_measured_bpsm()
+                return PreparedDecodeState(
+                    query=query,
+                    config=cfg,
+                    layout=layout,
+                    runner=runner,
+                    post_runner=None,
+                )
             if query.backend == "trellismx_p8":
                 pre = compile_trellismx_decode_pre_ffn(
                     ordinal,

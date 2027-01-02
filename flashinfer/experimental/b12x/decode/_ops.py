@@ -20,6 +20,7 @@ from ._tile_ar import (
     validate_tile_ar_bank_policy,
     validate_tile_ar_ipc_params,
 )
+from ._bvt33_layer import init_bvt33_decode_scratch
 from ._trellismx_layer import init_trellismx_decode_scratch
 from ._w4a8_layer import configure_l2_persistence, init_w4a8_decode_scratch
 
@@ -141,7 +142,7 @@ def _validate_raw_ipc_kwargs(
         eff_slot_mode = int(default_slot_mode)
     dev_slot = eff_slot_mode != 0
 
-    ar_kind = "mlp" if state.query.backend == "w4a8_ffn" else "attn"
+    ar_kind = "mlp" if state.query.backend in ("w4a8_ffn", "bvt33_ffn") else "attn"
     transport, num_banks, bank_stride, _ = _cached_tile_ar_geometry(
         state.query.world_size,
         state.query.max_tokens,
@@ -383,7 +384,7 @@ def _resolve_channel_ipc_kwargs(
     peer_tbl, sig_tbl, shard_packs, region_packs, dev_slot, slot_bias = (
         _peek_sentinel_params(channel, capturing=capturing, slot_offset=slot_offset)
     )
-    ar_kind = "mlp" if state.query.backend == "w4a8_ffn" else "attn"
+    ar_kind = "mlp" if state.query.backend in ("w4a8_ffn", "bvt33_ffn") else "attn"
     transport, num_banks, bank_stride, ag_off = _cached_tile_ar_geometry(
         state.query.world_size,
         state.query.max_tokens,
@@ -456,6 +457,66 @@ def _channel_is_capturing(channel) -> bool:
     from b12x.comm.pcie.pcie_oneshot import _is_current_stream_capturing
 
     return bool(_is_current_stream_capturing(channel.device))
+
+
+def run_bvt33_decode_layer(
+    plan: Plan,
+    *,
+    scratch: torch.Tensor,
+    resid_in: torch.Tensor,
+    channel=None,
+    **kwargs,
+) -> None:
+    """Execute a prepared ``Plan`` for ``Bvt33DecodeLayerKernel`` or ``Bvt33DecodeFfnKernel``."""
+    state: PreparedDecodeState = require_prepared(
+        plan, "moe.decode", device=resid_in.device
+    )
+    if state.query.backend not in ("bvt33", "bvt33_ffn"):
+        raise ValueError(
+            f"run_bvt33_decode_layer requires backend 'bvt33' or 'bvt33_ffn', got {state.query.backend!r}"
+        )
+    m = int(resid_in.shape[0])
+    if m == 0:
+        return
+    if channel is not None:
+        _validate_channel_identity(state, channel, resid_device=resid_in.device)
+    use_channel = channel is not None and state.query.world_size > 1
+    dual_ar = state.query.backend == "bvt33"
+    resolved_stream, _ = _normalize_stream(kwargs.get("stream"), resid_in.device)
+    with _enter_stream_context(resolved_stream, resid_in.device):
+        is_capturing = _channel_is_capturing(channel) if use_channel else False
+        if use_channel:
+            ipc_kwargs, _ = _resolve_channel_ipc_kwargs(
+                state,
+                channel,
+                dual_ar=dual_ar,
+                capturing=is_capturing,
+                slot_offset=0,
+                resid_device=resid_in.device,
+                validate_identity=False,
+            )
+            kwargs = _merge_validated_ipc_kwargs(
+                kwargs, ipc_kwargs, label="run_bvt33_decode_layer"
+            )
+        elif state.query.world_size > 1:
+            inv = getattr(plan, "invocation", None) or {}
+            default_dev_slot = bool(inv.get("device_slot_selection", True))
+            default_slot_mode = encode_slot_mode(
+                default_dev_slot, int(inv.get("slot_bias", 0))
+            )
+            _validate_raw_ipc_kwargs(
+                state,
+                kwargs,
+                dual_ar=dual_ar,
+                default_slot_mode=default_slot_mode,
+                label="run_bvt33_decode_layer",
+            )
+        if resolved_stream is not None:
+            kwargs = dict(kwargs)
+            kwargs["stream"] = resolved_stream
+        state.runner(resid_in=resid_in, scratch=scratch, **kwargs)
+        if use_channel:
+            commit_decode_channel_eager_slots(channel, capturing=is_capturing, count=1)
 
 
 def run_w4a8_decode_layer(
@@ -736,8 +797,10 @@ def run_trellismx_decode_layer(
 
 __all__ = [
     "configure_l2_persistence",
+    "init_bvt33_decode_scratch",
     "init_trellismx_decode_scratch",
     "init_w4a8_decode_scratch",
+    "run_bvt33_decode_layer",
     "run_trellismx_decode_layer",
     "run_w4a8_decode_layer",
 ]

@@ -9,6 +9,9 @@ from __future__ import annotations
 from .._lib.meta import OpMeta, Provenance, install_lazy_api
 
 _ENTRY_POINTS = (
+    "Bvt33DecodeFfnKernel",
+    "Bvt33DecodeLayerKernel",
+    "Bvt33DecodeScratchLayout",
     "DecodeLayerConfig",
     "DecodeLayerQuery",
     "EPILOGUE_COLLAPSE_FINAL_NORM",
@@ -44,6 +47,7 @@ _ENTRY_POINTS = (
     "Mistral5SparsePrefillScratchLayout",
     "Mistral5SparseRoutedScratchLayout",
     "PreparedDecodeState",
+    "SUPPORTS_PERSISTENT_BVT33_DECODE",
     "SUPPORTS_PERSISTENT_MISTRAL5_GDP_DECODE",
     "SUPPORTS_PERSISTENT_MISTRAL5_MOE_DECODE",
     "SUPPORTS_PERSISTENT_TRELLISMX_P8_DECODE",
@@ -66,6 +70,7 @@ _ENTRY_POINTS = (
     "W4A8DecodeScratchLayout",
     "clear_caches",
     "commit_decode_channel_eager_slots",
+    "compile_bvt33_decode_layer",
     "compile_mistral5_finish_combine_decode",
     "compile_mistral5_gdp_wo_ar_decode",
     "compile_mistral5_moe_decode",
@@ -76,6 +81,7 @@ _ENTRY_POINTS = (
     "compile_trellismx_decode_post_ffn",
     "compile_trellismx_decode_pre_ffn",
     "compile_w4a8_decode_layer",
+    "compute_bvt33_decode_scratch_layout",
     "compute_mistral5_finish_scratch_layout",
     "compute_mistral5_gdp_wo_ar_scratch_layout",
     "compute_mistral5_moe_scratch_layout",
@@ -87,6 +93,7 @@ _ENTRY_POINTS = (
     "configure_l2_persistence",
     "decode_channel_sentinel_params",
     "encode_slot_mode",
+    "init_bvt33_decode_scratch",
     "init_mistral5_finish_scratch",
     "init_mistral5_gdp_wo_ar_scratch",
     "init_mistral5_moe_decode_scratch",
@@ -101,6 +108,7 @@ _ENTRY_POINTS = (
     "plan_decode_layer",
     "query_persistent_blocks_per_sm",
     "resolve_tile_ar_transport",
+    "run_bvt33_decode_layer",
     "run_trellismx_decode_layer",
     "run_w4a8_decode_layer",
     "tile_ar_bank_geometry",
@@ -112,8 +120,8 @@ META = OpMeta(
     api_style="planned",
     entry_points=_ENTRY_POINTS,
     archs=("sm120a", "sm121a"),
-    dtypes=("bfloat16", "mxfp8", "mxfp4", "trellismx_p8"),
-    recipes=("w4a8_mxfp4", "trellismx_p8"),
+    dtypes=("bfloat16", "mxfp8", "mxfp4", "trellismx_p8", "bvt33_hyb_e4m3"),
+    recipes=("w4a8_mxfp4", "trellismx_p8", "bvt33_hyb_e4m3"),
     test_path="tests/experimental/b12x/decode/test_w4a8_decode_layer.py",
     provenance=Provenance(
         repo="https://github.com/local-inference-lab/flashinfer",
@@ -122,7 +130,7 @@ META = OpMeta(
     ),
     notes=(
         "SM120 persistent post-attention decode megakernel library covering "
-        "W4A8 MXFP4 (canonical_presplit + inline CSF) and 3-stage PDL TrellisMX P8 "
+        "W4A8 MXFP4 (canonical_presplit + inline CSF), monolithic BVT33 HYB-E4M3, and 3-stage PDL TrellisMX P8 "
         "across TP1/TP2/TP3/TP4."
     ),
 )

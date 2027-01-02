@@ -551,7 +551,13 @@ def validate_decode_geometry(
     check_wo: bool = True,
 ) -> None:
     """Shared backend-aware geometry validator used by planning, ``is_supported``, and direct kernels."""
-    if backend is not None and backend not in ("w4a8", "w4a8_ffn", "trellismx_p8"):
+    if backend is not None and backend not in (
+        "w4a8",
+        "w4a8_ffn",
+        "trellismx_p8",
+        "bvt33",
+        "bvt33_ffn",
+    ):
         raise ValueError(f"unsupported decode backend {backend!r}")
     if isinstance(world_size, bool) or not isinstance(world_size, int):
         raise ValueError(f"unsupported world_size {world_size!r}")
@@ -587,7 +593,7 @@ def validate_decode_geometry(
     sh = int(shared_inter)
     if sh < 0 or (sh > 0 and sh % 64 != 0):
         raise ValueError(f"shared_inter must be 0 or a multiple of 64 >= 64, got {sh}")
-    if check_wo and backend != "w4a8_ffn":
+    if check_wo and backend not in ("w4a8_ffn", "bvt33_ffn"):
         if int(local_groups) <= 0:
             raise ValueError(f"local_groups must be >= 1, got {local_groups}")
         if int(rank_dim) < 128 or int(rank_dim) % 128 != 0:
@@ -629,13 +635,18 @@ def validate_decode_geometry(
     if backend == "trellismx_p8":
         if not has_attn_fn:
             raise ValueError("trellismx_p8 backend requires has_attn_fn=True")
-        if p8_input_mode not in ("1plane", "rp2"):
+        if p8_input_mode not in ("1plane", "rp2", "bvt32_h128"):
             raise ValueError(f"unsupported p8_input_mode {p8_input_mode!r}")
         if p8_input_mode == "rp2" and int(rp2_stride) < mt:
             raise ValueError(
                 f"p8_input_mode='rp2' requires rp2_stride >= max_tokens ({mt}) "
                 f"to avoid plane overlap, got {rp2_stride}"
             )
+    elif p8_input_mode != "1plane":
+        raise ValueError(
+            f"p8_input_mode={p8_input_mode!r} is only supported for "
+            f"backend='trellismx_p8', got backend={backend!r}"
+        )
 
 
 def peek_decode_channel_sentinel_params(

@@ -65,6 +65,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import sys
 import uuid
 from collections.abc import Mapping
@@ -124,7 +125,20 @@ from ._impl import (
 )
 from .weights import PreparedExperts
 
+from b12x.moe._shared.p8.bvt33.tuning import (
+    BVT33_BACKEND,
+    BVT33_TUNING,
+    Bvt33LaunchConfig,
+    Bvt33Query,
+    _N32K64_DEFAULT_SBITS_PACKED,
+    bvt33_launch_spec,
+)
+
 __all__ = [
+    "BVT33_BACKEND",
+    "BVT33_TUNING",
+    "Bvt33LaunchConfig",
+    "Bvt33Query",
     "P8_BACKEND",
     "P8_OPTION_ATTRIBUTES",
     "P8_TUNING",
@@ -139,6 +153,7 @@ __all__ = [
     "attach_trellismx_p8_runtime",
     "detach_trellismx_p8_runtime",
     "prepare_trellismx_p8_external_experts",
+    "prepare_trellismx_bvt32_experts",
     "release_trellismx_execution_state",
     "trellismx_p8_attachment",
     "verify_trellismx_p8_attachment",
@@ -426,11 +441,19 @@ class TrellisMxP8Contract:
     codebook: str = "procedural_npk"
     alphabet: str = "e4m3"
     scale_format: str = "e8m0_k32"
+    codec_contract: str = ""
+    lut_entries: int = 0
+    num_luts: int = 0
+    sign_xor_mode: str = ""
+    lut_sha256: str = ""
+    apply_h128_in: bool = True
+    apply_h128_mid: bool = True
+    w2_output_h512_fused: bool = False
 
     def computation(self) -> dict[str, object]:
         """Every field but the device (a descriptor may be relocated)."""
 
-        return {
+        out: dict[str, object] = {
             "num_experts": int(self.num_experts),
             "hidden_size": int(self.hidden_size),
             "intermediate_size": int(self.intermediate_size),
@@ -445,6 +468,16 @@ class TrellisMxP8Contract:
             "alphabet": self.alphabet,
             "scale_format": self.scale_format,
         }
+        if self.lut_sha256 or self.codebook.startswith("bvt"):
+            out["codec_contract"] = self.codec_contract
+            out["lut_entries"] = int(self.lut_entries)
+            out["num_luts"] = int(self.num_luts)
+            out["sign_xor_mode"] = self.sign_xor_mode
+            out["lut_sha256"] = self.lut_sha256
+            out["apply_h128_in"] = bool(self.apply_h128_in)
+            out["apply_h128_mid"] = bool(self.apply_h128_mid)
+            out["w2_output_h512_fused"] = bool(self.w2_output_h512_fused)
+        return out
 
 
 @dataclass(frozen=True)
@@ -597,10 +630,16 @@ class _P8Entry:
         rows launches under ``config``."""
 
         factory, metadata = self.programs
+        if getattr(metadata, "is_bvt33_pair8k", False):
+            spec_arg = bvt33_launch_spec(metadata, config)
+        elif getattr(metadata, "is_v9_e2m1", False):
+            spec_arg = metadata
+        else:
+            spec_arg = compile_launch_spec(metadata, config)
         return (
             CompileJob.create(
                 factory,
-                compile_launch_spec(metadata, config),
+                spec_arg,
                 int(tokens),
                 CompileJob.DEVICE_ORDINAL,
             ),
@@ -635,13 +674,18 @@ class _P8Entry:
 
         plan = owner.plan
         contract = self.contract
+        expected_codebook = (
+            record.trellis_codebook
+            if getattr(self.program_spec(), "is_v9_e2m1", False)
+            else contract.codebook
+        )
         for name, actual, required in (
             ("source_format", owner.source_format, "trellismx"),
             ("io_dtype", plan.io_dtype, "bfloat16"),
             ("activation", plan.activation, contract.activation),
             ("quant_modes", plan.quant_modes, frozenset({"w4a8_mx"})),
             ("trellis_bits", plan.trellis_bits, contract.bits),
-            ("trellis_codebook", plan.trellis_codebook, contract.codebook),
+            ("trellis_codebook", plan.trellis_codebook, expected_codebook),
             ("num_experts", plan.num_experts, contract.num_experts),
             ("hidden_size", plan.hidden_size, contract.hidden_size),
             ("intermediate_size", plan.intermediate_size, contract.intermediate_size),
@@ -1505,8 +1549,32 @@ def _verify_contents(
     return tensors, digests + assignment_digest_entry
 
 
-def _check_activation(experts: PreparedExperts) -> None:
+def _effective_activation_limit(activation) -> float | None:
+    if activation.nonlinearity == "clamped_relu2":
+        return activation.relu2_clamp_scale
+    return activation.swiglu_limit
+
+
+def _check_activation(
+    experts: PreparedExperts, *, allow_general_bvt: bool = False
+) -> None:
     activation = experts.plan.activation
+    if allow_general_bvt:
+        lim = _effective_activation_limit(activation)
+        valid_limit = (
+            lim is not None and math.isfinite(float(lim)) and float(lim) >= 0.0
+        )
+        _require(
+            activation.nonlinearity in ("silu", "gated_relu2", "clamped_relu2")
+            and valid_limit
+            and not activation.swiglu_clamp_after_silu
+            and activation.swiglu_alpha in (None, 1.0)
+            and activation.swiglu_beta in (None, 0.0)
+            and activation.io_dtype == torch.bfloat16,
+            "a bvt_pair_e4m3_v1 P8 runtime serves BF16 silu/gated_relu2/clamped_relu2 plans "
+            f"with finite clamp limit >= 0.0; the bundle declares {activation}",
+        )
+        return
     _require(
         activation.nonlinearity == "silu"
         and activation.swiglu_limit == _SWIGLU_LIMIT
@@ -1514,8 +1582,8 @@ def _check_activation(experts: PreparedExperts) -> None:
         and activation.swiglu_alpha in (None, 1.0)
         and activation.swiglu_beta in (None, 0.0)
         and activation.io_dtype == torch.bfloat16,
-        "a P8 runtime serves BF16 silu-cap10 TrellisMX plans; the bundle declares "
-        f"{activation}",
+        "a P8 runtime serves BF16 silu-cap10 TrellisMX plans; "
+        f"the bundle declares {activation}",
     )
 
 
@@ -1570,7 +1638,8 @@ def attach_trellismx_p8_runtime(
         )
     if _capturing():
         raise RuntimeError("attach a P8 runtime outside CUDA graph capture")
-    _check_activation(experts)
+    is_general_bvt = str(getattr(runtime, "codec_contract", "")) == "bvt_pair_e4m3_v1"
+    _check_activation(experts, allow_general_bvt=is_general_bvt)
 
     backend.verify(digests=fresh_digests)
     module_path = backend.relative_path(type(runtime).__module__)
@@ -1586,6 +1655,32 @@ def attach_trellismx_p8_runtime(
         else (f"k{int(record.trellis_bits)}",)
     )
     runtime_alphabet = str(getattr(runtime, "alphabet", "e4m3"))
+    rt_swiglu_limit = float(_attribute(runtime, "swiglu_limit"))
+    rt_activation = str(getattr(runtime, "activation", "silu"))
+    bundle_limit = _effective_activation_limit(experts.plan.activation)
+    if is_general_bvt:
+        _require(
+            rt_activation in ("silu", "gated_relu2", "clamped_relu2")
+            and rt_activation == experts.plan.activation.nonlinearity,
+            f"the P8 runtime's activation={rt_activation!r} does not match the "
+            f"bundle's {experts.plan.activation.nonlinearity!r}",
+        )
+        _require(
+            bundle_limit is not None
+            and math.isfinite(rt_swiglu_limit)
+            and rt_swiglu_limit >= 0.0
+            and rt_swiglu_limit == float(bundle_limit),
+            f"the P8 runtime's clamp limit={rt_swiglu_limit} does not match the "
+            f"bundle's {bundle_limit}",
+        )
+    else:
+        _require(
+            bundle_limit is not None
+            and rt_swiglu_limit == _SWIGLU_LIMIT
+            and rt_swiglu_limit == float(bundle_limit),
+            "the P8 runtime must match the bundle's SwiGLU clamp (10.0 silu-cap10); "
+            f"got runtime={_attribute(runtime, 'swiglu_limit')}, bundle={bundle_limit}",
+        )
     contract = TrellisMxP8Contract(
         device=device,
         num_experts=impl.num_experts,
@@ -1594,7 +1689,23 @@ def attach_trellismx_p8_runtime(
         top_k=int(_attribute(runtime, "topk")),
         bits=int(record.trellis_bits),
         rate_set=runtime_rate_set,
+        activation=rt_activation,
+        swiglu_limit=rt_swiglu_limit,
         alphabet=runtime_alphabet,
+        codec_contract=str(getattr(runtime, "codec_contract", "")),
+        lut_entries=int(getattr(runtime, "lut_entries", 0)),
+        num_luts=int(getattr(runtime, "num_luts", 0)),
+        sign_xor_mode=str(getattr(runtime, "sign_xor_mode", "")),
+        lut_sha256=str(
+            getattr(
+                runtime,
+                "codebook_lut_sha256",
+                getattr(runtime, "pair8k_lut_sha256", ""),
+            )
+        ),
+        apply_h128_in=bool(getattr(runtime, "apply_h128_in", True)),
+        apply_h128_mid=bool(getattr(runtime, "apply_h128_mid", True)),
+        w2_output_h512_fused=bool(getattr(runtime, "w2_output_h512_fused", False)),
     )
     _require(
         getattr(record, "trellis_alphabet", "e4m3") == runtime_alphabet,
@@ -1616,11 +1727,6 @@ def attach_trellismx_p8_runtime(
             int(actual) == int(expected),
             f"the P8 runtime's {name}={actual} does not match the bundle's {expected}",
         )
-    _require(
-        float(_attribute(runtime, "swiglu_limit")) == _SWIGLU_LIMIT,
-        "the P8 runtime must clamp SwiGLU at 10.0 (silu-cap10); got "
-        f"{_attribute(runtime, 'swiglu_limit')}",
-    )
     for name, expected in (
         ("full_coupled", True),
         ("deterministic_output", True),
@@ -1892,6 +1998,259 @@ def prepare_trellismx_p8_external_experts(
     return attach_trellismx_p8_runtime(
         prepared, runtime, backend=backend, options=options
     )
+
+
+def prepare_trellismx_bvt32_experts(
+    runtime: object,
+    metadata: Mapping[str, object],
+    *,
+    top_k: int,
+    global_intermediate_size: int | None = None,
+    backend: TrellisMxP8Backend | None = None,
+) -> PreparedExperts:
+    """Build and attach a PreparedExperts bundle directly from a Pure-CuTeDSL Bvt32NativeTPMoE runtime."""
+    import uuid
+    from ._impl import PreparedWeightLayout, _TRELLISMX_PRE_QUANTIZED_A
+    from .trellismx import TrellisMxBoundaryOps, TrellisMxMetadata, plan_trellismx
+
+    if bool(getattr(runtime, "is_bvt33_pair8k", False)):
+        from b12x.moe._shared.p8.bvt33.runtime import (
+            BVT33_PROGRAM_FACTORY as _bvt_program_factory,
+        )
+    else:
+        from b12x.moe._shared.p8.bvt32.runtime import (
+            BVT32_PROGRAM_FACTORY as _bvt_program_factory,
+        )
+
+    if not bool(getattr(runtime, "is_bvt32", False)):
+        raise ValueError(
+            "prepare_trellismx_bvt32_experts requires a Bvt32NativeTPMoE runtime"
+        )
+    if backend is None:
+        from .trellismx_p8_runtime import in_tree_p8_backend
+
+        backend = in_tree_p8_backend()
+
+    experts = int(_attribute(runtime, "experts"))
+    hidden = int(_attribute(runtime, "hidden"))
+    local = int(_attribute(runtime, "intermediate"))
+    runtime_topk = int(_attribute(runtime, "topk"))
+    if int(top_k) != runtime_topk:
+        raise ValueError(
+            f"top_k={int(top_k)} does not match BVT32 runtime topk={runtime_topk}"
+        )
+
+    from b12x.moe._shared.p8.rates import COMPANDER_SCALE_BY_ALPHABET
+
+    runtime_alphabet = str(getattr(runtime, "alphabet", "e2m1"))
+    if runtime_alphabet not in COMPANDER_SCALE_BY_ALPHABET:
+        raise ValueError(
+            f"Unsupported BVT runtime alphabet {runtime_alphabet!r}; expected one of "
+            f"{sorted(COMPANDER_SCALE_BY_ALPHABET)!r}"
+        )
+    meta_compat = {
+        "schema": "trellismx-p8-coupled-per-expert-rank.v2",
+        "law": "procedural-npk",
+        "alphabet": runtime_alphabet,
+        "compander_scale": str(COMPANDER_SCALE_BY_ALPHABET[runtime_alphabet]),
+        "pair_mix_multiplier": "1664525",
+        "pair_mix_increment": "1013904223",
+        "experts_k2": str(experts),
+        "experts_p25": "0",
+        "experts_k3": "0",
+        "experts_k4": "0",
+        "scale": "ue8m0-k32",
+        "rate_set": "k2,p25,k3,k4",
+        "tp_size": str(metadata.get("tp_size", getattr(runtime, "world_size", 2))),
+        "rank": str(metadata.get("rank", getattr(runtime, "tp_rank", 0))),
+        "layer": str(metadata.get("layer", getattr(runtime, "layer", 0))),
+        "num_experts": str(experts),
+        "hidden_size": str(hidden),
+        "local_intermediate_size": str(local),
+    }
+    if runtime_alphabet == "e2m1":
+        meta_compat["pregain_e2m1"] = "1.4"
+    meta = TrellisMxMetadata.from_sidecar(
+        meta_compat,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        top_k=top_k,
+        global_intermediate_size=global_intermediate_size,
+    )
+    if (
+        str(getattr(runtime, "tile_layout", "")) == "hyb_n32k64"
+        and local % 128 != 0
+        and local % 64 == 0
+    ):
+        from .planning import (
+            ActivationMode,
+            ActivationSpec,
+            MoEGeometry,
+            WeightPacking,
+            WeightPlanConstraints,
+            plan_weights,
+        )
+
+        outer_plan = plan_weights(
+            source=replace(meta.source(), extent=None),
+            activation=ActivationSpec(
+                mode=ActivationMode.A8,
+                nonlinearity="silu",
+                io_dtype=torch.bfloat16,
+                swiglu_limit=_SWIGLU_LIMIT,
+            ),
+            geometry=MoEGeometry(
+                num_experts=meta.num_experts,
+                hidden_size=meta.hidden_size,
+                intermediate_size=meta.intermediate_size,
+            ),
+            constraints=WeightPlanConstraints(
+                required_packing=WeightPacking.TRELLIS_NATIVE,
+            ),
+        )
+    else:
+        outer_plan = plan_trellismx(meta)
+    impl_plan = outer_plan._impl
+    rt_activation = str(getattr(runtime, "activation", "silu"))
+    rt_swiglu_lim = float(getattr(runtime, "swiglu_limit", _SWIGLU_LIMIT))
+    if impl_plan.activation != rt_activation:
+        impl_plan = replace(
+            impl_plan,
+            specs=tuple(replace(s, activation=rt_activation) for s in impl_plan.specs),
+        )
+    if (
+        outer_plan.activation.nonlinearity != rt_activation
+        or _effective_activation_limit(outer_plan.activation) != rt_swiglu_lim
+        or outer_plan._impl is not impl_plan
+    ):
+        if rt_activation == "clamped_relu2":
+            new_act = replace(
+                outer_plan.activation,
+                nonlinearity=rt_activation,
+                swiglu_limit=None,
+                swiglu_alpha=None,
+                swiglu_beta=None,
+                relu2_clamp_scale=rt_swiglu_lim,
+            )
+        else:
+            new_act = replace(
+                outer_plan.activation,
+                nonlinearity=rt_activation,
+                swiglu_limit=rt_swiglu_lim,
+            )
+        outer_plan = replace(
+            outer_plan,
+            activation=new_act,
+            _impl=impl_plan,
+        )
+    dev = torch.device(runtime.device)
+    unit = torch.ones((experts,), dtype=torch.float32, device=dev)
+    gate_suh = runtime.gate_up_suh
+    down_svh = runtime.down_svh
+    plan_bits = int(impl_plan.trellis_bits)
+    boundary = (
+        TrellisMxBoundaryOps(
+            hidden_size=hidden,
+            intermediate_size=local,
+            bits=plan_bits,
+            gate_up_suh=gate_suh,
+            down_svh=down_svh,
+        )
+        if hidden % 512 == 0 and local % 128 == 0
+        else None
+    )
+    contract = TrellisMxP8Contract(
+        device=dev,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        top_k=runtime_topk,
+        bits=plan_bits,
+        rate_set=tuple(runtime.rate_set),
+        io_dtype=torch.bfloat16,
+        activation=rt_activation,
+        swiglu_limit=rt_swiglu_lim,
+        swiglu_clamp_after_silu=False,
+        codebook=str(getattr(runtime, "codebook", "bvt32-e2m1")),
+        alphabet=meta.alphabet,
+        scale_format="fp16-row",
+        codec_contract=str(getattr(runtime, "codec_contract", "")),
+        lut_entries=int(getattr(runtime, "lut_entries", 0)),
+        num_luts=int(getattr(runtime, "num_luts", 0)),
+        sign_xor_mode=str(getattr(runtime, "sign_xor_mode", "")),
+        lut_sha256=str(
+            getattr(
+                runtime,
+                "codebook_lut_sha256",
+                getattr(runtime, "pair8k_lut_sha256", ""),
+            )
+        ),
+        apply_h128_in=bool(getattr(runtime, "apply_h128_in", True)),
+        apply_h128_mid=bool(getattr(runtime, "apply_h128_mid", True)),
+        w2_output_h512_fused=bool(getattr(runtime, "w2_output_h512_fused", False)),
+    )
+    attachment = TrellisMxP8Attachment(
+        runtime=runtime,
+        backend=backend,
+        contract=contract,
+        options=TrellisMxP8Options(()),
+        _tensors=(),
+        _fields=(),
+        _handles=(),
+        _settings=(),
+        resident_nbytes=int(runtime.resident_nbytes),
+        token=uuid.uuid4().hex,
+        programs=(_bvt_program_factory, runtime.program_spec),
+    )
+    w13_view = runtime.w1_codes.view(torch.int16)
+    w2_view = runtime.w2_codes.view(torch.int16)
+    value = _PreparedW4A8TrellisWeights(
+        w13=w13_view,
+        w2=w2_view,
+        w13_scale=runtime.w1_row_scales,
+        w2_scale=runtime.w2_row_scales,
+        w13_sfb=runtime.w1_row_scales,
+        w2_sfb=runtime.w2_row_scales,
+        intermediate_rotations=gate_suh,
+        gate_suh=gate_suh,
+        up_suh=gate_suh,
+        down_svh=down_svh,
+        w13_global_scale=unit,
+        w2_global_scale=unit,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        params_dtype=torch.bfloat16,
+        trellis_bits=plan_bits,
+        trellis_codebook=impl_plan.trellis_codebook,
+        trellis_alphabet=meta.alphabet,
+        per_expert_rates=True,
+        per_expert_assignment_digest=None,
+        trellis_pre_quantized_a=_TRELLISMX_PRE_QUANTIZED_A,
+        boundary=boundary,
+        w13_layout=impl_plan.w13_layout,
+        smallm_exact_scales=None,
+        p8=attachment,
+    )
+    representation = _PreparedWeightRepresentation(
+        quant_mode="w4a8_mx",
+        layout=PreparedWeightLayout.TRELLIS_NATIVE,
+        value=value,
+    )
+    impl = B12XFP4ExpertWeights(
+        plan=impl_plan,
+        a1_gscale=unit,
+        w1_fp4=value.w13,
+        w1_blockscale=value.w13_sfb,
+        w1_alphas=value.w13_global_scale,
+        a2_gscale=unit,
+        w2_fp4=value.w2,
+        w2_blockscale=value.w2_sfb,
+        w2_alphas=value.w2_global_scale,
+        representation=representation,
+    )
+    return PreparedExperts(plan=outer_plan, _impl=impl)
 
 
 def _program_declaration(
@@ -2543,10 +2902,22 @@ def _scratch_specs(
 ) -> tuple:
     """The caller-owned arena one capacity's calls need, from the runtime's layout."""
 
+    if getattr(spec, "is_bvt33_pair8k", False):
+        from b12x.moe._shared.p8.bvt33.runtime import bvt33_capacity_scratch_nbytes
+
+        nbytes = bvt33_capacity_scratch_nbytes(
+            bvt33_launch_spec(spec, config), int(tokens)
+        )
+    elif getattr(spec, "is_bvt32", False):
+        from b12x.moe._shared.p8.bvt32.runtime import bvt32_capacity_scratch_nbytes
+
+        nbytes = bvt32_capacity_scratch_nbytes(spec, int(tokens))
+    else:
+        nbytes = p8_capacity_scratch_nbytes(launch_spec(spec, config), int(tokens))
     return (
         scratch_buffer_spec(
             "trellismx_p8",
-            nbytes=p8_capacity_scratch_nbytes(launch_spec(spec, config), int(tokens)),
+            nbytes=nbytes,
             device=device,
             alignment=P8_ARENA_ALIGNMENT,
         ),
@@ -2590,7 +2961,7 @@ class _TrellisMxP8State:
 
     experts: PreparedExperts
     max_tokens: int
-    config: P8LaunchConfig
+    config: P8LaunchConfig | Bvt33LaunchConfig
     scratch: _P8Scratch
     reserve_sms: int = 0
     skip_zero_scatter: bool = False
@@ -2644,6 +3015,7 @@ class _TrellisMxP8State:
             if kwargs.get("skip_zero_scatter") is None
             else bool(kwargs["skip_zero_scatter"])
         )
+        is_clamped_relu2 = contract.activation == "clamped_relu2"
         binding = TPMoEFP4Binding(
             a=a,
             experts=impl,
@@ -2662,7 +3034,10 @@ class _TrellisMxP8State:
             input_scales_static=bool(kwargs.get("input_scales_static", False)),
             fast_math=kwargs.get("fast_math"),
             quant_mode="w4a8_mx",
-            swiglu_limit=_SWIGLU_LIMIT,
+            swiglu_limit=None if is_clamped_relu2 else float(contract.swiglu_limit),
+            relu2_clamp_scale=(
+                float(contract.swiglu_limit) if is_clamped_relu2 else None
+            ),
             layer_idx=kwargs.get("layer_idx"),
             routed_rows_capacity=self.max_tokens * contract.top_k,
             scales_expanded=bool(kwargs.get("scales_expanded", False)),
@@ -2726,6 +3101,8 @@ class _TrellisMxP8CapacityState:
 def _direct_tokens(spec: P8ProgramSpec) -> int:
     """The largest row count the runtime keeps on its RP2 direct arm."""
 
+    if getattr(spec, "is_v9_e2m1", False):
+        return int(getattr(spec, "direct_tokens", 128))
     if not spec.small_m_scheduler:
         return 0
     if spec.p8_input_rowpack:
@@ -2759,10 +3136,12 @@ def plan_p8_execution(
     entry.check_runtime()
     contract = entry.contract
     spec = entry.program_spec()
-    if override is not None and not isinstance(override, P8LaunchConfig):
+    is_bvt33 = bool(getattr(spec, "is_bvt33_pair8k", False))
+    expected_cfg_cls = Bvt33LaunchConfig if is_bvt33 else P8LaunchConfig
+    if override is not None and not isinstance(override, expected_cfg_cls):
         raise ValueError(
             "MoE decode configs do not apply to a P8-served bundle; pass a "
-            f"P8LaunchConfig (got {type(override).__name__})"
+            f"{expected_cfg_cls.__name__} (got {type(override).__name__})"
         )
     if scale_expansion is not None:
         raise ValueError("a P8-served bundle has no compressed scales to expand")
@@ -2787,9 +3166,10 @@ def plan_p8_execution(
             "the P8 runtime's arithmetic is fixed; fast_math=False cannot be honored"
         )
     activation = experts.plan.activation
+    act_lim = _effective_activation_limit(activation)
     if (
         activation.nonlinearity != contract.activation
-        or activation.swiglu_limit != contract.swiglu_limit
+        or act_lim != contract.swiglu_limit
         or activation.swiglu_clamp_after_silu != contract.swiglu_clamp_after_silu
         or activation.swiglu_alpha not in (None, 1.0)
         or activation.swiglu_beta not in (None, 0.0)
@@ -2803,26 +3183,90 @@ def plan_p8_execution(
     direct_tokens = _direct_tokens(spec)
 
     def child(tokens: int) -> Plan:
-        query = TrellisMxP8Query(
-            backend=entry.backend.identity,
-            package=entry.backend.package,
-            options=entry.options.identity,
-            num_experts=contract.num_experts,
-            hidden_size=contract.hidden_size,
-            intermediate_size=contract.intermediate_size,
-            top_k=contract.top_k,
-            num_tokens=int(tokens),
-            bits=contract.bits,
-            rate_set=contract.rate_set,
-            direct_tokens=direct_tokens,
-            mac_pin=0 if spec.mac_override is None else int(spec.mac_override),
-            grouped_tile_pin=int(spec.grouped_tile_m),
-            csf_inline_scales=bool(spec.csf_inline_scales),
-            alphabet=contract.alphabet,
-        )
+        if is_bvt33:
+            tile_layout = str(getattr(spec, "tile_layout", "n16k128"))
+            clamp_val = float(getattr(spec, "clamp_scale", contract.swiglu_limit))
+            query = Bvt33Query(
+                backend=BVT33_BACKEND,
+                package=entry.backend.package,
+                options=entry.options.identity,
+                num_experts=contract.num_experts,
+                hidden_size=contract.hidden_size,
+                intermediate_size=contract.intermediate_size,
+                top_k=contract.top_k,
+                num_tokens=int(tokens),
+                rate_set=contract.rate_set,
+                apply_h128_in=bool(getattr(spec, "apply_h128_in", True)),
+                apply_h128_mid=bool(getattr(spec, "apply_h128_mid", True)),
+                gated=bool(getattr(spec, "gated", True)),
+                activation=str(getattr(spec, "activation", contract.activation)),
+                swiglu_limit=float(contract.swiglu_limit),
+                clamp_scale=clamp_val,
+                lut_entries=int(getattr(spec, "lut_entries", 4096)),
+                per_rate_lut=bool(getattr(spec, "per_rate_lut", False)),
+                sign_xor_mode=str(getattr(spec, "sign_xor_mode", "pair_msb")),
+                tile_layout=tile_layout,
+                rate_s_bits_packed=int(
+                    getattr(spec, "rate_s_bits_packed", _N32K64_DEFAULT_SBITS_PACKED)
+                ),
+                use_pdl=bool(getattr(spec, "use_pdl", True)),
+                dec_w1_pre_expand_x=bool(getattr(spec, "dec_w1_pre_expand_x", False)),
+                regime0_max_r=int(getattr(spec, "regime0_max_r", 48)),
+                regime1_max_m=int(getattr(spec, "regime1_max_m", 1024)),
+                m16_w1_4w_min_m=int(
+                    getattr(
+                        spec,
+                        "m16_w1_4w_min_m",
+                        48 if tile_layout == "hyb_n32k64" else 32,
+                    )
+                ),
+                route_out_fp16=bool(getattr(spec, "route_out_fp16", False)),
+                deterministic_prefill=(
+                    bool(getattr(spec, "deterministic_prefill", False))
+                    or bool(
+                        routing is not None and routing.deterministic_output is True
+                    )
+                ),
+            )
+            if (
+                query.deterministic_prefill
+                and not bool(getattr(spec, "deterministic_prefill", False))
+                and override is not None
+                and override.arm == "auto"
+                and int(tokens) > int(getattr(spec, "regime1_max_m", 1024))
+            ):
+                raise ValueError(
+                    "BVT33 routing.deterministic_output=True at prefill token counts "
+                    "requires deterministic_prefill=True or explicit arm=ws_fp16"
+                )
+            plan_contract = BVT33_TUNING
+        else:
+            query = TrellisMxP8Query(
+                backend=entry.backend.identity,
+                package=entry.backend.package,
+                options=entry.options.identity,
+                num_experts=contract.num_experts,
+                hidden_size=contract.hidden_size,
+                intermediate_size=contract.intermediate_size,
+                top_k=contract.top_k,
+                num_tokens=int(tokens),
+                bits=contract.bits,
+                rate_set=contract.rate_set,
+                direct_tokens=direct_tokens,
+                mac_pin=0 if spec.mac_override is None else int(spec.mac_override),
+                grouped_tile_pin=int(spec.grouped_tile_m),
+                csf_inline_scales=bool(spec.csf_inline_scales),
+                alphabet=contract.alphabet,
+                activation=contract.activation,
+                swiglu_limit=float(contract.swiglu_limit),
+            )
+            plan_contract = P8_TUNING
 
-        def default_for(device) -> P8LaunchConfig:
-            return _p8_default_config(query, getattr(device, "identity", device))
+        def default_for(device):
+            dev_id = getattr(device, "identity", device)
+            if is_bvt33:
+                return BVT33_TUNING.default_config(query, dev_id)
+            return _p8_default_config(query, dev_id)
 
         def jobs(config, device):
             return entry.compile_jobs(
@@ -2849,14 +3293,20 @@ def plan_p8_execution(
 
         def materialize(selection, device):
             config = default_for(device) if selection is None else selection.config
-            if not isinstance(config, P8LaunchConfig):
-                raise TypeError("a P8 plan materializes a P8LaunchConfig")
+            if not isinstance(config, expected_cfg_cls):
+                raise TypeError(f"a P8 plan materializes a {expected_cfg_cls.__name__}")
             attachment = entry.require_live()
             factory = attachment.programs[0]
             ordinal = device.ordinal
+            if is_bvt33:
+                spec_arg = bvt33_launch_spec(spec, config)
+            elif getattr(spec, "is_v9_e2m1", False):
+                spec_arg = spec
+            else:
+                spec_arg = compile_launch_spec(spec, config)
             programs = CompileJob.create(
                 factory,
-                compile_launch_spec(spec, config),
+                spec_arg,
                 int(tokens),
                 CompileJob.DEVICE_ORDINAL if ordinal is None else int(ordinal),
             ).invoke()
@@ -2873,14 +3323,25 @@ def plan_p8_execution(
                 skip_zero_scatter=bool(capacity.skip_zero_scatter),
             )
 
+        eff_override = (
+            P8LaunchConfig(
+                rp2_stride=default_rp2_stride(
+                    min(int(tokens), int(direct_tokens)) * int(contract.top_k)
+                )
+            )
+            if (
+                override is None and not is_bvt33 and getattr(spec, "is_v9_e2m1", False)
+            )
+            else override
+        )
         return Plan(
-            contract=P8_TUNING,
+            contract=plan_contract,
             query=query,
             invocation=invocation,
             _compile_jobs=jobs,
             _memory_requirements=memory,
             _materialize=materialize,
-            override=override,
+            override=eff_override,
             _device=experts.device,
         )
 
@@ -2900,7 +3361,7 @@ def plan_p8_execution(
             {
                 "token_counts": counts,
                 "top_k": capacity.top_k,
-                "backend": P8_BACKEND,
+                "backend": BVT33_BACKEND if is_bvt33 else P8_BACKEND,
                 "invocation": invocation,
             }
         ),

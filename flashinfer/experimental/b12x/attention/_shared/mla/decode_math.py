@@ -277,8 +277,9 @@ _NVFP4_SCALE_OFFSET = 256
 _NVFP4_SCALE_GROUP = 16
 _NEG_INF = float("-inf")
 # Intra-kernel softmax mask sentinel (FlashInfer decode_dsv4 :443). Large FINITE
-# negative so a fully-invalid warp's (qk - local_max) is 0, not inf - inf = nan.
-# The merge -inf sentinel is emitted only at S7 (empty-block LSE).
+# negative applied AFTER sm_scale_log2 so a fully-invalid warp's (qk - local_max)
+# is 0 (not inf - inf = nan) while S7 detects all-masked rows via gmax <= _QK_MASK
+# and emits exact -inf LSE (and 0.0 output) regardless of sm_scale.
 _QK_MASK = -1e30
 
 # 8 math warps, BI=64 candidates -> 8 candidates per warp = one m16n8 N-tile.
@@ -1730,10 +1731,12 @@ def s3_mask_and_scale(
     (qk[0],qk[2] -> c0 ; qk[1],qk[3] -> c1). Invalid if the absolute candidate
     position is past split_cand_end OR the staged raw slot id is < 0.
 
-    Masked qk is set to ``-1e30`` (NOT -inf) -- matches decode_dsv4 :443. After
-    the ``* sm_scale_log2`` this is a large FINITE negative (~-6.38e28); the S4
-    online softmax relies on this finiteness so a fully-invalid warp's
-    ``qk - local_max`` is 0 (not the ``inf - inf = nan`` that -inf would give).
+    Valid scores are scaled by ``* sm_scale_log2`` first and masked entries are
+    then overwritten with ``_QK_MASK = -1e30`` (NOT -inf) -- matches
+    decode_dsv4 :443. Because ``_QK_MASK`` is a large FINITE negative, the S4
+    online softmax keeps a fully-invalid warp's ``qk - local_max`` at 0 (not
+    the ``inf - inf = nan`` that -inf would give) while leaving S7's
+    ``gmax <= _QK_MASK`` check scale-invariant.
     The merge sentinel (-inf empty-block LSE) is emitted separately in S7."""
     tid = lane & Int32(3)
     c0 = warp_first_cand + tid * Int32(2)
@@ -1748,17 +1751,17 @@ def s3_mask_and_scale(
     if abs_c1 < section_len:
         idx1 = Int32(sTokenIdx[c1])
 
+    qk[0] = qk[0] * sm_scale_log2
+    qk[1] = qk[1] * sm_scale_log2
+    qk[2] = qk[2] * sm_scale_log2
+    qk[3] = qk[3] * sm_scale_log2
+
     if abs_c0 >= split_cand_end or idx0 < Int32(0):
         qk[0] = Float32(_QK_MASK)
         qk[2] = Float32(_QK_MASK)
     if abs_c1 >= split_cand_end or idx1 < Int32(0):
         qk[1] = Float32(_QK_MASK)
         qk[3] = Float32(_QK_MASK)
-
-    qk[0] = qk[0] * sm_scale_log2
-    qk[1] = qk[1] * sm_scale_log2
-    qk[2] = qk[2] * sm_scale_log2
-    qk[3] = qk[3] * sm_scale_log2
     return qk
 
 
@@ -1787,15 +1790,15 @@ def s3_mask_and_scale_glm_h8_swap_ab(
     if abs_c1 < section_len:
         idx1 = Int32(sTokenIdx[c1])
 
+    for i in cutlass.range_constexpr(4):
+        qk[i] = qk[i] * sm_scale_log2
+
     if abs_c0 >= split_cand_end or idx0 < Int32(0):
         qk[0] = Float32(_QK_MASK)
         qk[1] = Float32(_QK_MASK)
     if abs_c1 >= split_cand_end or idx1 < Int32(0):
         qk[2] = Float32(_QK_MASK)
         qk[3] = Float32(_QK_MASK)
-
-    for i in cutlass.range_constexpr(4):
-        qk[i] = qk[i] * sm_scale_log2
     return qk
 
 
@@ -3770,13 +3773,19 @@ def s7_compute_inv_normalizers(
         if cutlass.const_expr(8 < valid_hpb < 16)
         else True
     )
+    row0_valid = (global_sum[0] != Float32(0.0)) and (
+        (global_sum[0] != global_sum[0]) or (not (global_max[0] <= Float32(_QK_MASK)))
+    )
+    row1_valid = (global_sum[1] != Float32(0.0)) and (
+        (global_sum[1] != global_sum[1]) or (not (global_max[1] <= Float32(_QK_MASK)))
+    )
     if cutlass.const_expr(use_attn_sink):
         # FINAL_BF16 + sink: overflow-safe normalizer matching merge.py:
         #   new_m = max(m, sink_log2); inv_g = exp2(m - new_m) / (l*exp2(m - new_m) + exp2(sink_log2 - new_m))
         # Reduces to 1/(l + exp2(sink_log2 - m)) when m >= sink_log2 and never
-        # overflows exp2 when sink_log2 >> m; empty row (l == 0) stays 0.
+        # overflows exp2 when sink_log2 >> m; empty/all-masked row stays 0.
         inv_g0 = Float32(0.0)
-        if lo_valid and global_sum[0] != Float32(0.0):
+        if lo_valid and row0_valid:
             s0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
             new_m0 = fmax_f32(global_max[0], s0)
             prev_s0 = _exp2_approx_ftz_f32(global_max[0] - new_m0)
@@ -3789,7 +3798,7 @@ def s7_compute_inv_normalizers(
                     inv_g0 = prev_s0 / denom0
         inv_g1 = Float32(0.0)
         if cutlass.const_expr(valid_hpb > 8):
-            if hi_valid and global_sum[1] != Float32(0.0):
+            if hi_valid and row1_valid:
                 s1 = Float32(attn_sink[head_base + gid + Int32(8)]) * Float32(LOG2_E)
                 new_m1 = fmax_f32(global_max[1], s1)
                 prev_s1 = _exp2_approx_ftz_f32(global_max[1] - new_m1)
@@ -3801,15 +3810,15 @@ def s7_compute_inv_normalizers(
                     else:
                         inv_g1 = prev_s1 / denom1
     else:
-        # PARTIAL_WRITEBACK or FINAL_BF16-without-sink: il = 1/l (0 if empty).
+        # PARTIAL_WRITEBACK or FINAL_BF16-without-sink: il = 1/l (0 if empty/all-masked).
         inv_g0 = Float32(0.0)
         inv_g1 = Float32(0.0)
-        if global_sum[0] != Float32(0.0):
+        if row0_valid:
             if cutlass.const_expr(fast_rcp):
                 inv_g0 = rcp_approx_ftz(global_sum[0])
             else:
                 inv_g0 = Float32(1.0) / global_sum[0]
-        if global_sum[1] != Float32(0.0):
+        if row1_valid:
             if cutlass.const_expr(fast_rcp):
                 inv_g1 = rcp_approx_ftz(global_sum[1])
             else:
@@ -3981,9 +3990,15 @@ def s7_write_base2_lse(
     if warp_id == Int32(0) and tid == Int32(0):
         lse0 = Float32(_NEG_INF)
         lse1 = Float32(_NEG_INF)
-        if global_sum[0] != Float32(0.0):
+        if global_sum[0] != Float32(0.0) and (
+            (global_sum[0] != global_sum[0])
+            or (not (global_max[0] <= Float32(_QK_MASK)))
+        ):
             lse0 = _log2_approx_ftz_f32(global_sum[0]) + global_max[0]
-        if global_sum[1] != Float32(0.0):
+        if global_sum[1] != Float32(0.0) and (
+            (global_sum[1] != global_sum[1])
+            or (not (global_max[1] <= Float32(_QK_MASK)))
+        ):
             lse1 = _log2_approx_ftz_f32(global_sum[1]) + global_max[1]
         if cutlass.const_expr(use_attn_sink):
             # Overflow-safe FlashMLA sink fold in base-2 domain:
@@ -3991,10 +4006,14 @@ def s7_write_base2_lse(
             if lo_valid:
                 sink0 = Float32(attn_sink[head_base + gid]) * Float32(LOG2_E)
                 if lse0 != Float32(_NEG_INF):
-                    m0 = fmax_f32(lse0, sink0)
-                    lse0 = m0 + _log2_approx_ftz_f32(
-                        Float32(1.0) + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
-                    )
+                    if (lse0 == lse0) and (sink0 == sink0):
+                        m0 = fmax_f32(lse0, sink0)
+                        lse0 = m0 + _log2_approx_ftz_f32(
+                            Float32(1.0)
+                            + _exp2_approx_ftz_f32(fmin_f32(lse0, sink0) - m0)
+                        )
+                    else:
+                        lse0 = lse0 + sink0
                 else:
                     lse0 = sink0
             if cutlass.const_expr(valid_hpb > 8):
@@ -4003,11 +4022,14 @@ def s7_write_base2_lse(
                         LOG2_E
                     )
                     if lse1 != Float32(_NEG_INF):
-                        m1 = fmax_f32(lse1, sink1)
-                        lse1 = m1 + _log2_approx_ftz_f32(
-                            Float32(1.0)
-                            + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
-                        )
+                        if (lse1 == lse1) and (sink1 == sink1):
+                            m1 = fmax_f32(lse1, sink1)
+                            lse1 = m1 + _log2_approx_ftz_f32(
+                                Float32(1.0)
+                                + _exp2_approx_ftz_f32(fmin_f32(lse1, sink1) - m1)
+                            )
+                        else:
+                            lse1 = lse1 + sink1
                     else:
                         lse1 = sink1
         if lo_valid:

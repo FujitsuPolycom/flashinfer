@@ -146,7 +146,9 @@ defaults select `csf_inline_scales=True` for: W4A16 A4 prefill (retaining
 through `32 * num_experts` routed rows from `num_tokens >= 33` (NVFP4) or
 `num_tokens >= 16` (MXFP4 `fp4_e8m0_k32`); `micro` `nvfp4_decode_tc` with
 `intermediate_size >= 1024` and `hidden_size >= 7168` (`num_tokens >= 1`) or
-`hidden_size >= 6144` (`num_tokens >= 8`); `dynamic` NVFP4 and non-compact
+`hidden_size >= 6144` (`num_tokens >= 8`), or with `num_experts >= 256`,
+`top_k >= 16`, and expected active-expert expanded NVFP4 E4M3 scale bytes
+exceeding device L2 (`> 24 MiB` on GB10); `dynamic` NVFP4 and non-compact
 BF16 `w4a8_mx` for `num_tokens >= 8`, `dynamic_tile_m in {16, 32}`, and
 `routed_rows <= dynamic_tile_m * num_experts`; and `dynamic` `w4a8_mx` M128
 (`silu`/`situ`, BF16 and prequantized MXFP8) for `num_tokens >= 8` through
