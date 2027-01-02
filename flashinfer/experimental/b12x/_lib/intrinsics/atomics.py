@@ -70,6 +70,27 @@ def atom_add_acq_rel_gpu_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> 
 
 
 @dsl_user_op
+def atom_add_release_gpu_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> Uint32:
+    """GPU-scope release global uint32 atomic add. Returns prior value."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint32(val).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.release.gpu.global.add.u32 $0, [$1], $2;",
+            "=r,l,r,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def red_add_global_i32(addr: Int64, val: Int32, *, loc=None, ip=None):
     """No-return global int32 add reduction (relaxed device scope)."""
     llvm.inline_asm(
@@ -111,15 +132,15 @@ def atomic_add_global_u64(addr: Int64, val: Int64, *, loc=None, ip=None) -> Int6
 
 @dsl_user_op
 def red_add_global_release_i32(addr: Int64, val: Int32, *, loc=None, ip=None):
-    """No-return global int32 add with a GPU-scope release fence."""
+    """No-return global int32 add reduction with GPU-scope release semantics."""
     llvm.inline_asm(
         None,
         [
             Int64(addr).ir_value(loc=loc, ip=ip),
             Int32(val).ir_value(loc=loc, ip=ip),
         ],
-        "fence.acq_rel.gpu;\nred.relaxed.gpu.global.add.s32 [$0], $1;",
-        "l,r",
+        "red.release.gpu.global.add.s32 [$0], $1;",
+        "l,r,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

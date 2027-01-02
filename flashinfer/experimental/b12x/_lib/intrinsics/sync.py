@@ -188,6 +188,38 @@ def fence_acq_rel_gpu(*, loc=None, ip=None):
 
 
 @dsl_user_op
+def fence_release_gpu(*, loc=None, ip=None) -> None:
+    """GPU-scope release fence ordering prior stores before a relaxed signal."""
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.release.gpu;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def fence_acquire_gpu(*, loc=None, ip=None) -> None:
+    """GPU-scope acquire fence ordering subsequent reads after a strong read."""
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.acquire.gpu;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def st_relaxed_gpu_u32(addr: Int64, val: Uint32, *, loc=None, ip=None):
     """GPU-scope relaxed global uint32 store."""
     llvm.inline_asm(
