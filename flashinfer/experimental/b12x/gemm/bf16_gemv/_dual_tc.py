@@ -486,7 +486,7 @@ class DualBf16TCGemvKernel:
                                     out_b[Int64(r0) * ob_stride + Int64(f_hi)] = s2
                                 if r1 < rows:
                                     out_b[Int64(r1) * ob_stride + Int64(f_hi)] = s3
-            cute.arch.cluster_arrive()
+            cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
         else:
             tile_elems = self.max_m_tiles * 128

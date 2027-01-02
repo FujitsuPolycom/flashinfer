@@ -1198,7 +1198,7 @@ class NRV2MultiRowTCGemvKernel:
                         out[row_base + Int64(2)] = s2.to(BFloat16)
                         out[row_base + Int64(3)] = s3.to(BFloat16)
                     elem4 = elem4 + Int32(self.warps_k * _LANES * 4)
-            cute.arch.cluster_arrive()
+            cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
         else:
             tile_elems_cta = self.warps_n * self.tile_elems
