@@ -25,6 +25,10 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.intrinsics.atomics import (
+    atom_add_acq_rel_gpu_u32 as _atomic_add_gpu_u32,
+    atom_add_release_gpu_u32,
+)
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
     create_l2_evict_first_policy,
@@ -35,6 +39,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
+from b12x._lib.intrinsics.sync import fence_acquire_gpu
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
@@ -559,26 +564,6 @@ def _ld_global_cg_v4_f32(addr: Int64, *, loc=None, ip=None):
         Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
         Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
         Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _atomic_add_gpu_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> Uint32:
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                Int64(addr).ir_value(loc=loc, ip=ip),
-                Uint32(val).ir_value(loc=loc, ip=ip),
-            ],
-            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
-            "=r,l,r",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
     )
 
 
@@ -1689,10 +1674,11 @@ class MXFP8MultiRowTCGemvKernel:
             cute.arch.sync_threads()
             flag_addr = Int64(flags.toint()) + Int64(n_tile) * Int64(4)
             if Int32(tid) == 0:
-                old = _atomic_add_gpu_u32(flag_addr, Uint32(1))
-                partials[Int32(0)] = (
-                    Float32(1.0) if old == Uint32(self.split_k - 1) else Float32(0.0)
-                )
+                old = atom_add_release_gpu_u32(flag_addr, Uint32(1))
+                is_last = old == Uint32(self.split_k - 1)
+                if is_last:
+                    fence_acquire_gpu()
+                partials[Int32(0)] = Float32(1.0) if is_last else Float32(0.0)
             cute.arch.sync_threads()
             if partials[Int32(0)] != Float32(0.0):
                 tbase = Int64(n_tile) * self.split_k * tile_elems

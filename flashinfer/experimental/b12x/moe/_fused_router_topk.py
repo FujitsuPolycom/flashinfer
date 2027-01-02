@@ -61,6 +61,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
+from b12x._lib.intrinsics.sync import fence_acquire_gpu, fence_release_gpu
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import (
@@ -235,24 +236,8 @@ def _pdl_wait(*, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def _fence_acq_rel_gpu(*, loc=None, ip=None) -> None:
-    """GPU-scope release-acquire memory fence ordering cross-CTA global stores/loads."""
-    llvm.inline_asm(
-        None,
-        [],
-        "fence.acq_rel.gpu;",
-        "~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _atomic_add_acq_rel_gpu_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -> Int32:
-    """GPU-scope release-acquire int32 atomic add; returns previous value."""
+def _atomic_add_relaxed_gpu_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -> Int32:
+    """GPU-scope relaxed int32 atomic add; returns previous value."""
     return Int32(
         llvm.inline_asm(
             T.i32(),
@@ -260,8 +245,8 @@ def _atomic_add_acq_rel_gpu_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -
                 Int64(addr).ir_value(loc=loc, ip=ip),
                 Int32(val).ir_value(loc=loc, ip=ip),
             ],
-            "atom.acq_rel.gpu.global.add.s32 $0, [$1], $2;",
-            "=r,l,r",
+            "atom.relaxed.gpu.global.add.s32 $0, [$1], $2;",
+            "=r,l,r,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -896,12 +881,13 @@ class FusedRouterTopKKernel:
                         total
                     )
                 elem = elem + Int32(self.warps * _LANES)
-            _fence_acq_rel_gpu()
             cute.arch.sync_threads()
             if tid == Int32(0):
                 final_addr = counter_base + Int64(self.n_blocks) * Int64(4)
-                prev = _atomic_add_acq_rel_gpu_i32(final_addr, Int32(1))
+                fence_release_gpu()
+                prev = _atomic_add_relaxed_gpu_i32(final_addr, Int32(1))
                 if prev == Int32(self.n_blocks - 1):
+                    fence_acquire_gpu()
                     _st_relaxed_gpu_i32(final_addr, Int32(0))
                     is_last[0] = Int32(1)
                 else:
@@ -976,13 +962,14 @@ class FusedRouterTopKKernel:
                             router_logits[row_off + Int64(feat + Int32(3))] = s3
                     vec_idx = vec_idx + Int32(self.warps * _LANES)
                 if cutlass.const_expr(self.multi_cta_final):
-                    _fence_acq_rel_gpu()
                     cute.arch.sync_threads()
                     if tid == Int32(0):
                         final_addr = counter_base + Int64(self.n_blocks) * Int64(4)
-                        prev_n = _atomic_add_acq_rel_gpu_i32(final_addr, Int32(1))
+                        fence_release_gpu()
+                        prev_n = _atomic_add_relaxed_gpu_i32(final_addr, Int32(1))
                         win = Int32(0)
                         if prev_n == Int32(self.n_blocks - 1):
+                            fence_acquire_gpu()
                             _st_relaxed_gpu_i32(final_addr, Int32(0))
                             win = Int32(1)
                         is_last[0] = win
@@ -992,12 +979,13 @@ class FusedRouterTopKKernel:
             cute.arch.cluster_wait()
             if cutlass.const_expr(not self.multi_cta_final):
                 if Int32(k_split) == Int32(0):
-                    _fence_acq_rel_gpu()
                     cute.arch.sync_threads()
                     if tid == Int32(0):
                         final_addr = counter_base + Int64(self.n_blocks) * Int64(4)
-                        prev_n = _atomic_add_acq_rel_gpu_i32(final_addr, Int32(1))
+                        fence_release_gpu()
+                        prev_n = _atomic_add_relaxed_gpu_i32(final_addr, Int32(1))
                         if prev_n == Int32(self.n_blocks - 1):
+                            fence_acquire_gpu()
                             _st_relaxed_gpu_i32(final_addr, Int32(0))
                             is_last[0] = Int32(1)
                         else:
@@ -1029,12 +1017,13 @@ class FusedRouterTopKKernel:
                 partials_gmem[split_partials_base + Int64(elem)] = total
                 elem = elem + Int32(self.warps * _LANES)
 
-            _fence_acq_rel_gpu()
             cute.arch.sync_threads()
             if tid == Int32(0):
                 tile_addr = counter_base + Int64(n_tile) * Int64(4)
-                prev_k = _atomic_add_acq_rel_gpu_i32(tile_addr, Int32(1))
+                fence_release_gpu()
+                prev_k = _atomic_add_relaxed_gpu_i32(tile_addr, Int32(1))
                 if prev_k == Int32(self.split_k - 1):
+                    fence_acquire_gpu()
                     _st_relaxed_gpu_i32(tile_addr, Int32(0))
                     is_last[0] = Int32(1)
                 else:
@@ -1043,7 +1032,6 @@ class FusedRouterTopKKernel:
 
             # Level 1 winner (1 CTA per n_tile, 24 CTAs in parallel): coalesced reduce split_k -> router_logits.
             if is_last[0] != Int32(0):
-                _fence_acq_rel_gpu()
                 partials_base = Int64(partials_ptr.toint())
                 split_stride_elems = Int64(rows) * Int64(16)
                 elem = tid
@@ -1066,12 +1054,13 @@ class FusedRouterTopKKernel:
                             Int64(r_idx) * Int64(self.experts) + Int64(feat)
                         ] = acc_f
                     elem = elem + Int32(self.warps * _LANES)
-                _fence_acq_rel_gpu()
                 cute.arch.sync_threads()
                 if tid == Int32(0):
                     final_addr = counter_base + Int64(self.n_blocks) * Int64(4)
-                    prev_n = _atomic_add_acq_rel_gpu_i32(final_addr, Int32(1))
+                    fence_release_gpu()
+                    prev_n = _atomic_add_relaxed_gpu_i32(final_addr, Int32(1))
                     if prev_n == Int32(self.n_blocks - 1):
+                        fence_acquire_gpu()
                         _st_relaxed_gpu_i32(final_addr, Int32(0))
                         is_last[0] = Int32(2)
                     else:
@@ -1087,7 +1076,6 @@ class FusedRouterTopKKernel:
             else is_last[0] == Int32(2)
         )
         if is_final:
-            _fence_acq_rel_gpu()
             logits_base = logits_base_i64
             valid_rows = rows
             if cutlass.const_expr(self.has_valid_tokens):

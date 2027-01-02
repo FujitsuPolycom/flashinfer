@@ -36,6 +36,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.intrinsics.atomics import atom_add_release_gpu_u32
 from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
@@ -49,6 +50,7 @@ from b12x._lib.intrinsics.memory import (
     shared_ptr_to_u32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
+from b12x._lib.intrinsics.sync import fence_acquire_gpu
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import current_cuda_stream, zero_u32_async
@@ -1223,10 +1225,11 @@ class TensorCoreGemvKernel:
             last_flag = storage.last.get_tensor(cute.make_layout((1,)))
             flag_addr = Int64(flags.toint()) + Int64(n_tile) * Int64(4)
             if Int32(thread) == 0:
-                old = _atomic_add_gpu_u32(flag_addr, Uint32(1))
-                last_flag[Int32(0)] = (
-                    Uint32(1) if old == Uint32(self.split_k - 1) else Uint32(0)
-                )
+                old = atom_add_release_gpu_u32(flag_addr, Uint32(1))
+                is_last = old == Uint32(self.split_k - 1)
+                if is_last:
+                    fence_acquire_gpu()
+                last_flag[Int32(0)] = Uint32(1) if is_last else Uint32(0)
             cute.arch.sync_threads()
             if last_flag[Int32(0)] == Uint32(1):
                 tbase = Int64(n_tile) * Int64(self.split_k) * Int64(tile_elems)

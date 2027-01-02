@@ -51,7 +51,9 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32,
     shared_ptr_to_u32,
 )
+from b12x._lib.intrinsics.atomics import atom_add_release_gpu_u32
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
+from b12x._lib.intrinsics.sync import fence_acquire_gpu
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
@@ -68,7 +70,6 @@ from b12x._lib.utils.dsmem import (
 from b12x._lib.utils.pointers import make_ptr
 
 from ._nrv2_tc_gemv import (
-    _atomic_add_gpu_u32,
     _createpolicy_evict_first,
     _e4m3_to_bf16x2_sm120,
     _e4m3x2_to_bf16x2x2_sm120,
@@ -1160,10 +1161,11 @@ class NRV3MultiRowTCGemvKernel:
             last_flag = storage.last.get_tensor(cute.make_layout((1,)))
             flag_addr = Int64(flags.toint()) + Int64(n_tile) * Int64(4)
             if Int32(tid) == Int32(0):
-                old = _atomic_add_gpu_u32(flag_addr, Uint32(1))
-                last_flag[Int32(0)] = (
-                    Uint32(1) if old == Uint32(self.split_k - 1) else Uint32(0)
-                )
+                old = atom_add_release_gpu_u32(flag_addr, Uint32(1))
+                is_last = old == Uint32(self.split_k - 1)
+                if is_last:
+                    fence_acquire_gpu()
+                last_flag[Int32(0)] = Uint32(1) if is_last else Uint32(0)
             cute.arch.sync_threads()
             if last_flag[Int32(0)] == Uint32(1):
                 gs = (
