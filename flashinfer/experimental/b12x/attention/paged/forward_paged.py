@@ -14,7 +14,7 @@ from typing import Type
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass._mlir.dialects import llvm
+from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.core import make_swizzle
 from cutlass.cute.nvgpu import cpasync, warpgroup
 from cutlass.utils import LayoutEnum
@@ -65,6 +65,29 @@ from b12x._lib.intrinsics.memory import (
 
 from .traits import PagedForwardTraits
 from ._controls import paged_control
+
+# Dedicated named barrier for role-specialized decode setmaxnreg.dec -> inc
+# handoff. Barrier 0 is full-CTA sync_threads() and barrier 1 is the math-only
+# subgroup barrier (self.math_num_threads).
+_PAGED_REG_ALLOC_BARRIER_ID = 2
+
+
+@dsl_user_op
+def _barrier_sync_unaligned(
+    *,
+    barrier_id: int,
+    number_of_threads: int,
+    loc=None,
+    ip=None,
+):
+    """Synchronize warp-specialized CTA participants at distinct PCs."""
+    nvvm.barrier_cta_sync(
+        Int32(barrier_id).ir_value(loc=loc, ip=ip),
+        thread_count=Int32(number_of_threads).ir_value(loc=loc, ip=ip),
+        aligned=False,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -3445,6 +3468,7 @@ class PagedForwardKernel:
         self.launch_warps_kv = traits.num_warps_kv * self.heads_per_cta + (
             1 if self.role_specialized_decode else 0
         )
+        self.launch_num_threads = 32 * traits.num_warps_q * self.launch_warps_kv
         self.num_stages = (
             3
             if (
@@ -5430,10 +5454,14 @@ class PagedForwardKernel:
             if launch_warp_kv_idx == Int32(
                 self.traits.num_warps_kv * self.heads_per_cta
             ):
-                if const_expr(self.laguna_fp8_role_specialized_decode):
-                    cute.arch.setmaxregister_decrease(80)
-                else:
-                    cute.arch.setmaxregister_decrease(80)
+                cute.arch.setmaxregister_decrease(80)
+                # Signal register release to math warps without blocking the
+                # producer warp so consumer setmaxnreg.inc succeeds immediately.
+                cute.arch.barrier_arrive(
+                    barrier_id=_PAGED_REG_ALLOC_BARRIER_ID,
+                    number_of_threads=self.launch_num_threads,
+                    aligned=False,
+                )
                 role_k_producer_state = b12x_pipeline.make_pipeline_state_simple(
                     cutlass.pipeline.PipelineUserType.Producer, self.num_stages
                 )
@@ -5523,7 +5551,13 @@ class PagedForwardKernel:
                 pipeline_k.producer_tail(role_k_producer_state)
                 pipeline_v.producer_tail(role_v_producer_state)
                 _exit_thread()
-            if const_expr(self.laguna_fp8_role_specialized_decode):
+            _barrier_sync_unaligned(
+                barrier_id=_PAGED_REG_ALLOC_BARRIER_ID,
+                number_of_threads=self.launch_num_threads,
+            )
+            if const_expr(
+                self.laguna_fp8_role_specialized_decode or self.num_ctas_per_sm > 1
+            ):
                 cute.arch.setmaxregister_increase(168)
             else:
                 cute.arch.setmaxregister_increase(248)
@@ -10918,8 +10952,6 @@ class PagedFp8ExtendRawForwardKernel:
                     q_bf16_regs[mma_d, mma_q, 1] = q1
                     q_bf16_regs[mma_d, mma_q, 2] = q2
                     q_bf16_regs[mma_d, mma_q, 3] = q3
-        if const_expr(self.cta_tile_q == 48):
-            cute.arch.setmaxregister_increase(248)
         lane_group = lane // 4
         lane_pair_base = Int32(2 * (lane % 4))
         warp_row_base = Int32(warp_q_idx * self.num_mma_q * 16)
