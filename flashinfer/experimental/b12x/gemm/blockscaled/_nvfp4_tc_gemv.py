@@ -2057,7 +2057,7 @@ class NVFP4MultiRowTCGemvKernel:
                                 out[Int64(r1) * Int64(self.n) + Int64(f_hi)] = s3.to(
                                     BFloat16
                                 )
-            cute.arch.cluster_arrive()
+            cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
         else:
             tile_elems = self.n_tiles * self.max_m_tiles * 128
@@ -3357,7 +3357,7 @@ class NVFP4MultiRowTCGemvKernel:
                                 s2,
                                 s3,
                             )
-            cute.arch.cluster_arrive()
+            cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
         else:
             tile_elems = self.n_tiles * self.max_m_tiles * 128

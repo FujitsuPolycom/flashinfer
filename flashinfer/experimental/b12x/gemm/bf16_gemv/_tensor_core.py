@@ -1180,7 +1180,7 @@ class TensorCoreGemvKernel:
                                 output[Int64(r1) * output_stride + Int64(f_hi)] = s3.to(
                                     result_dtype
                                 )
-            cute.arch.cluster_arrive()
+            cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
         else:
             tile_elems = self.max_m_tiles * 128

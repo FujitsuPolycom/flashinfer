@@ -1653,7 +1653,7 @@ class MXFP8MultiRowTCGemvKernel:
                                 s2,
                                 s3,
                             )
-            cute.arch.cluster_arrive()
+            cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
         else:
             tile_elems = self.n_tiles * self.max_m_tiles * 128
